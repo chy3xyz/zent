@@ -1124,6 +1124,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
         execution_context: sql_driver.ExecutionContext = .{},
         upsert_conflict_columns: ?[]const []const u8 = null,
         interceptors: ?*intercept.InterceptorChain = null,
+        logger: Logger = .{},
         /// Explicit per-statement row budget; 0 derives it from the dialect's
         /// bound-parameter limit. Set it to bound statement size (e.g. for
         /// MySQL max_allowed_packet) or to exercise chunk boundaries.
@@ -1489,11 +1490,25 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                     @memcpy(full_sql[pos..][0..ret_suffix.len], ret_suffix);
 
                     self.ensureDeadline();
+                    const start = nowUs();
                     var rows = try self.driver.queryCtx(&self.execution_context, full_sql, query.args);
                     defer rows.deinit();
+                    var chunk_ids: usize = 0;
                     while (rows.next()) |row| {
                         const id = row.getInt(0) orelse return error.TypeMismatch;
                         try ids.append(id);
+                        chunk_ids += 1;
+                    }
+                    if (rows.nextError()) |e| return e;
+                    if (self.logger.onExec) |log| {
+                        log(.{
+                            .sql = full_sql,
+                            .args = query.args,
+                            .duration_us = nowUs() - start,
+                            .rows_affected = chunk_ids,
+                            .rows_affected_known = true,
+                            .table_name = info.table_name,
+                        });
                     }
                 } else {
                     // MySQL has no RETURNING, and one statement cannot answer a
@@ -1521,7 +1536,18 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         @memcpy(full_sql[query.sql.len..], upsert_suffix);
 
                         self.ensureDeadline();
+                        const start = nowUs();
                         const res = try self.driver.execCtx(&self.execution_context, full_sql, query.args);
+                        if (self.logger.onExec) |log| {
+                            log(.{
+                                .sql = full_sql,
+                                .args = query.args,
+                                .duration_us = nowUs() - start,
+                                .rows_affected = res.rows_affected,
+                                .rows_affected_known = res.rows_affected_known,
+                                .table_name = info.table_name,
+                            });
+                        }
                         try ids.append(res.last_insert_id orelse return error.MissingLastInsertId);
                     }
                 }

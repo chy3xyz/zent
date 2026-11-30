@@ -121,7 +121,7 @@ use `field.JSON(name, T)`; untyped documents use `field.JSONValue(name)`
 
 ## 8. Build & toolchain
 
-- The toolchain is pinned to `0.17.0` (stable): CI installs exactly
+- The toolchain is pinned to `0.17.1` (stable): CI installs exactly
   that release and `build.zig.zon`'s `minimum_zig_version` names it, so an older
   build fails immediately with "zig version … does not satisfy" rather than
   somewhere inside the build. A newer toolchain is accepted, but it is not what

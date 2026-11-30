@@ -430,14 +430,30 @@ fn scanRowNamedImpl(
     // by this frame (duplicated, or an owned copy of a default), the ones above
     // it are untouched — and must not be read.
     errdefer freeScannedFields(T, allocator, &value, scanned);
-    inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, field_type| {
+
+    // Resolve every data field's column index once up front. The previous
+    // per-field `mappedColumn` + `findColumnIndex` walk was O(fields × cols)
+    // with a vtable call on every probe; the layout is fixed for this row, so
+    // one pass is enough. Callers that scan many rows of the same shape still
+    // pay this once per row — a cross-row cache lives at the join/eager sites.
+    const field_count = comptime info.@"struct".field_names.len;
+    var col_indices: [field_count]?usize = undefined;
+    inline for (info.@"struct".field_names, 0..) |field_name, fi| {
+        if (comptime std.mem.eql(u8, field_name, "edges") or std.mem.eql(u8, field_name, "json_arena")) {
+            col_indices[fi] = null;
+        } else {
+            const lookup = mappedColumn(columns, field_name) orelse field_name;
+            col_indices[fi] = findColumnIndex(row, lookup);
+        }
+    }
+
+    inline for (info.@"struct".field_names, info.@"struct".field_types, 0..) |field_name, field_type, fi| {
         if (comptime std.mem.eql(u8, field_name, "edges")) {
             @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), .{});
         } else if (comptime std.mem.eql(u8, field_name, "json_arena")) {
             @field(value, field_name) = json_arena;
         } else {
-            const lookup = mappedColumn(columns, field_name) orelse field_name;
-            if (findColumnIndex(row, lookup)) |idx| {
+            if (col_indices[fi]) |idx| {
                 if (row.isNull(idx)) {
                     if (lenient) {
                         @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));

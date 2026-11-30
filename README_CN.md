@@ -23,7 +23,7 @@ Zig 语言实现的实体框架（Entity Framework），复刻自 [ent](https://
 
 ### 环境要求
 
-- Zig `0.17.0`（正式版）或更新 —— CI 安装的正是一个 0.17.0 工具链，`build.zig.zon` 的
+- Zig `0.17.1`（正式版）或更新 —— CI 安装的正是一个 0.17.1 工具链，`build.zig.zon` 的
   `minimum_zig_version` 也写上它，所以更旧的构建会在构建一开始就被拒绝
   （“zig version … does not satisfy”），而不是编到一半报奇怪的错；0.17.0
   之前的 dev 快照之间 ABI 不稳定，要升级就一次性改

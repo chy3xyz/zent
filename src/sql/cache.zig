@@ -84,8 +84,9 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         ///    v0.85 this shape lost the statement; it is counted so the
         ///    loss is visible rather than silent.
         ///  * `released_uncached` — `releaseTaken` on a `takeOrPrepare` that
-        ///    missed (no slot): the caller-owned handle was released, as it
-        ///    must be. Not a cache loss — nothing was cached to lose.
+        ///    could not cache the statement (oversized SQL or all slots
+        ///    taken): the caller-owned handle was released, as it must be.
+        ///    Not a cache loss — nothing was cached to lose.
         pub const Stats = struct {
             /// Lookups answered from a live entry.
             hits: usize = 0,
@@ -113,6 +114,9 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
 
         const Entry = struct {
             sql_len: usize,
+            /// Wyhash of the stored SQL — compared before the byte scan so
+            /// cold-tail hits skip `eql` on near-identical ORM prefixes.
+            sql_hash: u64,
             sql_buf: [max_sql_len]u8,
             stmt: Handle,
             /// True while a query() Rows iterator owns the statement. Taken
@@ -140,8 +144,12 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             return self.counts;
         }
 
-        inline fn sqlEql(e: *const Entry, sql: []const u8) bool {
-            return e.sql_len == sql.len and std.mem.eql(u8, e.sql_buf[0..e.sql_len], sql);
+        inline fn sqlHash(sql: []const u8) u64 {
+            return std.hash.Wyhash.hash(0, sql);
+        }
+
+        inline fn sqlEql(e: *const Entry, sql: []const u8, hash: u64) bool {
+            return e.sql_hash == hash and e.sql_len == sql.len and std.mem.eql(u8, e.sql_buf[0..e.sql_len], sql);
         }
 
         inline fn cacheable(sql: []const u8) bool {
@@ -150,6 +158,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
 
         fn writeEntry(self: *Self, idx: usize, sql: []const u8, stmt: Handle) void {
             self.entries[idx].sql_len = sql.len;
+            self.entries[idx].sql_hash = sqlHash(sql);
             @memcpy(self.entries[idx].sql_buf[0..sql.len], sql);
             self.entries[idx].stmt = stmt;
             self.entries[idx].taken = false;
@@ -157,8 +166,10 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
 
         /// Find a non-taken entry whose SQL byte-matches `sql`.
         fn findEntry(self: *Self, sql: []const u8) ?usize {
-            // Linear scan (small capacity; fine for ≤ ~64 entries). The length
-            // check short-circuits almost all byte compares.
+            // Linear scan (small capacity; fine for ≤ ~64 entries). Hash +
+            // length short-circuit almost all byte compares — ORM SQL shares
+            // long common prefixes, so length alone is a weak filter.
+            const hash = sqlHash(sql);
             for (self.entries[0..self.len], 0..) |*e, i| {
                 if (e.taken) {
                     // Checked-out entries are rare: at most one per in-flight
@@ -166,7 +177,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                     @branchHint(.cold);
                     continue;
                 }
-                if (sqlEql(e, sql)) return i;
+                if (sqlEql(e, sql, hash)) return i;
             }
             return null;
         }
@@ -175,8 +186,9 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         /// consulted on the miss path (to tell a contended miss from a cold
         /// one), so its second scan costs nothing on the hit path.
         fn hasTakenEntry(self: *Self, sql: []const u8) bool {
+            const hash = sqlHash(sql);
             for (self.entries[0..self.len]) |*e| {
-                if (e.taken and sqlEql(e, sql)) return true;
+                if (e.taken and sqlEql(e, sql, hash)) return true;
             }
             return false;
         }
@@ -193,18 +205,20 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         }
 
         /// Insert a fresh entry, evicting the LRU non-taken entry when full.
-        /// Returns false when no slot is available (all entries taken).
-        fn insert(self: *Self, sql: []const u8, stmt: Handle, deinitCtx: anytype, deinitFn: anytype) bool {
+        /// Returns the slot index on success, or `null` when no slot is
+        /// available (all entries taken).
+        fn insert(self: *Self, sql: []const u8, stmt: Handle, deinitCtx: anytype, deinitFn: anytype) ?usize {
             if (self.len < capacity) {
-                self.writeEntry(self.len, sql, stmt);
+                const idx = self.len;
+                self.writeEntry(idx, sql, stmt);
                 // Newest entry is MRU; shift existing order right.
-                var j: usize = self.len;
+                var j: usize = idx;
                 while (j > 0) : (j -= 1) {
                     self.order[j] = self.order[j - 1];
                 }
-                self.order[0] = self.len;
+                self.order[0] = idx;
                 self.len += 1;
-                return true;
+                return idx;
             }
             // Evict the least-recently-used non-taken entry, if any.
             var p: usize = self.len;
@@ -216,10 +230,10 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                 self.writeEntry(idx, sql, stmt);
                 self.moveToFront(idx);
                 self.counts.evictions += 1;
-                return true;
+                return idx;
             }
             self.counts.uncached_inserts += 1;
-            return false;
+            return null;
         }
 
         /// Get a cached statement or prepare a new one.
@@ -252,20 +266,28 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                     self.counts.oversized_bypass += 1;
                     return .{ .stmt = stmt, .cached = false };
                 }
-                const inserted = self.insert(sql, stmt, deinitCtx, deinitFn);
-                return .{ .stmt = stmt, .cached = inserted };
+                const slot = self.insert(sql, stmt, deinitCtx, deinitFn);
+                return .{ .stmt = stmt, .cached = slot != null };
             }
         }
 
         /// Take a cached statement for exclusive use or prepare a new one.
+        /// On a miss, cacheable SQL is inserted (evicting the LRU non-taken
+        /// entry when full) and marked taken; `slot` is `null` only when the
+        /// SQL exceeds `max_sql_len` or every slot is currently taken.
         /// The entry's slot stays reserved until `returnStmt` is called, so a
         /// concurrent query for the same SQL gets a distinct statement.
         /// Use this for query() where the statement lifetime is managed by a Rows iterator.
+        ///
+        /// `prepareFn(prepareCtx, sql)` must return a Handle on success.
+        /// `deinitFn(deinitCtx, handle)` is called on evicted entries to release the handle.
         pub fn takeOrPrepare(
             self: *Self,
             sql: []const u8,
-            ctx: anytype,
+            prepareCtx: anytype,
             prepareFn: anytype,
+            deinitCtx: anytype,
+            deinitFn: anytype,
         ) !Taken {
             if (self.findEntry(sql)) |i| {
                 @branchHint(.likely);
@@ -275,8 +297,16 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             } else {
                 @branchHint(.cold);
                 self.countMiss(sql);
-                const stmt = try prepareFn(ctx, sql);
+                const stmt = try prepareFn(prepareCtx, sql);
                 self.counts.prepares += 1;
+                if (!cacheable(sql)) {
+                    self.counts.oversized_bypass += 1;
+                    return .{ .stmt = stmt, .slot = null };
+                }
+                if (self.insert(sql, stmt, deinitCtx, deinitFn)) |idx| {
+                    self.entries[idx].taken = true;
+                    return .{ .stmt = stmt, .slot = idx };
+                }
                 return .{ .stmt = stmt, .slot = null };
             }
         }
@@ -302,11 +332,11 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         /// takes ownership (a failed bind, an allocation failure). A taken
         /// slot goes back through `returnStmt`, which also handles a slot
         /// invalidated by `evictAll` while the statement was checked out; a
-        /// `null` slot was never cached (cache miss, oversized SQL), so the
-        /// caller-owned handle is released with `deinitFn` — the same shape
-        /// the exec path's `owns_stmt` cleanup implements. The caller resets
-        /// the statement first, mirroring what `Rows.deinit` does on the
-        /// success path.
+        /// `null` slot was never cached (oversized SQL or no evictable slot),
+        /// so the caller-owned handle is released with `deinitFn` — the same
+        /// shape the exec path's `owns_stmt` cleanup implements. The caller
+        /// resets the statement first, mirroring what `Rows.deinit` does on
+        /// the success path.
         pub fn releaseTaken(self: *Self, slot: ?usize, stmt: Handle, deinitCtx: anytype, deinitFn: anytype) void {
             if (slot) |s| {
                 self.returnStmt(s, stmt, deinitCtx, deinitFn);
@@ -479,23 +509,86 @@ test "PreparedCache: take reserves slot, returnStmt releases it" {
     _ = try cch.getOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
 
     // Take marks the entry taken (slot reserved, len unchanged).
-    const t1 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
+    const t1 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(t1.slot != null);
     try std.testing.expectEqual(@as(usize, 1), cch.len);
     try std.testing.expectEqual(@as(usize, 1), ctx.prepare_count);
 
-    // While taken, the same SQL prepares a fresh statement instead of
-    // handing out the in-use one.
-    const t2 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
-    try std.testing.expect(t2.slot == null);
+    // While taken, the same SQL prepares a fresh statement and parks it in
+    // a second slot — so a later take can reuse either one.
+    const t2 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expect(t2.slot != null);
+    try std.testing.expect(t2.slot.? != t1.slot.?);
     try std.testing.expect(t2.stmt != t1.stmt);
+    try std.testing.expectEqual(@as(usize, 2), cch.len);
     try std.testing.expectEqual(@as(usize, 2), ctx.prepare_count);
 
     // Return the first; the next take reuses it without preparing.
     cch.returnStmt(t1.slot.?, t1.stmt, &ctx, testDeinitCount);
-    const t3 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
+    const t3 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expectEqual(t1.stmt, t3.stmt);
     try std.testing.expectEqual(@as(usize, 2), ctx.prepare_count);
+    cch.returnStmt(t2.slot.?, t2.stmt, &ctx, testDeinitCount);
+    cch.returnStmt(t3.slot.?, t3.stmt, &ctx, testDeinitCount);
+}
+
+test "PreparedCache: takeOrPrepare miss inserts so a later take hits" {
+    // The query() path only ever calls takeOrPrepare. Before the fix a cold
+    // miss prepared a statement, returned slot == null, and Rows.deinit
+    // finalized it — so SELECT traffic never warmed the cache. This test
+    // forbids that: no getOrPrepare warmup, miss → return → hit.
+    var cch: PreparedCache(4, *anyopaque) = .{};
+    var ctx = TestCtx{};
+
+    const t1 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expect(t1.slot != null);
+    try std.testing.expectEqual(@as(usize, 1), cch.len);
+    try std.testing.expect(cch.entries[t1.slot.?].taken);
+    try std.testing.expectEqual(@as(usize, 1), ctx.prepare_count);
+    var st = cch.stats();
+    try std.testing.expectEqual(@as(usize, 1), st.misses);
+    try std.testing.expectEqual(@as(usize, 1), st.prepares);
+    try std.testing.expectEqual(@as(usize, 0), st.hits);
+
+    cch.returnStmt(t1.slot.?, t1.stmt, &ctx, testDeinitCount);
+    try std.testing.expect(!cch.entries[t1.slot.?].taken);
+    try std.testing.expectEqual(@as(usize, 1), cch.stats().returned);
+
+    const t2 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expectEqual(t1.slot, t2.slot);
+    try std.testing.expectEqual(t1.stmt, t2.stmt);
+    try std.testing.expectEqual(@as(usize, 1), ctx.prepare_count);
+    st = cch.stats();
+    try std.testing.expectEqual(@as(usize, 1), st.hits);
+    try std.testing.expectEqual(@as(usize, 1), st.misses);
+    try std.testing.expectEqual(@as(usize, 1), st.prepares);
+    cch.returnStmt(t2.slot.?, t2.stmt, &ctx, testDeinitCount);
+    try std.testing.expectEqual(@as(usize, 2), cch.stats().returned);
+}
+
+test "PreparedCache: takeOrPrepare evicts LRU and falls back when full of taken" {
+    var cch: PreparedCache(2, *anyopaque) = .{};
+    var ctx = TestCtx{};
+
+    const ta = try cch.takeOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
+    cch.returnStmt(ta.slot.?, ta.stmt, &ctx, testDeinitCount);
+    const tb = try cch.takeOrPrepare("B", &ctx, testPrepare, &ctx, testDeinitCount);
+    // Keep B taken so the next insert must evict A (the only non-taken entry).
+    const tc = try cch.takeOrPrepare("C", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expect(tc.slot != null);
+    try std.testing.expectEqual(@as(usize, 1), ctx.evict_count);
+    try std.testing.expectEqual(@as(usize, 1), cch.stats().evictions);
+
+    // B and C are both taken — D cannot insert.
+    const td = try cch.takeOrPrepare("D", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expect(td.slot == null);
+    try std.testing.expectEqual(@as(usize, 1), cch.stats().uncached_inserts);
+    cch.releaseTaken(td.slot, td.stmt, &ctx, testDeinitCount);
+    try std.testing.expectEqual(@as(usize, 2), ctx.evict_count);
+    try std.testing.expectEqual(@as(usize, 1), cch.stats().released_uncached);
+
+    cch.returnStmt(tb.slot.?, tb.stmt, &ctx, testDeinitCount);
+    cch.returnStmt(tc.slot.?, tc.stmt, &ctx, testDeinitCount);
 }
 
 test "PreparedCache: releaseTaken puts a taken slot back on a failure path" {
@@ -509,7 +602,7 @@ test "PreparedCache: releaseTaken puts a taken slot back on a failure path" {
     // The statement is already cached (the exec path put it there).
     _ = try cch.getOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
 
-    const t = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(t.slot != null);
     cch.releaseTaken(t.slot, t.stmt, &ctx, testDeinitCount);
 
@@ -519,21 +612,22 @@ test "PreparedCache: releaseTaken puts a taken slot back on a failure path" {
     for (cch.entries[0..cch.len]) |e| try std.testing.expect(!e.taken);
 
     // The same SQL is a hit again — the failed consumer prepared nothing.
-    const again = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
+    const again = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expectEqual(t.stmt, again.stmt);
     try std.testing.expectEqual(@as(usize, 1), ctx.prepare_count);
     cch.releaseTaken(again.slot, again.stmt, &ctx, testDeinitCount);
 }
 
 test "PreparedCache: releaseTaken finalizes a statement that was never cached" {
-    var cch: PreparedCache(4, *anyopaque) = .{};
+    // Oversized SQL never enters the cache: slot == null and the caller
+    // owns the handle; releaseTaken's null arm finalizes it, the way the
+    // exec path's `owns_stmt` cleanup does.
+    var cch: PreparedCacheSized(4, *anyopaque, 4) = .{};
     var ctx = TestCtx{};
 
-    // A take that missed the cache answers slot == null and a handle the
-    // caller owns; the null arm releases it, the way the exec path's
-    // `owns_stmt` cleanup does.
-    const t = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(t.slot == null);
+    try std.testing.expectEqual(@as(usize, 1), cch.stats().oversized_bypass);
     cch.releaseTaken(t.slot, t.stmt, &ctx, testDeinitCount);
     try std.testing.expectEqual(@as(usize, 1), ctx.evict_count);
     try std.testing.expectEqual(@as(usize, 0), cch.len);
@@ -547,8 +641,8 @@ test "PreparedCache: eviction skips taken entries" {
     _ = try cch.getOrPrepare("B", &ctx, testPrepare, &ctx, testDeinit);
 
     // Take A (MRU after this) and B; cache is now entirely taken.
-    const ta = try cch.takeOrPrepare("A", &ctx, testPrepare);
-    const tb = try cch.takeOrPrepare("B", &ctx, testPrepare);
+    const ta = try cch.takeOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
+    const tb = try cch.takeOrPrepare("B", &ctx, testPrepare, &ctx, testDeinitCount);
 
     // New SQL with no evictable slot: caller owns the statement.
     const p = try cch.getOrPrepare("C", &ctx, testPrepare, &ctx, testDeinit);
@@ -570,7 +664,7 @@ test "PreparedCache: returnStmt after evictAll releases instead of caching" {
     var ctx = TestCtx{};
 
     _ = try cch.getOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
-    const t = try cch.takeOrPrepare("A", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
 
     // DDL-style invalidation while the statement is checked out.
     cch.evictAll(&ctx, testDeinitCount);
@@ -593,7 +687,7 @@ test "PreparedCache: oversized SQL bypasses the cache" {
     try std.testing.expect(!p2.cached);
     try std.testing.expectEqual(@as(usize, 2), ctx.prepare_count); // never cached
 
-    const t = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(t.slot == null);
 
     // Short SQL still caches.
@@ -641,7 +735,7 @@ test "PreparedCache: stats counts hits, cold misses and prepares" {
     // and the query path share one counter: a statement cached by one and
     // taken by the other is a hit, not a second kind of anything.
     _ = try cch.getOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
-    const t = try cch.takeOrPrepare("B", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("B", &ctx, testPrepare, &ctx, testDeinitCount);
     st = cch.stats();
     try std.testing.expectEqual(@as(usize, 2), st.hits);
     try std.testing.expectEqual(@as(usize, 2), st.misses);
@@ -657,7 +751,7 @@ test "PreparedCache: stats separates a contended miss from a cold one" {
     var ctx = TestCtx{};
 
     _ = try cch.getOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
-    const t = try cch.takeOrPrepare("A", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
     const before = cch.stats();
 
     // The SQL *is* in the cache, but its entry is checked out: a fresh
@@ -697,8 +791,8 @@ test "PreparedCache: stats counts an LRU eviction and an entry no slot could tak
     // Every slot checked out (C and B survived the eviction): the next miss
     // prepares a statement the cache cannot keep, which is its own counter —
     // and it is not an eviction (no cache-owned handle was released).
-    const tc = try cch.takeOrPrepare("C", &ctx, testPrepare);
-    const tb = try cch.takeOrPrepare("B", &ctx, testPrepare);
+    const tc = try cch.takeOrPrepare("C", &ctx, testPrepare, &ctx, testDeinitCount);
+    const tb = try cch.takeOrPrepare("B", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(tc.slot != null and tb.slot != null);
     const p = try cch.getOrPrepare("D", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(!p.cached);
@@ -716,7 +810,7 @@ test "PreparedCache: stats counts evictAll by entry, and the stale return it cau
 
     _ = try cch.getOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
     _ = try cch.getOrPrepare("B", &ctx, testPrepare, &ctx, testDeinitCount);
-    const t = try cch.takeOrPrepare("A", &ctx, testPrepare);
+    const t = try cch.takeOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
 
     // DDL invalidation drops the one non-taken entry (B) and leaves A's slot
     // to the iterator that owns it — counted by entry, so the checked-out one
@@ -742,24 +836,32 @@ test "PreparedCache: stats counts a failed-take release, cached or not" {
     // The v0.85 shape: the query path checked A out, then failed before a Rows
     // iterator took ownership. The slot goes back — a `returned`, never a
     // `released_uncached`, because the handle is still the cache's.
-    const hit_take = try cch.takeOrPrepare("A", &ctx, testPrepare);
+    const hit_take = try cch.takeOrPrepare("A", &ctx, testPrepare, &ctx, testDeinitCount);
     cch.releaseTaken(hit_take.slot, hit_take.stmt, &ctx, testDeinitCount);
     var st = cch.stats();
     try std.testing.expectEqual(@as(usize, 1), st.returned);
     try std.testing.expectEqual(@as(usize, 0), st.released_uncached);
     try std.testing.expectEqual(@as(usize, 0), st.stale_returns);
 
-    // A take that missed: the handle is the caller's, and releasing it is not
-    // a cache event — nothing was cached to lose.
-    const miss_take = try cch.takeOrPrepare("B", &ctx, testPrepare);
-    try std.testing.expect(miss_take.slot == null);
-    cch.releaseTaken(miss_take.slot, miss_take.stmt, &ctx, testDeinitCount);
+    // A cold take that inserts: releaseTaken is still a `returned` (the
+    // handle is the cache's now), not `released_uncached`.
+    const cold_take = try cch.takeOrPrepare("B", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expect(cold_take.slot != null);
+    cch.releaseTaken(cold_take.slot, cold_take.stmt, &ctx, testDeinitCount);
     st = cch.stats();
-    try std.testing.expectEqual(@as(usize, 1), st.released_uncached);
-    try std.testing.expectEqual(@as(usize, 1), st.returned);
-    // The take itself was a cold miss and a prepare, like any other.
+    try std.testing.expectEqual(@as(usize, 2), st.returned);
+    try std.testing.expectEqual(@as(usize, 0), st.released_uncached);
     try std.testing.expectEqual(@as(usize, 2), st.misses);
     try std.testing.expectEqual(@as(usize, 2), st.prepares);
+
+    // Oversized SQL is the remaining `slot == null` path: releasing it is
+    // not a cache event — nothing was cached to lose.
+    var short: PreparedCacheSized(2, *anyopaque, 4) = .{};
+    const oversized = try short.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
+    try std.testing.expect(oversized.slot == null);
+    short.releaseTaken(oversized.slot, oversized.stmt, &ctx, testDeinitCount);
+    try std.testing.expectEqual(@as(usize, 1), short.stats().released_uncached);
+    try std.testing.expectEqual(@as(usize, 1), short.stats().oversized_bypass);
 }
 
 test "PreparedCache: stats counts the oversized-SQL bypass" {
@@ -1073,7 +1175,7 @@ const CacheStressWorker = struct {
             // reserved for the whole hold, exactly like the driver holding
             // its mutex until the Rows iterator deinits.
             self.state.mutex.lock();
-            const t = self.state.cache.takeOrPrepare(sql_query, self.state, stressPrepare) catch {
+            const t = self.state.cache.takeOrPrepare(sql_query, self.state, stressPrepare, self.state, stressDeinit) catch {
                 self.state.mutex.unlock();
                 _ = self.state.prepare_errors.fetchAdd(1, .monotonic);
                 continue;
@@ -1126,7 +1228,7 @@ const CacheStressWorker = struct {
             if (t.slot) |slot| {
                 self.state.cache.returnStmt(slot, t.stmt, self.state, stressDeinit);
             } else {
-                // Uncached take (cache miss): caller-owned, released here.
+                // Uncached take (oversized or all slots taken): caller-owned.
                 stressDeinit(self.state, t.stmt);
             }
             self.state.mutex.unlock();

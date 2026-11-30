@@ -4,6 +4,77 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`OnlyIn(arena)`** — arena-owned twin of `Only()`, matching `AllIn` /
+  `FirstIn` / `SaveIn`. `arena.deinit()` is the release; do not call
+  `deinitEntity` / `deinitRow` on the result.
+- **`compose.yaml`** — optional local MariaDB 10.11 + `pgvector/pgvector:pg17`
+  matching the CI integration services, so MySQL-dialect behaviour can be
+  reproduced against the same server CI uses.
+
+### Fixed
+
+- **`PreparedCache.takeOrPrepare` now inserts on a cold miss.** The query()
+  path (SQLite/MySQL) only ever calls `takeOrPrepare`; before this it prepared
+  a statement, returned `slot = null`, and `Rows.deinit` finalized it — so
+  SELECT traffic with a cache attached had a 0% hit rate. Misses now insert
+  (marking the slot taken) the way `getOrPrepare` already did; `slot` is
+  `null` only for oversized SQL or when every slot is checked out.
+  `takeOrPrepare` takes `deinitCtx`/`deinitFn` like `getOrPrepare` (needed to
+  evict on a full cache). Unit tests pin miss→return→hit without an `exec`
+  warmup; the MySQL integration case scopes the two queries so the first
+  returns before the second take, and asserts `cacheStats()`.
+- **`Only()` + `joinEdge` no longer drops the eager edge.** `Only` used to
+  run the singularity `rows.next()` before `loadJoinedEdges`, so on
+  SQLite/MySQL the statement had already stepped to EOF and the join scan
+  read nothing. Joins load from the first row first now; `Only` also sets
+  `LIMIT 2` (mirroring `First`'s `LIMIT 1`) so a non-singular match fails
+  without streaming the table. `loadJoinedEdges` releases a scanned target
+  through `deinitEagerTarget` when the one-element slice allocation fails.
+- **The pool no longer holds its mutex across leak-`ROLLBACK`, idle `ping`,
+  or `close()`.** `closeConnection` split into `unlinkConnection` (under the
+  lock) and `destroyConnection` (outside it). `release` drops the lock across
+  a leaked-transaction `ROLLBACK` (the entry stays out of `available` for the
+  round trip); `pingIdleConnections` pops one idle entry, pings unlocked, then
+  puts it back or destroys it; idle eviction on borrow and `reapIdleConnections`
+  destroy after unlock too. A regression test gates a stuck `ROLLBACK` the same
+  way v0.97.2 gated a stuck `openConnection`: `stats()` must still complete
+  while the rollback is in flight. Closes the Known note from v0.97.3.
+- **CI `actions/cache` keys no longer hash a missing file.** The three jobs
+  keyed on `hashFiles('.zig-cache/never_was_here')`, which is always empty, so
+  the key never moved across Zig upgrades. Keys are now
+  `zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/sql/*_include.h') }}`
+  with a versioned `restore-keys` prefix.
+- **PostgreSQL `bindParams` no longer embeds a double NUL in int/float
+  text.** `printSentinel("{d}\x00", …)` already appends a trailing NUL; the
+  format's own `\x00` truncated the digit string libpq was handed.
+
+### Changed
+
+- **Toolchain pin moved from Zig 0.17.0 to 0.17.1.** CI installs 0.17.1,
+  `build.zig.zon`'s `minimum_zig_version` is `"0.17.1"`, and the READMEs /
+  `CONTRIBUTING.md` / `AGENTS.md` / `docs/RELEASING.md` / `docs/UPGRADING.md`
+  §8 name the same release. 0.17.1 is a bug-fix release; no source changes
+  were required.
+- **`PreparedCache` entries store a Wyhash of the SQL** and `findEntry`
+  compares the hash (+ length) before the full byte scan — cold-tail hits no
+  longer pay a full `eql` against every longer-prefix sibling.
+- **`PlainFields` / eager join targets only carry `json_arena` when the
+  target has a JSON field**, matching `Entity`. Non-JSON `WithEdge` /
+  `joinEdge` rows no longer allocate+destroy an `ArenaAllocator` per target.
+- **`BulkInsert` / `BulkUpdate` / `BulkDelete` inherit the entity client's
+  `Logger`.** They previously dropped `self.logger`, so bulk writes were
+  invisible to slow-query / SQL-audit sinks.
+- **MySQL result binding no longer allocates unused int/float scratch
+  lists** — every column is bound as `MYSQL_TYPE_STRING` and read through
+  `string_buffers`.
+- **PostgreSQL `SET statement_timeout` uses a stack buffer** instead of two
+  heap allocations per deadline change.
+- **Named row scans and eager FK probes cache column indices** for the
+  duration of a row / result set (`scanRowNamedImpl` resolves once per call;
+  `loadEdgePath` / `loadJoinedEdges` reuse `__fk` / PK probes across rows).
+
 ## [0.97.3] - 2026-11-16
 
 ### Added
@@ -22,16 +93,6 @@ All notable changes to this project will be documented in this file.
   `PoolWaitTimeout` — with the transaction unharmed — rather than deadlock.
 - `docs/BEST_PRACTICES.md` gained the matching two rules ("release before
   borrowing again", "a cancelled borrower leaks its connection").
-
-### Known
-
-- `release` still runs one network round trip under the pool mutex: the
-  `ROLLBACK` it issues when a connection comes back *inside* a transaction
-  (`closeConnection`'s `PQfinish` is the same shape). Measured need so far is
-  low — a caller that commits or rolls back before returning never takes that
-  branch — but it is the last instance of the class fixed in v0.97.2 (a slow
-  socket under the pool lock stalls every borrower and every release), and it is
-  recorded here rather than silently left as the odd one out.
 
 ## [0.97.2] - 2026-11-13
 

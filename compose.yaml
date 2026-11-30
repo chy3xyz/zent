@@ -1,0 +1,42 @@
+# Local stand-ins for the CI integration services in
+# `.github/workflows/ci.yml`. Start with:
+#
+#   docker compose up -d
+#
+# then, in another shell:
+#
+#   PG_DSN="host=127.0.0.1 dbname=zent_test user=postgres password=postgres" \
+#   MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASS=root MYSQL_DB=zent_test \
+#   zig build test-integration
+#
+# MariaDB 10.11 (not MySQL 8/9) is intentional: CI's `mysql` service is
+# MariaDB, and MySQL 8+ diverges on DEFAULT quoting, expression indexes, and
+# prepared `BEGIN` — see AGENTS.md "Two servers, one file".
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: zent_test
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mariadb:
+    image: mariadb:10.11
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: zent_test
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

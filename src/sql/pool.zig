@@ -62,13 +62,12 @@ pub fn ConnPool(comptime D: type) type {
         /// after the driver call. Callbacks should still be fast and
         /// non-blocking to avoid delaying the caller.
         ///
-        /// The borrow-path health check no longer runs under the mutex: the
-        /// entry is selected and marked under it, then pinged after it is
-        /// released, so `health_check_on_borrow` no longer serializes concurrent
-        /// borrows. Two things still touch the driver with the mutex held —
-        /// `openConnection` (only when the pool is below `max_connections`) and
-        /// `pingIdleConnections` — because both decide pool bookkeeping as they
-        /// go.
+        /// Driver I/O no longer runs under the mutex: the borrow-path health
+        /// check, `openConnection`, leak-`ROLLBACK` on `release`, and
+        /// `pingIdleConnections` all drop the lock across the network round
+        /// trip. Bookkeeping (list edits, `pending_connects`, waiter tickets)
+        /// stays under the mutex; `close()` on a dropped connection runs only
+        /// after the entry has been unlinked.
         pub const Metrics = struct {
             /// Called when a connection is successfully borrowed.
             /// `wait_ms` is the total time spent waiting for a connection.
@@ -339,15 +338,16 @@ pub fn ConnPool(comptime D: type) type {
             return error.MissingConnectFactory;
         }
 
-        /// Close a connection and remove it from the pool.
-        /// The caller must hold `self.mutex`.
+        /// Remove a connection from the pool lists. The caller must hold
+        /// `self.mutex`. Does **not** close the driver — that is a network
+        /// round trip and belongs outside the lock via `destroyConnection`.
         ///
         /// Entries are heap-allocated and never move, so removal is by pointer
         /// identity from both lists — no `swapRemove` and no pointer-patching.
-        /// The entry being closed is never currently borrowed (callers only
-        /// close idle or freshly-opened-but-failed entries), so it can appear
-        /// in `available` at most once.
-        fn closeConnection(self: *Self, entry: *PooledEntry) void {
+        /// The entry being unlinked is never currently borrowed by another
+        /// thread (callers only drop idle, health-failed, or self-held
+        /// entries), so it can appear in `available` at most once.
+        fn unlinkConnection(self: *Self, entry: *PooledEntry) *PooledEntry {
             const all_idx = for (self.all.items, 0..) |item, i| {
                 if (item == entry) break i;
             } else unreachable;
@@ -359,9 +359,31 @@ pub fn ConnPool(comptime D: type) type {
                     break;
                 }
             }
+            return entry;
+        }
 
+        /// Close the driver and free the entry. Must **not** hold `self.mutex`
+        /// — `conn.close()` may block on the socket.
+        fn destroyConnection(self: *Self, entry: *PooledEntry) void {
             entry.conn.close();
             self.allocator.destroy(entry);
+        }
+
+        /// Destroy every entry in `doomed`. Caller must not hold `self.mutex`.
+        fn destroyConnections(self: *Self, doomed: *std.ArrayListUnmanaged(*PooledEntry)) void {
+            for (doomed.items) |entry| self.destroyConnection(entry);
+            doomed.clearRetainingCapacity();
+        }
+
+        /// Unlink `entry` and park it on `doomed` for an unlocked destroy. On
+        /// append OOM the entry is closed under the lock rather than leaked —
+        /// that path is cold (the lists are pre-reserved to `max_connections`).
+        fn unlinkForDestroy(self: *Self, entry: *PooledEntry, doomed: *std.ArrayListUnmanaged(*PooledEntry)) void {
+            const e = self.unlinkConnection(entry);
+            doomed.append(self.allocator, e) catch {
+                e.conn.close();
+                self.allocator.destroy(e);
+            };
         }
 
         /// What `selectNoLock` decided: hand out this idle entry, or open one.
@@ -377,9 +399,10 @@ pub fn ConnPool(comptime D: type) type {
 
         /// Non-blocking selection: hand out an idle connection (evicting stale
         /// ones) or open a new one, marking it borrowed. No health check runs
-        /// here — `tryBorrowNoLock` runs that after dropping the mutex. The
-        /// caller must hold `self.mutex`.
-        fn selectNoLock(self: *Self) ?Selection {
+        /// here — `tryBorrowNoLock` runs that after dropping the mutex. Stale
+        /// idle entries are unlinked onto `doomed` for an unlocked destroy.
+        /// The caller must hold `self.mutex`.
+        fn selectNoLock(self: *Self, doomed: *std.ArrayListUnmanaged(*PooledEntry)) ?Selection {
             // Each attempt answers for itself; a later success means the earlier
             // reason no longer matters.
             self.last_attempt_error = null;
@@ -395,14 +418,14 @@ pub fn ConnPool(comptime D: type) type {
                     return null;
                 };
 
-                // Idle eviction: if the connection has been idle too long, close
-                // it and try the next one.
+                // Idle eviction: if the connection has been idle too long, unlink
+                // it for unlocked destroy and try the next one.
                 if (self.options.max_idle_secs > 0) {
                     if (entry.idle_since) |idle_since| {
                         const idle_secs = unixTimestamp() - idle_since;
                         if (idle_secs > self.options.max_idle_secs) {
-                            self.closeConnection(entry);
-                            // Closing frees room below `max_connections`, so a
+                            self.unlinkForDestroy(entry, doomed);
+                            // Unlinking frees room below `max_connections`, so a
                             // parked borrower may be able to open a fresh one
                             // instead of waiting out its budget.
                             self.cond.signal(self.io);
@@ -430,14 +453,42 @@ pub fn ConnPool(comptime D: type) type {
         /// only accepts a pointer its own borrower holds.
         fn tryBorrowNoLock(self: *Self, want_open: *bool) ?*PooledEntry {
             const io = self.io;
+            var doomed: std.ArrayListUnmanaged(*PooledEntry) = .empty;
+            // Safety net: any entry left on `doomed` when we return still holding
+            // the lock is closed here rather than leaked. The happy paths flush
+            // outside the lock first.
+            defer {
+                for (doomed.items) |e| {
+                    e.conn.close();
+                    self.allocator.destroy(e);
+                }
+                doomed.deinit(self.allocator);
+            }
             while (true) {
-                const selected = switch (self.selectNoLock() orelse return null) {
+                const selected = switch (self.selectNoLock(&doomed) orelse {
+                    if (doomed.items.len > 0) {
+                        self.mutex.unlock(io);
+                        self.destroyConnections(&doomed);
+                        self.mutex.lockUncancelable(io);
+                    }
+                    return null;
+                }) {
                     .open => {
                         want_open.* = true;
+                        if (doomed.items.len > 0) {
+                            self.mutex.unlock(io);
+                            self.destroyConnections(&doomed);
+                            self.mutex.lockUncancelable(io);
+                        }
                         return null;
                     },
                     .entry => |entry| entry,
                 };
+                if (doomed.items.len > 0) {
+                    self.mutex.unlock(io);
+                    self.destroyConnections(&doomed);
+                    self.mutex.lockUncancelable(io);
+                }
                 if (!self.options.health_check_on_borrow) return selected;
 
                 self.mutex.unlock(io);
@@ -447,8 +498,8 @@ pub fn ConnPool(comptime D: type) type {
                 if (checked) |_| {
                     return selected;
                 } else |err| {
-                    self.closeConnection(selected);
-                    // Closing frees room below `max_connections`, so a parked
+                    self.unlinkForDestroy(selected, &doomed);
+                    // Unlinking frees room below `max_connections`, so a parked
                     // borrower may be able to open a fresh one instead of
                     // waiting out its budget.
                     self.cond.signal(io);
@@ -459,6 +510,9 @@ pub fn ConnPool(comptime D: type) type {
                     // would claim the pool is too small, which it is not — the
                     // pool just made room by closing this entry.
                     self.last_attempt_error = err;
+                    self.mutex.unlock(io);
+                    self.destroyConnections(&doomed);
+                    self.mutex.lockUncancelable(io);
                     continue;
                 }
             }
@@ -522,10 +576,11 @@ pub fn ConnPool(comptime D: type) type {
             if (ping) {
                 if (entry.conn.asDriver().ping()) |_| {} else |err| {
                     self.mutex.lockUncancelable(io);
-                    self.closeConnection(entry);
+                    const doomed = self.unlinkConnection(entry);
                     self.last_attempt_error = err;
                     self.cond.signal(io);
                     self.mutex.unlock(io);
+                    self.destroyConnection(doomed);
                     return null;
                 }
             }
@@ -909,70 +964,101 @@ pub fn ConnPool(comptime D: type) type {
             // path stays silent. The callback fires after the mutex is
             // released so it can safely re-enter the pool.
             var notify_release = false;
-            {
-                self.mutex.lockUncancelable(io);
-                defer self.mutex.unlock(io);
-                if (self.closed) return;
-                const found = for (self.all.items) |item| {
-                    if (item == entry) break true;
-                } else false;
-                if (!found) return;
+            var to_destroy: ?*PooledEntry = null;
 
-                // 连接已死（Lost connection）→ 直接关闭丢弃，不再回池复用；
-                // 否则后续操作触碰 libmysql 已释放句柄会段错误。
-                if (@hasField(D, "dead") and conn.dead) {
-                    self.closeConnection(entry);
-                    self.cond.signal(io);
-                    return;
-                }
-
-                // Transaction leak protection: if the connection was returned with
-                // an active transaction, roll it back before returning it to the
-                // pool. A rollback that **fails** is not ignorable: the connection
-                // may still be inside that transaction, and the next borrower would
-                // then run its statements inside someone else's transaction — the
-                // silent-state-divergence shape this pool has been bitten by
-                // before. A connection we could not clean is dropped, not handed on.
-                if (conn.asDriver().inTransaction()) {
-                    if (conn.asDriver().exec("ROLLBACK", &.{})) |_| {
-                        // MySQL tracks transaction state client-side; clear the
-                        // stale flag only after a rollback that actually worked.
-                        if (@hasField(D, "in_tx")) {
-                            conn.in_tx = false;
-                        }
-                    } else |_| {
-                        self.closeConnection(entry);
-                        self.cond.signal(io);
-                        return;
-                    }
-                }
-
-                // Max lifetime eviction: close connections that have lived too long.
-                var evicted = false;
-                if (self.options.max_lifetime_secs > 0) {
-                    const age_secs = unixTimestamp() - entry.created_at;
-                    if (age_secs > self.options.max_lifetime_secs) {
-                        self.closeConnection(entry);
-                        self.cond.signal(io);
-                        evicted = true;
-                    }
-                }
-
-                // Bookkeeping failure is fatal for this entry: close it rather than
-                // leaving a borrowed connection unreachable. `closeConnection`
-                // frees the entry, so it must not be touched afterwards.
-                if (!evicted) {
-                    if (self.available.append(self.allocator, entry)) |_| {
-                        entry.idle_since = unixTimestamp();
-                        entry.borrowed_at = null;
-                    } else |_| {
-                        self.closeConnection(entry);
-                    }
-                    self.cond.signal(io);
-                }
-                notify_release = true;
+            self.mutex.lockUncancelable(io);
+            if (self.closed) {
+                self.mutex.unlock(io);
+                return;
+            }
+            const found = for (self.all.items) |item| {
+                if (item == entry) break true;
+            } else false;
+            if (!found) {
+                self.mutex.unlock(io);
+                return;
             }
 
+            // 连接已死（Lost connection）→ 直接关闭丢弃，不再回池复用；
+            // 否则后续操作触碰 libmysql 已释放句柄会段错误。
+            if (@hasField(D, "dead") and conn.dead) {
+                to_destroy = self.unlinkConnection(entry);
+                self.cond.signal(io);
+                self.mutex.unlock(io);
+                self.destroyConnection(to_destroy.?);
+                return;
+            }
+
+            // Transaction leak protection: roll back **outside** the mutex — a
+            // stuck ROLLBACK must not freeze every other borrower. The entry
+            // stays out of `available` (still "borrowed") for the round trip.
+            const needs_rollback = conn.asDriver().inTransaction();
+            if (needs_rollback) {
+                self.mutex.unlock(io);
+                // Bool, not the error union: the success/fail branch below
+                // re-locks and must not consume `rolled` twice.
+                const rolled_ok = if (conn.asDriver().exec("ROLLBACK", &.{})) |_| true else |_| false;
+                if (rolled_ok) {
+                    // MySQL tracks transaction state client-side; clear the
+                    // stale flag only after a rollback that actually worked.
+                    if (@hasField(D, "in_tx")) {
+                        conn.in_tx = false;
+                    }
+                }
+                self.mutex.lockUncancelable(io);
+                if (self.closed) {
+                    // `deinit` owns every entry still in `all`.
+                    self.mutex.unlock(io);
+                    return;
+                }
+                const still = for (self.all.items) |item| {
+                    if (item == entry) break true;
+                } else false;
+                if (!still) {
+                    self.mutex.unlock(io);
+                    return;
+                }
+                if (!rolled_ok) {
+                    // A rollback that **fails** is not ignorable: the connection
+                    // may still be inside that transaction, and the next borrower
+                    // would then run its statements inside someone else's
+                    // transaction. Drop it, do not hand it on.
+                    to_destroy = self.unlinkConnection(entry);
+                    self.cond.signal(io);
+                    self.mutex.unlock(io);
+                    self.destroyConnection(to_destroy.?);
+                    return;
+                }
+                // Fall through to lifetime / available under the lock.
+            }
+
+            // Max lifetime eviction / return to available — bookkeeping only.
+            var evicted = false;
+            if (self.options.max_lifetime_secs > 0) {
+                const age_secs = unixTimestamp() - entry.created_at;
+                if (age_secs > self.options.max_lifetime_secs) {
+                    to_destroy = self.unlinkConnection(entry);
+                    self.cond.signal(io);
+                    evicted = true;
+                }
+            }
+
+            // Bookkeeping failure is fatal for this entry: unlink it rather than
+            // leaving a borrowed connection unreachable. Destroy happens after
+            // the unlock below.
+            if (!evicted) {
+                if (self.available.append(self.allocator, entry)) |_| {
+                    entry.idle_since = unixTimestamp();
+                    entry.borrowed_at = null;
+                } else |_| {
+                    to_destroy = self.unlinkConnection(entry);
+                }
+                self.cond.signal(io);
+            }
+            notify_release = true;
+            self.mutex.unlock(io);
+
+            if (to_destroy) |e| self.destroyConnection(e);
             if (notify_release) {
                 if (self.options.metrics.onRelease) |cb| cb(self.options.metrics.context);
             }
@@ -982,9 +1068,20 @@ pub fn ConnPool(comptime D: type) type {
         /// idle for longer than `max_idle_secs`. Returns the number of reaped connections.
         pub fn reapIdleConnections(self: *Self, max_idle_secs: i64) usize {
             const io = self.io;
+            var doomed: std.ArrayListUnmanaged(*PooledEntry) = .empty;
+            defer {
+                for (doomed.items) |e| {
+                    e.conn.close();
+                    self.allocator.destroy(e);
+                }
+                doomed.deinit(self.allocator);
+            }
+
             self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            if (self.closed or max_idle_secs <= 0) return 0;
+            if (self.closed or max_idle_secs <= 0) {
+                self.mutex.unlock(io);
+                return 0;
+            }
 
             const now = unixTimestamp();
             var reaped: usize = 0;
@@ -994,17 +1091,18 @@ pub fn ConnPool(comptime D: type) type {
                 const entry = self.available.items[i];
                 if (entry.idle_since) |idle_since| {
                     if (now - idle_since >= max_idle_secs) {
-                        // closeConnection removes the entry from both lists;
-                        // iterating in reverse makes the orderedRemove safe.
-                        self.closeConnection(entry);
+                        // Unlink under the lock; destroy after unlock.
+                        self.unlinkForDestroy(entry, &doomed);
                         reaped += 1;
                     }
                 }
             }
-            // Closing connections frees room below `max_connections`, so blocked
+            // Unlinking frees room below `max_connections`, so blocked
             // borrowers may be able to open a fresh one instead of waiting out
             // their `max_wait_ms` budget.
             if (reaped > 0) self.cond.broadcast(io);
+            self.mutex.unlock(io);
+            self.destroyConnections(&doomed);
             return reaped;
         }
 
@@ -1063,30 +1161,65 @@ pub fn ConnPool(comptime D: type) type {
 
         /// Actively ping all idle connections in the pool and drop dead ones.
         /// Returns the count of remaining healthy idle connections.
+        ///
+        /// Each ping runs **outside** the mutex: the entry is popped from
+        /// `available` (so no other borrower can take it), pinged unlocked,
+        /// then either put back or unlinked and destroyed. One slow/half-open
+        /// socket therefore cannot freeze every concurrent `borrow`/`release`.
         pub fn pingIdleConnections(self: *Self) usize {
             const io = self.io;
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            if (self.closed) return 0;
-
-            var i: usize = self.available.items.len;
             var healthy: usize = 0;
             var dropped: usize = 0;
-            while (i > 0) {
-                i -= 1;
-                const entry = self.available.items[i];
-                entry.conn.asDriver().ping() catch {
-                    // closeConnection removes the entry from both lists;
-                    // iterating in reverse makes the orderedRemove safe.
-                    self.closeConnection(entry);
-                    dropped += 1;
-                    continue;
+
+            while (true) {
+                self.mutex.lockUncancelable(io);
+                if (self.closed) {
+                    self.mutex.unlock(io);
+                    break;
+                }
+                const entry = self.available.pop() orelse {
+                    self.mutex.unlock(io);
+                    break;
                 };
-                healthy += 1;
+                // Out of `available`, still in `all` — same shape as a borrow.
+                self.mutex.unlock(io);
+
+                const ok = entry.conn.asDriver().ping();
+
+                self.mutex.lockUncancelable(io);
+                if (self.closed) {
+                    // `deinit` owns every entry still in `all`; do not put it
+                    // back into `available`.
+                    self.mutex.unlock(io);
+                    break;
+                }
+                if (ok) |_| {
+                    if (self.available.append(self.allocator, entry)) |_| {
+                        healthy += 1;
+                        self.mutex.unlock(io);
+                    } else |_| {
+                        // Cannot return it — drop rather than leave it borrowed.
+                        const doomed = self.unlinkConnection(entry);
+                        self.cond.signal(io);
+                        self.mutex.unlock(io);
+                        self.destroyConnection(doomed);
+                        dropped += 1;
+                    }
+                } else |_| {
+                    const doomed = self.unlinkConnection(entry);
+                    self.cond.signal(io);
+                    self.mutex.unlock(io);
+                    self.destroyConnection(doomed);
+                    dropped += 1;
+                }
             }
             // Dropping dead connections frees room below `max_connections`, so
             // blocked borrowers may be able to open a fresh one.
-            if (dropped > 0) self.cond.broadcast(io);
+            if (dropped > 0) {
+                self.mutex.lockUncancelable(io);
+                self.cond.broadcast(io);
+                self.mutex.unlock(io);
+            }
             return healthy;
         }
 
@@ -2435,8 +2568,9 @@ test "ConnPool never aliases a borrowed entry when another is closed" {
     {
         const io = pool.io;
         pool.mutex.lockUncancelable(io);
-        pool.closeConnection(other);
+        const doomed = pool.unlinkConnection(other);
         pool.mutex.unlock(io);
+        pool.destroyConnection(doomed);
     }
     try std.testing.expectEqual(@as(usize, 1), MockDriver.closes);
 
@@ -3863,13 +3997,13 @@ test "ConnPool stress: eviction racing with borrow never recycles a live connect
     var spawned: usize = 0;
     for (&workers, &threads, 0..) |*worker, *thread, i| {
         // One borrower in four drops the connection it was given instead of
-        // pooling it, so `closeConnection` keeps running against live borrows
-        // while the other three hand connections back and forth — which is what
-        // keeps both halves of the race alive at once: entries being closed,
-        // and entries being lent and returned. Leaving most of the borrowers
-        // pooling their connections also keeps the pool from draining to
-        // nothing, where every borrow would have no choice but to open a
-        // connection and the entries would never be shared at all.
+        // pooling it, so `unlinkConnection`/`destroyConnection` keep running
+        // against live borrows while the other three hand connections back and
+        // forth — which is what keeps both halves of the race alive at once:
+        // entries being closed, and entries being lent and returned. Leaving
+        // most of the borrowers pooling their connections also keeps the pool
+        // from draining to nothing, where every borrow would have no choice
+        // but to open a connection and the entries would never be shared at all.
         worker.* = .{
             .state = &state,
             .pool = &pool,
@@ -3989,6 +4123,119 @@ test "ConnPool stress: every parked waiter is served when connections come back"
     try std.testing.expectEqual(@as(usize, 0), state.borrow_errors.load(.monotonic));
     try std.testing.expectEqual(@as(usize, max_connections + waiters * cycles), state.borrows);
     try expectStressInvariants(&state, &pool, max_connections);
+}
+
+test "ConnPool does not hold its mutex while rolling back a leaked transaction" {
+    // Twin of the openConnection regression: a stuck `ROLLBACK` on `release`
+    // used to run under the pool mutex, so one half-open socket froze every
+    // concurrent borrow/release/stats. The entry stays out of `available`
+    // for the round trip; the lock does not.
+    const allocator = std.heap.page_allocator;
+    const Result = driver.Result;
+
+    const Gate = struct {
+        var open = std.atomic.Value(bool).init(true);
+        var entered = std.atomic.Value(bool).init(false);
+        var stats_done = std.atomic.Value(bool).init(false);
+        var next_id: usize = 0;
+
+        const SlowTx = struct {
+            id: usize = 0,
+
+            pub fn asDriver(self: *@This()) driver.Driver {
+                return .{ .ptr = self, .vtable = &vtable };
+            }
+            pub fn close(self: *@This()) void {
+                _ = self;
+            }
+
+            fn gExec(_: *anyopaque, _: ?*const driver.ExecutionContext, sql: []const u8, _: []const Value) driver.Error!Result {
+                if (std.mem.eql(u8, sql, "ROLLBACK")) {
+                    entered.store(true, .release);
+                    while (!open.load(.acquire)) std.Thread.yield() catch {};
+                }
+                return .{ .rows_affected = 0, .last_insert_id = null, .rows_affected_known = true };
+            }
+            fn gQuery(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Rows {
+                unreachable;
+            }
+            fn gBeginTx(_: *anyopaque) driver.Error!driver.Tx {
+                unreachable;
+            }
+            fn gBeginSavepoint(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+                unreachable;
+            }
+            fn gClose(_: *anyopaque) void {
+                unreachable;
+            }
+            fn gDialect(_: *anyopaque) Dialect {
+                return .sqlite;
+            }
+            fn gPing(_: *anyopaque) driver.Error!void {}
+            fn gInTransaction(_: *anyopaque) bool {
+                return true;
+            }
+
+            const vtable = driver.Driver.VTable{
+                .exec = gExec,
+                .query = gQuery,
+                .beginTx = gBeginTx,
+                .close = gClose,
+                .dialect = gDialect,
+                .ping = gPing,
+                .inTransaction = gInTransaction,
+                .beginSavepoint = gBeginSavepoint,
+            };
+        };
+
+        fn connect(a: std.mem.Allocator) !SlowTx {
+            _ = a;
+            next_id += 1;
+            return .{ .id = next_id };
+        }
+
+        fn releaseHold(pool: *ConnPool(SlowTx), conn: *SlowTx) void {
+            pool.release(conn);
+        }
+
+        fn readStats(pool: *ConnPool(SlowTx)) void {
+            _ = pool.stats();
+            stats_done.store(true, .release);
+        }
+    };
+
+    var pool = try ConnPool(Gate.SlowTx).init(allocator, .{
+        .connect = Gate.connect,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    const held = try pool.borrow();
+    Gate.open.store(false, .release);
+    Gate.entered.store(false, .release);
+    Gate.stats_done.store(false, .release);
+
+    const releaser = try std.Thread.spawn(.{}, Gate.releaseHold, .{ &pool, held });
+    var spins: usize = 0;
+    while (!Gate.entered.load(.acquire) and spins < 200_000) : (spins += 1) {
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(Gate.entered.load(.acquire));
+
+    const reader = try std.Thread.spawn(.{}, Gate.readStats, .{&pool});
+    var waited: usize = 0;
+    while (!Gate.stats_done.load(.acquire) and waited < 200) : (waited += 1) {
+        std.Io.sleep(pool.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    const blocked = !Gate.stats_done.load(.acquire);
+
+    Gate.open.store(true, .release);
+    releaser.join();
+    reader.join();
+
+    try std.testing.expect(!blocked);
 }
 
 test "ConnPool does not hold its mutex while a connection is opening" {

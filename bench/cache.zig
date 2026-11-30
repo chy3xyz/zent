@@ -123,10 +123,10 @@ fn benchCacheTakeReturn(allocator: std.mem.Allocator, io: std.Io) !Result {
     // One-shot correctness check: take reserves the slot, return makes the
     // same statement available again without a new prepare.
     {
-        const t = try cch.takeOrPrepare(sqls[0], &stub, stubPrepare);
+        const t = try cch.takeOrPrepare(sqls[0], &stub, stubPrepare, &stub, stubDeinit);
         if (t.slot == null or t.stmt != p.stmt) return error.BenchmarkMismatch;
         cch.returnStmt(t.slot.?, t.stmt, &stub, stubDeinit);
-        const t2 = try cch.takeOrPrepare(sqls[0], &stub, stubPrepare);
+        const t2 = try cch.takeOrPrepare(sqls[0], &stub, stubPrepare, &stub, stubDeinit);
         if (t2.slot == null or t2.stmt != p.stmt) return error.BenchmarkMismatch;
         if (stub.prepare_count != 1) return error.BenchmarkMismatch;
         cch.returnStmt(t2.slot.?, t2.stmt, &stub, stubDeinit);
@@ -136,7 +136,7 @@ fn benchCacheTakeReturn(allocator: std.mem.Allocator, io: std.Io) !Result {
     return main.runForCtx(io, std.time.ns_per_s, &ctx, struct {
         fn body(ptr: *anyopaque) !void {
             const c: *TakeCtx = @ptrCast(@alignCast(ptr));
-            const t = try c.cch.takeOrPrepare(c.sql, c.stub, stubPrepare);
+            const t = try c.cch.takeOrPrepare(c.sql, c.stub, stubPrepare, c.stub, stubDeinit);
             if (t.slot == null) return error.BenchmarkMismatch;
             c.cch.returnStmt(t.slot.?, t.stmt, c.stub, stubDeinit);
         }

@@ -112,7 +112,7 @@ red in CI. Run the gates the way CI runs them.
 
 ## Zig version pin
 
-zent targets **Zig 0.17.0** (the stable release; `minimum_zig_version` in
+zent targets **Zig 0.17.1** (the stable release; `minimum_zig_version` in
 `build.zig.zon` names it), and CI installs exactly that version. `0.17.0-dev.*`
 snapshots sort below the release and are refused. When moving the pin:
 

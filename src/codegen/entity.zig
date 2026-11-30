@@ -11,11 +11,15 @@ fn PlainFields(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
     _ = infos;
     comptime {
         @setEvalBranchQuota(budget.flat);
-        // +1 for the json_arena member so eager-loaded targets get the same
-        // arena-based JSON ownership contract as full entities.
-        var field_names: [info.fields.len + 1][:0]const u8 = undefined;
-        var field_types: [info.fields.len + 1]type = undefined;
-        var field_attrs: [info.fields.len + 1]std.lang.Type.Struct.FieldAttributes = undefined;
+        // Same contract as `Entity`: only a target that actually holds a JSON
+        // field gets `json_arena`. An unconditional member made every
+        // `WithEdge` / `joinEdge` row allocate+destroy an ArenaAllocator even
+        // when the target had nothing for it to own.
+        const needs_arena = hasJsonStructField(info);
+        const field_count = info.fields.len + @as(usize, @intFromBool(needs_arena));
+        var field_names: [field_count][:0]const u8 = undefined;
+        var field_types: [field_count]type = undefined;
+        var field_attrs: [field_count]std.lang.Type.Struct.FieldAttributes = undefined;
         for (info.fields, 0..) |f, i| {
             const FieldType = if (f.optional) ?f.zig_type else f.zig_type;
             field_names[i] = (f.name)[0..f.name.len :0];
@@ -26,15 +30,17 @@ fn PlainFields(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
                 .@"align" = @alignOf(FieldType),
             };
         }
-        const i = info.fields.len;
-        field_names[i] = "json_arena";
-        field_types[i] = ?*std.heap.ArenaAllocator;
-        field_attrs[i] = .{
-            .default_value_ptr = null,
-            .@"comptime" = false,
-            .@"align" = @alignOf(?*std.heap.ArenaAllocator),
-        };
-        return @Struct(.auto, null, &field_names, &field_types, &field_attrs);
+        if (needs_arena) {
+            const i = info.fields.len;
+            field_names[i] = "json_arena";
+            field_types[i] = ?*std.heap.ArenaAllocator;
+            field_attrs[i] = .{
+                .default_value_ptr = null,
+                .@"comptime" = false,
+                .@"align" = @alignOf(?*std.heap.ArenaAllocator),
+            };
+        }
+        return @Struct(.auto, null, field_names[0..field_count], field_types[0..field_count], field_attrs[0..field_count]);
     }
 }
 
@@ -806,7 +812,7 @@ test "dupeEntityTo deep-copies strings, JSON payloads and edges into an arena" {
     const PostLight = LightEntity(infos, post_info);
 
     const posts = try allocator.alloc(PostLight, 1);
-    posts[0] = .{ .id = 7, .dupe_blog_id = 1, .title = try allocator.dupe(u8, "hello"), .json_arena = null, .edges = .{} };
+    posts[0] = .{ .id = 7, .dupe_blog_id = 1, .title = try allocator.dupe(u8, "hello"), .edges = .{} };
     // Real entities carry JSON payloads in a per-entity arena.
     const src_json_arena = try allocator.create(std.heap.ArenaAllocator);
     src_json_arena.* = std.heap.ArenaAllocator.init(allocator);
@@ -986,7 +992,7 @@ test "ownedCopy drops eager-loaded edges instead of aliasing them" {
     const posts = try allocator.alloc(PostLight, 1);
     // The o2m FK column the graph injects into the target, named off the
     // source entity.
-    posts[0] = .{ .id = 7, .owned_copy_blog_id = 1, .title = try allocator.dupe(u8, "hello"), .json_arena = null, .edges = .{} };
+    posts[0] = .{ .id = 7, .owned_copy_blog_id = 1, .title = try allocator.dupe(u8, "hello"), .edges = .{} };
     var src = BlogEntity{
         .id = 1,
         .name = try allocator.dupe(u8, "tech"),

@@ -202,6 +202,7 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
         pub fn BulkInsert(self: Self) !BulkInsertBuilder {
             if (info.is_view) @compileError("BulkInsert is not supported for view entities");
             var bb = try BulkInsertBuilder.init(self.allocator, self.driver, self.hooks, self.privacy_ctx);
+            bb.logger = self.logger;
             bb.interceptors = self.interceptors;
             return bb;
         }
@@ -225,6 +226,7 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
         pub fn BulkUpdate(self: Self) BulkUpdateBuilder {
             if (info.is_view) @compileError("BulkUpdate is not supported for view entities");
             var bub = BulkUpdateBuilder.init(self.allocator, self.driver, self.hooks, self.privacy_ctx);
+            bub.logger = self.logger;
             bub.interceptors = self.interceptors;
             return bub;
         }
@@ -232,6 +234,7 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
         pub fn BulkDelete(self: Self) !BulkDeleteBuilder {
             if (info.is_view) @compileError("BulkDelete is not supported for view entities");
             var bdb = try BulkDeleteBuilder.init(self.allocator, self.driver, self.hooks, self.privacy_ctx);
+            bdb.logger = self.logger;
             bdb.interceptors = self.interceptors;
             return bdb;
         }

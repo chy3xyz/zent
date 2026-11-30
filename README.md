@@ -23,7 +23,7 @@ Current release: **v0.97.3** (package version synced to tags; see `scripts/relea
 
 ### Prerequisites
 
-- Zig `0.17.0` (stable) or newer — the release CI pins, and the one
+- Zig `0.17.1` (stable) or newer — the release CI pins, and the one
   `build.zig.zon`'s `minimum_zig_version` names, so an older build is
   refused with a clear message instead of failing somewhere inside the build.
   Dev snapshots before the 0.17.0 release are not ABI-stable: bump the pin
@@ -309,7 +309,7 @@ own name, the paths it searched and the module the consumer will fail to import
 
 Both channels work, and they are not equally robust. The environment is read
 from the process `zig build` itself runs in (`b.graph.environ_map`, which on Zig
-0.17.0 carries custom variables — verified, not assumed), so
+0.17.x carries custom variables — verified, not assumed), so
 `XCOMPILE_ROOT=/root zig build -Dtarget=…` does take effect; a value exported
 inside a wrapper that spawns another tool, or a variable that never reached the
 build process, does not. When a **parent build script** drives the build —

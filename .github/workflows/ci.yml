@@ -19,13 +19,15 @@ jobs:
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Cache Zig
         uses: actions/cache@v4
         with:
           path: ~/.cache/zig
-          key: ${{ runner.os }}-zig-${{ hashFiles('.zig-cache/never_was_here') }}
+          key: ${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/sql/sqlite3_include.h', 'src/sql/pg_include.h', 'src/sql/mysql_include.h') }}
+          restore-keys: |
+            ${{ runner.os }}-zig-0.17.1-
           enableCrossOsArchive: true
 
       - name: Install native database clients (Linux)
@@ -136,13 +138,15 @@ jobs:
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Cache Zig
         uses: actions/cache@v4
         with:
           path: ~/.cache/zig
-          key: ${{ runner.os }}-zig-${{ hashFiles('.zig-cache/never_was_here') }}
+          key: ${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/sql/sqlite3_include.h', 'src/sql/pg_include.h', 'src/sql/mysql_include.h') }}
+          restore-keys: |
+            ${{ runner.os }}-zig-0.17.1-
           enableCrossOsArchive: true
 
       - name: Install native database clients
@@ -162,13 +166,15 @@ jobs:
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Cache Zig
         uses: actions/cache@v4
         with:
           path: ~/.cache/zig
-          key: ${{ runner.os }}-zig-${{ hashFiles('.zig-cache/never_was_here') }}
+          key: ${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/sql/sqlite3_include.h', 'src/sql/pg_include.h', 'src/sql/mysql_include.h') }}
+          restore-keys: |
+            ${{ runner.os }}-zig-0.17.1-
           enableCrossOsArchive: true
 
       - name: Install native database clients
@@ -222,7 +228,7 @@ jobs:
       - name: Install Zig (zigmodu toolchain)
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build zmodu CLI from zigmodu (pinned v0.15.32)
         run: |
@@ -247,7 +253,7 @@ jobs:
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Install native database clients
         run: |

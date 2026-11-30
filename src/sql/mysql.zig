@@ -648,7 +648,7 @@ pub const MySQLDriver = struct {
         try self.ensureAlive();
         var cache_slot: ?usize = null;
         const stmt = if (self.cache) |*cached| blk: {
-            const t = try cached.takeOrPrepare(query_sql, self, prepareMySQLStmt);
+            const t = try cached.takeOrPrepare(query_sql, self, prepareMySQLStmt, {}, closeStmt);
             cache_slot = t.slot;
             break :blk t.stmt;
         } else try prepareMySQLStmt(self, query_sql);
@@ -658,7 +658,7 @@ pub const MySQLDriver = struct {
         // entry that still points at it and keeps the slot reserved — that
         // burned one slot per distinct SQL that hit and failed, until the
         // connection's prepare cache never hit again. A caller-owned handle
-        // (cache miss) is closed.
+        // (oversized SQL or no evictable slot) is closed.
         errdefer {
             if (self.cache) |*cached| {
                 _ = c.mysql_stmt_free_result(stmt);
@@ -1017,11 +1017,11 @@ pub const MySQLRows = struct {
     cache: ?*cache.PreparedCache(16, *c.MYSQL_STMT) = null,
     cache_slot: ?usize = null,
 
-    // Per-row buffer
+    // Per-row buffer. Every column is bound as MYSQL_TYPE_STRING and read
+    // through `string_buffers`; typed int/float scratch lists were allocated
+    // and never touched — dropped.
     row_bind: ?[]c.MYSQL_BIND = null,
     string_buffers: ?std.ArrayListUnmanaged([]u8) = null,
-    int_buffers: ?std.ArrayListUnmanaged(i64) = null,
-    float_buffers: ?std.ArrayListUnmanaged(f64) = null,
     null_indicators: ?std.ArrayListUnmanaged(c.my_bool) = null,
     error_indicators: ?std.ArrayListUnmanaged(c.my_bool) = null,
     lengths: ?std.ArrayListUnmanaged(c_ulong) = null,
@@ -1040,8 +1040,6 @@ pub const MySQLRows = struct {
         errdefer self.allocator.free(binds);
 
         var str_bufs = std.ArrayListUnmanaged([]u8).empty;
-        var int_bufs = std.ArrayListUnmanaged(i64).empty;
-        var float_bufs = std.ArrayListUnmanaged(f64).empty;
         var nulls = std.ArrayListUnmanaged(c.my_bool).empty;
         var errors = std.ArrayListUnmanaged(c.my_bool).empty;
         var lens = std.ArrayListUnmanaged(c_ulong).empty;
@@ -1049,10 +1047,6 @@ pub const MySQLRows = struct {
         resize_all: {
             try str_bufs.resize(self.allocator, n);
             errdefer str_bufs.deinit(self.allocator);
-            try int_bufs.resize(self.allocator, n);
-            errdefer int_bufs.deinit(self.allocator);
-            try float_bufs.resize(self.allocator, n);
-            errdefer float_bufs.deinit(self.allocator);
             try nulls.resize(self.allocator, n);
             errdefer nulls.deinit(self.allocator);
             try errors.resize(self.allocator, n);
@@ -1069,8 +1063,6 @@ pub const MySQLRows = struct {
             errdefer {
                 for (str_bufs.items[0..i]) |s| self.allocator.free(s);
                 str_bufs.deinit(self.allocator);
-                int_bufs.deinit(self.allocator);
-                float_bufs.deinit(self.allocator);
                 nulls.deinit(self.allocator);
                 errors.deinit(self.allocator);
                 lens.deinit(self.allocator);
@@ -1098,8 +1090,6 @@ pub const MySQLRows = struct {
             // Let the outer errdefer free `binds`; clean up the rest here.
             for (str_bufs.items) |s| self.allocator.free(s);
             str_bufs.deinit(self.allocator);
-            int_bufs.deinit(self.allocator);
-            float_bufs.deinit(self.allocator);
             nulls.deinit(self.allocator);
             errors.deinit(self.allocator);
             lens.deinit(self.allocator);
@@ -1108,8 +1098,6 @@ pub const MySQLRows = struct {
 
         self.row_bind = binds;
         self.string_buffers = str_bufs;
-        self.int_buffers = int_bufs;
-        self.float_buffers = float_bufs;
         self.null_indicators = nulls;
         self.error_indicators = errors;
         self.lengths = lens;
@@ -1186,14 +1174,6 @@ pub const MySQLRows = struct {
                 self.allocator.free(s);
             }
             sb_mut.deinit(self.allocator);
-        }
-        if (self.int_buffers) |ib| {
-            var ib_mut = ib;
-            ib_mut.deinit(self.allocator);
-        }
-        if (self.float_buffers) |fb| {
-            var fb_mut = fb;
-            fb_mut.deinit(self.allocator);
         }
         if (self.null_indicators) |ni| {
             var ni_mut = ni;

@@ -398,7 +398,7 @@ pub const SQLiteDriver = struct {
 
         var cache_slot: ?usize = null;
         const stmt = if (self.cache) |*cached| blk: {
-            const t = try cached.takeOrPrepare(query_sql, self.db, prepareStmtQuery);
+            const t = try cached.takeOrPrepare(query_sql, self.db, prepareStmtQuery, {}, finalizeStmt);
             cache_slot = t.slot;
             break :blk t.stmt;
         } else blk: {
@@ -422,7 +422,7 @@ pub const SQLiteDriver = struct {
         // an entry that still points at it and keeps the slot reserved — that
         // burned one slot per distinct SQL that hit and failed, until the
         // connection's prepare cache stopped answering. A caller-owned handle
-        // (cache miss) is finalized.
+        // (oversized SQL or no evictable slot) is finalized.
         errdefer {
             if (self.cache) |*cached| {
                 _ = c.sqlite3_reset(stmt);
@@ -1204,6 +1204,39 @@ test "SQLite: a failed bind returns the taken cache slot instead of stranding it
         try std.testing.expect(!e.taken);
     }
     try std.testing.expect(drv.cache.?.entries[0].stmt == cached_handle);
+}
+
+test "SQLite: query() alone warms the prepare cache" {
+    // The production SELECT path never calls exec(): takeOrPrepare must
+    // insert on a cold miss, or every query finalizes and the next one
+    // prepares again.
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    drv.cache = cache.PreparedCache(16, *c.sqlite3_stmt){};
+
+    {
+        var rows = try drv.query("SELECT 42", &.{});
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(i64, 42), rows.next().?.getInt(0).?);
+    }
+    var st = drv.cacheStats().?;
+    try std.testing.expectEqual(@as(usize, 1), st.misses);
+    try std.testing.expectEqual(@as(usize, 1), st.prepares);
+    try std.testing.expectEqual(@as(usize, 0), st.hits);
+    try std.testing.expectEqual(@as(usize, 1), st.returned);
+    try std.testing.expectEqual(@as(usize, 1), drv.cache.?.len);
+
+    {
+        var rows = try drv.query("SELECT 42", &.{});
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(i64, 42), rows.next().?.getInt(0).?);
+    }
+    st = drv.cacheStats().?;
+    try std.testing.expectEqual(@as(usize, 1), st.hits);
+    try std.testing.expectEqual(@as(usize, 1), st.misses);
+    try std.testing.expectEqual(@as(usize, 1), st.prepares);
+    try std.testing.expectEqual(@as(usize, 2), st.returned);
 }
 
 test "SQLite: cacheStats reports the prepared-statement cache's counters" {

@@ -473,17 +473,32 @@ test "MySQL: prepared statement cache" {
 
     _ = try drv.exec("INSERT INTO zent_cache_test (val) VALUES (?)", &.{.{ .string = "hello_cache" }});
 
-    // First query — populates cache.
-    var rows1 = try drv.query("SELECT val FROM zent_cache_test WHERE val = ?", &.{.{ .string = "hello_cache" }});
-    defer rows1.deinit();
-    const row1 = rows1.next() orelse return error.NoRow;
-    try testing.expectEqualStrings("hello_cache", row1.getText(0).?);
+    // First query — populates cache (must finish before the second take, or
+    // the statement stays checked out and the second call prepares a twin).
+    {
+        var rows1 = try drv.query("SELECT val FROM zent_cache_test WHERE val = ?", &.{.{ .string = "hello_cache" }});
+        defer rows1.deinit();
+        const row1 = rows1.next() orelse return error.NoRow;
+        try testing.expectEqualStrings("hello_cache", row1.getText(0).?);
+    }
+    const after_first = drv.cacheStats().?;
+    try testing.expectEqual(@as(usize, 1), after_first.misses);
+    try testing.expectEqual(@as(usize, 1), after_first.prepares);
+    try testing.expectEqual(@as(usize, 1), after_first.returned);
+    try testing.expectEqual(@as(usize, 0), after_first.hits);
 
-    // Second query — should reuse cached statement.
-    var rows2 = try drv.query("SELECT val FROM zent_cache_test WHERE val = ?", &.{.{ .string = "hello_cache" }});
-    defer rows2.deinit();
-    const row2 = rows2.next() orelse return error.NoRow;
-    try testing.expectEqualStrings("hello_cache", row2.getText(0).?);
+    // Second query — reuses the cached statement.
+    {
+        var rows2 = try drv.query("SELECT val FROM zent_cache_test WHERE val = ?", &.{.{ .string = "hello_cache" }});
+        defer rows2.deinit();
+        const row2 = rows2.next() orelse return error.NoRow;
+        try testing.expectEqualStrings("hello_cache", row2.getText(0).?);
+    }
+    const after_second = drv.cacheStats().?;
+    try testing.expectEqual(@as(usize, 1), after_second.hits);
+    try testing.expectEqual(@as(usize, 1), after_second.misses);
+    try testing.expectEqual(@as(usize, 1), after_second.prepares);
+    try testing.expectEqual(@as(usize, 2), after_second.returned);
 }
 
 test "MySQL: connection pool basic operations" {

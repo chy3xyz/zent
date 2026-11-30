@@ -301,15 +301,18 @@ pub const PostgresDriver = struct {
         }
         if (self.current_statement_timeout_ms == desired) return;
 
-        const sql = if (desired) |ms|
-            try self.allocator.print("SET statement_timeout = '{d}ms'", .{ms})
-        else
-            try self.allocator.dupe(u8, "SET statement_timeout = DEFAULT");
-        defer self.allocator.free(sql);
-        const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
-        defer self.allocator.free(sql_z);
+        // Stack buffer: the longest form is `SET statement_timeout = '<u32>ms'`
+        // (well under 64 bytes). Avoid two heap allocations on every timeout
+        // change for a statement that never leaves the wire as a prepared one.
+        var sql_buf: [64]u8 = undefined;
+        const sql: [:0]const u8 = if (desired) |ms| blk: {
+            const written = std.fmt.bufPrint(&sql_buf, "SET statement_timeout = '{d}ms'", .{ms}) catch
+                return error.DriverFailed;
+            sql_buf[written.len] = 0;
+            break :blk sql_buf[0..written.len :0];
+        } else "SET statement_timeout = DEFAULT";
 
-        const res = c.PQexecParams(self.conn, sql_z.ptr, 0, null, null, null, null, 0);
+        const res = c.PQexecParams(self.conn, sql.ptr, 0, null, null, null, null, 0);
         if (res == null) return self.noteError(error.ConnectionFailed);
         defer c.PQclear(res);
         const status = c.PQresultStatus(res);
@@ -374,16 +377,19 @@ pub const PostgresDriver = struct {
                     paramFormats.items[i] = 0;
                 },
                 .int => |v| {
-                    const s = try allocator.printSentinel("{d}\x00", .{v}, 0);
+                    // `printSentinel` already appends the trailing NUL; an
+                    // embedded `\x00` in the format used to produce a double
+                    // NUL and shrink `paramLengths` by one digit.
+                    const s = try allocator.printSentinel("{d}", .{v}, 0);
                     paramValues.items[i] = s.ptr;
-                    paramLengths.items[i] = @intCast(s.len - 1); // libpq reads by len, no NUL
+                    paramLengths.items[i] = @intCast(s.len); // libpq reads by len, no NUL
                     paramFormats.items[i] = 0;
                     owned_lens.items[i] = s.len + 1;
                 },
                 .float => |v| {
-                    const s = try allocator.printSentinel("{d}\x00", .{v}, 0);
+                    const s = try allocator.printSentinel("{d}", .{v}, 0);
                     paramValues.items[i] = s.ptr;
-                    paramLengths.items[i] = @intCast(s.len - 1);
+                    paramLengths.items[i] = @intCast(s.len);
                     paramFormats.items[i] = 0;
                     owned_lens.items[i] = s.len + 1;
                 },

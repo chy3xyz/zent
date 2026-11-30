@@ -339,6 +339,9 @@ fn loadEdgePath(
                 map.deinit();
             }
 
+            // `__fk` sits at a fixed offset for every row of this result set —
+            // resolve it once on the first row rather than re-scanning names.
+            var cached_fk_idx: ?usize = null;
             while (rows.next()) |row| {
                 // Eager-loaded targets get the same arena-based JSON ownership
                 // contract as full entities (`deinitEagerTarget` releases it
@@ -361,11 +364,15 @@ fn loadEdgePath(
                 // The scanned target — its duplicated strings and the arena
                 // above — belongs to this frame until the append below hands
                 // it to the map's list. Nothing else owns it across the
-                // `findColumnIndex` / `getOrPut` / `append` failures in
-                // between, so the guard travels with the iteration.
+                // `getOrPut` / `append` failures in between, so the guard
+                // travels with the iteration.
                 errdefer deinitEagerTarget(infos, target_info, &target, allocator);
 
-                const fk_idx = sql_scan.findColumnIndex(row, "__fk") orelse return error.MissingColumn;
+                const fk_idx = cached_fk_idx orelse blk: {
+                    const idx = sql_scan.findColumnIndex(row, "__fk") orelse return error.MissingColumn;
+                    cached_fk_idx = idx;
+                    break :blk idx;
+                };
                 const parent_id: IdType = if (comptime IdType == i64)
                     row.getInt(fk_idx) orelse return error.TypeMismatch
                 else blk: {
@@ -602,6 +609,10 @@ const JoinEdgeEntry = struct {
     scan_map: []const sql_scan.ColumnMap,
     /// Result-set alias of the target's primary key (LEFT-join match probe).
     pk_result_alias: []const u8,
+    /// Column index of `pk_result_alias` in the result set, filled on the
+    /// first `loadJoinedEdges` call and reused for every subsequent row —
+    /// the projection is fixed for the life of the query.
+    cached_pk_idx: ?usize = null,
     /// Caller `where` predicates, owned shallow copies (the caller's slice
     /// may be a temporary, mirroring what `Where` copies into
     /// `self.predicates`).
@@ -1521,9 +1532,26 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         }
 
         pub fn Only(self: *Self) QueryError!Entity {
+            return self.readOnly(self.allocator);
+        }
+
+        /// `Only`, with the entity owned by `arena` instead of the builder's
+        /// allocator: every string/slice field, its JSON payload and its
+        /// eager-loaded edges come from `arena`, so `arena.deinit()` is the
+        /// release and `deinitEntity` must not be called on the result.
+        pub fn OnlyIn(self: *Self, arena: *std.heap.ArenaAllocator) QueryError!Entity {
+            return self.readOnly(arena.allocator());
+        }
+
+        /// Shared implementation of `Only` / `OnlyIn`; `alloc` owns the
+        /// returned entity (see `readAll`).
+        fn readOnly(self: *Self, alloc: std.mem.Allocator) QueryError!Entity {
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
+            // Need the first row plus one more to detect NotSingular; without
+            // this a mismatched table would stream every row before failing.
+            self.limit_val = 2;
             var q = try self.buildQuery(info.fields.len);
             defer q.deinit();
             self.ensureDeadline();
@@ -1536,10 +1564,17 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 return error.NotFound;
             };
             var entity = if (self.select_cols != null)
-                try scanEntityNamed(info, Entity, self.allocator, row)
+                try scanEntityNamed(info, Entity, alloc, row)
             else
-                try scanEntity(info, Entity, self.allocator, row);
-            errdefer deinitEntity(infos, info, &entity, self.allocator);
+                try scanEntity(info, Entity, alloc, row);
+            errdefer deinitEntity(infos, info, &entity, alloc);
+            // Joined targets are scanned from `row` while the driver still
+            // holds the first result: a second `next()` (the singularity
+            // check below) advances SQLite/MySQL past EOF and leaves the
+            // statement/row buffers unusable — loadJoinedEdges after that
+            // would silently drop the eager edge. First/All load joins
+            // immediately for the same reason.
+            try self.loadJoinedEdges(alloc, row, &entity);
             if (rows.next()) |_| return error.NotSingular;
             if (rows.nextError()) |e| return e;
 
@@ -1555,9 +1590,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             }
 
             var entities_arr = [_]Entity{entity};
-            try self.loadJoinedEdges(self.allocator, row, &entities_arr[0]);
             for (self.with_edges.items) |we| {
-                try self.loadEdges(self.allocator, we.path, &entities_arr);
+                try self.loadEdges(alloc, we.path, &entities_arr);
             }
             return entities_arr[0];
         }
@@ -1989,7 +2023,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// loaded edges keep: the slice written back into each parent, the
         /// neighbour rows' strings, and their JSON arenas. It is
         /// `self.allocator` for `All`/`First`/`Only`, and the caller's arena
-        /// for `AllIn`/`FirstIn`.
+        /// for `AllIn`/`FirstIn`/`OnlyIn`.
         fn loadEdges(self: *Self, alloc: std.mem.Allocator, edge_path: []const u8, entities: []Entity) !void {
             if (entities.len == 0) return;
             // A head edge served by `joinEdge` is already materialised in the
@@ -2027,21 +2061,33 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     const target_info = comptime edgeTargetInfo(infos, info, edge);
                     const EdgeFieldType = @FieldType(@FieldType(Entity, "edges"), edge.name);
                     const TargetEntity = @typeInfo(@typeInfo(EdgeFieldType).optional.child).pointer.child;
-                    const pk_idx = sql_scan.findColumnIndex(row, je.pk_result_alias) orelse return error.MissingColumn;
+                    // Result-set layout is fixed for the life of this query —
+                    // resolve the PK probe once and reuse across All() rows.
+                    const pk_idx = je.cached_pk_idx orelse blk: {
+                        const idx = sql_scan.findColumnIndex(row, je.pk_result_alias) orelse return error.MissingColumn;
+                        je.cached_pk_idx = idx;
+                        break :blk idx;
+                    };
                     if (row.isNull(pk_idx)) continue;
-                    const arena = try alloc.create(std.heap.ArenaAllocator);
-                    arena.* = std.heap.ArenaAllocator.init(alloc);
-                    const target = sql_scan.scanRowNamedMappedWithArena(TargetEntity, alloc, row, je.scan_map, arena) catch |err| {
-                        arena.deinit();
-                        alloc.destroy(arena);
+                    var target = if (comptime @hasField(TargetEntity, "json_arena")) blk: {
+                        const arena = try alloc.create(std.heap.ArenaAllocator);
+                        arena.* = std.heap.ArenaAllocator.init(alloc);
+                        break :blk sql_scan.scanRowNamedMappedWithArena(TargetEntity, alloc, row, je.scan_map, arena) catch |err| {
+                            arena.deinit();
+                            alloc.destroy(arena);
+                            if (err == error.TypeMismatch) explainScanFailure(target_info, TargetEntity, row);
+                            return err;
+                        };
+                    } else sql_scan.scanRowNamedMapped(TargetEntity, alloc, row, je.scan_map) catch |err| {
                         if (err == error.TypeMismatch) explainScanFailure(target_info, TargetEntity, row);
                         return err;
                     };
-                    const slice = alloc.alloc(TargetEntity, 1) catch |err| {
-                        arena.deinit();
-                        alloc.destroy(arena);
-                        return err;
-                    };
+                    // When an arena was created, `scanRowNamedMappedWithArena`
+                    // already attached it to the target; releasing the target
+                    // frees the arena and any owning string fields — do not
+                    // tear the arena down by hand.
+                    errdefer deinitEagerTarget(infos, target_info, &target, alloc);
+                    const slice = try alloc.alloc(TargetEntity, 1);
                     slice[0] = target;
                     @field(entity.edges, edge.name) = slice;
                 }
@@ -4570,6 +4616,35 @@ test "joinEdge round trip fills the eager edge, releases cleanly and skips re-lo
         defer q.deinitRows(&rows);
         try std.testing.expectEqual(@as(usize, 1), rows.items.len);
         try std.testing.expectEqual(@as(usize, 1), rows.items[0].edges.buyer.?.len);
+    }
+
+    // Only() must load the joined edge from the first row before the
+    // singularity `next()` — otherwise SQLite/MySQL have already stepped
+    // past EOF and the eager field lands null.
+    {
+        var q = root.join_rt_order.Query();
+        defer q.deinit();
+        _ = try q.Where(&.{sql.EQ("amount", .{ .int = 10 })});
+        _ = try q.joinEdge("buyer", .inner, .{});
+        var row = try q.Only();
+        defer deinitEntity(infos, order_info, &row, allocator);
+        try std.testing.expect(row.edges.buyer != null);
+        try std.testing.expectEqual(cid, row.edges.buyer.?[0].id);
+        try std.testing.expectEqualStrings("acme", row.edges.buyer.?[0].name);
+    }
+
+    // OnlyIn mirrors Only on a caller arena — arena.deinit is the release.
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var q = root.join_rt_order.Query();
+        defer q.deinit();
+        _ = try q.Where(&.{sql.EQ("amount", .{ .int = 10 })});
+        _ = try q.joinEdge("buyer", .inner, .{});
+        const row = try q.OnlyIn(&arena);
+        try std.testing.expect(row.edges.buyer != null);
+        try std.testing.expectEqual(cid, row.edges.buyer.?[0].id);
+        try std.testing.expectEqualStrings("acme", row.edges.buyer.?[0].name);
     }
 }
 

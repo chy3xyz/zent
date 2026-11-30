@@ -1353,6 +1353,7 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
         interceptors: ?*intercept.InterceptorChain = null,
         timeout_ms: ?u32 = null,
         execution_context: sql_driver.ExecutionContext = .{},
+        logger: Logger = .{},
 
         pub fn init(allocator: std.mem.Allocator, driver: sql_driver.Driver, hooks: []const Hook, privacy_ctx: ?privacy.PrivacyContext) Self {
             // The swallowing constructor, not its fallible twin: this signature
@@ -1561,7 +1562,9 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
 
             const q = self.b.query() catch |err| return mapBuildError(err);
             self.ensureDeadline();
+            const start = nowUs();
             const res = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
+            const duration_us: u64 = nowUs() - start;
 
             // After hooks on success.
             rthook.globalAfter(&hook_ctx);
@@ -1571,6 +1574,17 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                         zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
                     };
                 }
+            }
+
+            if (self.logger.onExec) |log| {
+                log(.{
+                    .sql = q.sql,
+                    .args = q.args,
+                    .duration_us = duration_us,
+                    .rows_affected = res.rows_affected,
+                    .rows_affected_known = res.rows_affected_known,
+                    .table_name = info.table_name,
+                });
             }
 
             return res.rows_affected;
@@ -1592,6 +1606,7 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
         interceptors: ?*intercept.InterceptorChain = null,
         timeout_ms: ?u32 = null,
         execution_context: sql_driver.ExecutionContext = .{},
+        logger: Logger = .{},
 
         pub fn init(allocator: std.mem.Allocator, driver: sql_driver.Driver, hooks: []const Hook, privacy_ctx: ?privacy.PrivacyContext) !Self {
             return .{
@@ -1750,7 +1765,18 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                     else => error.ExecFailed,
                 };
                 self.ensureDeadline();
+                const start = nowUs();
                 const res = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
+                if (self.logger.onExec) |log| {
+                    log(.{
+                        .sql = q.sql,
+                        .args = q.args,
+                        .duration_us = nowUs() - start,
+                        .rows_affected = res.rows_affected,
+                        .rows_affected_known = res.rows_affected_known,
+                        .table_name = info.table_name,
+                    });
+                }
                 total += res.rows_affected;
             }
             return total;
@@ -1806,7 +1832,9 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                 else => mapBuildError(err),
             };
             self.ensureDeadline();
+            const start = nowUs();
             const res = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
+            const duration_us: u64 = nowUs() - start;
 
             // After hooks on success.
             rthook.globalAfter(&hook_ctx);
@@ -1816,6 +1844,17 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                         zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
                     };
                 }
+            }
+
+            if (self.logger.onExec) |log| {
+                log(.{
+                    .sql = q.sql,
+                    .args = q.args,
+                    .duration_us = duration_us,
+                    .rows_affected = res.rows_affected,
+                    .rows_affected_known = res.rows_affected_known,
+                    .table_name = info.table_name,
+                });
             }
 
             return res.rows_affected;
