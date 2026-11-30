@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.97.4] - 2026-12-01
+
 ### Added
 
 - **`OnlyIn(arena)`** — arena-owned twin of `Only()`, matching `AllIn` /

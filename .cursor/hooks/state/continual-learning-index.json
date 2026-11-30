@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "updatedAtMs": 1796057174818,
+  "transcripts": {
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/8ae292eb-91ab-42de-89f0-e3cc4293cee7/8ae292eb-91ab-42de-89f0-e3cc4293cee7.jsonl": {
+      "mtimeMs": 1796056972990,
+      "mtime": 1796056972.9908264
+    },
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/8ae292eb-91ab-42de-89f0-e3cc4293cee7/subagents/5460bec0-48b1-4e62-b0c9-bf0b5e7df890.jsonl": {
+      "mtimeMs": 1796057127449,
+      "mtime": 1796057127.4492004
+    },
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/8ae292eb-91ab-42de-89f0-e3cc4293cee7/subagents/55ee4199-a49a-42df-bf88-ebb4a63ad3f9.jsonl": {
+      "mtimeMs": 1796051205832,
+      "mtime": 1796051205.8327749
+    },
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/8ae292eb-91ab-42de-89f0-e3cc4293cee7/subagents/600a9894-76a9-4812-a666-299957eab148.jsonl": {
+      "mtimeMs": 1796049510500,
+      "mtime": 1796049510.5004275
+    },
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/8ae292eb-91ab-42de-89f0-e3cc4293cee7/subagents/ae7d9d3e-fe63-4d84-98ed-ed962d66541f.jsonl": {
+      "mtimeMs": 1796056372069,
+      "mtime": 1796056372.0694659
+    },
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/8ae292eb-91ab-42de-89f0-e3cc4293cee7/subagents/b8647265-e9e4-4941-986d-a94dcbb88835.jsonl": {
+      "mtimeMs": 1796049865066,
+      "mtime": 1796049865.0662093
+    },
+    "/Users/n0x/.cursor/projects/Users-n0x-w4-proj-zig-ws-zent/agent-transcripts/c3b83a53-7cec-441e-a882-aaddb9be4136/c3b83a53-7cec-441e-a882-aaddb9be4136.jsonl": {
+      "mtimeMs": 1788426082630,
+      "mtime": 1788426082.6304414
+    }
+  }
+}
