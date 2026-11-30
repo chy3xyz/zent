@@ -86,14 +86,11 @@ pub fn main() !void {
         var tx = try zent.codegen.beginTx(infos, client);
         defer tx.deinit();
         // Outbox stamps (`created_at` / `claimed_at`) are wall-clock epoch
-        // **milliseconds** — the `now_ms` domain outbox.zig documents. Its own
-        // `nowMs()` is not exported, so read the same wall clock the same way
-        // here. `sql_logger.nowUs` would be wrong for this: it is monotonic
-        // duration time and carries no relation to the epoch.
-        var tv: std.c.timeval = undefined;
-        if (std.c.gettimeofday(&tv, null) != 0) return error.ClockUnavailable;
-        const now: i64 = @as(i64, @intCast(tv.sec)) * std.time.ms_per_s +
-            @divTrunc(@as(i64, @intCast(tv.usec)), std.time.us_per_ms);
+        // **milliseconds** — the `now_ms` domain outbox.zig documents. Use the
+        // same clock outbox itself uses (`zent.walltime`); `sql_logger.nowUs`
+        // would be wrong here — it is monotonic duration time and carries no
+        // relation to the epoch.
+        const now = try zent.walltime.nowMilliChecked();
         _ = try Outbox.enqueue(tx.client, now, .{
             .aggregate_type = "adv_order",
             .aggregate_id = 1,

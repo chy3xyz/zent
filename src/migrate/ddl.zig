@@ -875,6 +875,13 @@ pub fn edgeFKUsesRefTarget(comptime e: EdgeInfo) bool {
 /// both the dry run and the real run, so neither rebuild of the table
 /// definition warns twice; `createTables` is the legacy path and never runs in
 /// the same migration.
+fn throughEntityInGraph(comptime through_table: []const u8, comptime all_infos: []const TypeInfo) bool {
+    inline for (all_infos) |ti| {
+        if (std.mem.eql(u8, ti.table_name, through_table)) return true;
+    }
+    return false;
+}
+
 pub fn warnOutOfGraphEdgeRefs(comptime info: TypeInfo, comptime all_infos: []const TypeInfo) void {
     // `comptime` on the operand: this function is reached from a runtime frame,
     // where a plain call would be a runtime value the builtin refuses.
@@ -886,6 +893,28 @@ pub fn warnOutOfGraphEdgeRefs(comptime info: TypeInfo, comptime all_infos: []con
                 "zent: the edge '{s}' on entity {s} targets {s}, which is not in this graph's infos, so the foreign key is left out of the CREATE TABLE (its column stays): the referenced table's name cannot be resolved from this graph — migrate each graph separately in a multi-database deployment, or add {s} to this graph (cross-graph edges are Z16)",
                 .{ e.name, info.name, e.target_name, e.target_name },
             );
+        }
+        // A `Through(schema)` edge whose through entity (or target) is not in
+        // this graph: migrate does not auto-create that junction (only the
+        // `through == null` M2M shape does), and previously said nothing — so a
+        // chunked / multi-database migration silently omitted the join table.
+        // Key off `through_name`, not `relation == .m2m`: a one-sided To+Through
+        // is still `.o2m` until `buildGraph` sees the mutual pair and rewrites it.
+        if (comptime e.through_name) |tn| {
+            const through_missing = comptime !throughEntityInGraph(tn, all_infos);
+            const target_missing = comptime edgeRefTarget(e, all_infos).info == null;
+            if (through_missing or target_missing) {
+                zent_log.warn(
+                    "zent: the Through edge '{s}' on entity {s} joins through '{s}' to {s}, but {s} is not in this graph's infos — the junction is not created here; migrate the through/target graph separately, or add it to this graph (cross-graph edges are Z16)",
+                    .{
+                        e.name,
+                        info.name,
+                        tn,
+                        e.target_name,
+                        if (through_missing) "the through entity" else e.target_name,
+                    },
+                );
+            }
         }
     }
 }
@@ -1066,6 +1095,23 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
     }
 }
 
+/// SQL string literal for a field default: single quotes doubled so a value
+/// like `O'Reilly` renders as `'O''Reilly'` rather than terminating the
+/// literal early (CREATE/ALTER both emit `DEFAULT {s}` from this).
+fn escapeSqlStringLiteral(comptime v: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (v) |ch| {
+            if (ch == '\'') {
+                out = out ++ "''";
+            } else {
+                out = out ++ [_]u8{ch};
+            }
+        }
+        return "'" ++ out ++ "'";
+    }
+}
+
 pub fn defaultValueStr(comptime f: FieldInfo) ?[]const u8 {
     // comptimePrint 的泛型格式化在 `inline for (infos)` 下按表×字段展开,
     // 15+ 表的应用 schema 就会击穿默认 5000 分支限额(如 zenaipa);在此
@@ -1076,8 +1122,23 @@ pub fn defaultValueStr(comptime f: FieldInfo) ?[]const u8 {
         .bool => |v| if (v) "TRUE" else "FALSE",
         .int => |v| comptime std.fmt.comptimePrint("{d}", .{v}),
         .float => |v| comptime std.fmt.comptimePrint("{d}", .{v}),
-        .string => |v| comptime std.fmt.comptimePrint("'{s}'", .{v}),
+        .string => |v| comptime escapeSqlStringLiteral(v),
     };
+}
+
+test "defaultValueStr doubles single quotes inside string defaults" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const Plain = Schema("DefPlain", .{ .fields = &.{field.String("name").Default("alice")} });
+    const Quoted = Schema("DefQuoted", .{ .fields = &.{field.String("name").Default("O'Reilly")} });
+    const Multi = Schema("DefMulti", .{ .fields = &.{field.String("name").Default("a'b'c")} });
+
+    // `fromSchema` injects the `id` column first; the declared string is next.
+    try std.testing.expectEqualStrings("'alice'", defaultValueStr(fromSchema(Plain).fields[1]).?);
+    try std.testing.expectEqualStrings("'O''Reilly'", defaultValueStr(fromSchema(Quoted).fields[1]).?);
+    try std.testing.expectEqualStrings("'a''b''c'", defaultValueStr(fromSchema(Multi).fields[1]).?);
 }
 
 /// Log what the error name cannot carry — which table, which column, which

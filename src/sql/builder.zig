@@ -1526,7 +1526,10 @@ pub const Selector = struct {
         }
     }
 
-    pub fn query(s: *Selector) !QueryResult {
+    /// Shared body of `query` / `takeQuery`. Keeping the render in one place
+    /// is the point — the two copies here had drifted into "the same SQL,
+    /// twice", so a clause added to one of them would have missed the other.
+    fn writeStatement(s: *Selector) !void {
         if (s.ctes.items.len > 0) {
             try s.b.writeString("WITH ");
             for (s.ctes.items, 0..) |cte, i| {
@@ -1588,6 +1591,10 @@ pub const Selector = struct {
             try s.b.writeString(num_str);
         }
         try s.writeLockSuffix();
+    }
+
+    pub fn query(s: *Selector) !QueryResult {
+        try s.writeStatement();
         const bq = s.b.query();
         return .{ .sql = bq.sql, .args = bq.args };
     }
@@ -1601,67 +1608,7 @@ pub const Selector = struct {
         // `takeQuery` too — freeing the lists here turns that into a double
         // free (the allocation-failure sweep aborts on it). The error path
         // leaks nothing the caller's deinit does not release.
-        if (s.ctes.items.len > 0) {
-            try s.b.writeString("WITH ");
-            for (s.ctes.items, 0..) |cte, i| {
-                if (i > 0) try s.b.writeString(", ");
-                try s.b.ident(cte.name);
-                try s.b.writeString(" AS (");
-                // Merge the subquery's args first so placeholders align,
-                // then rebase PostgreSQL $N placeholders in the CTE SQL.
-                const arg_offset = s.b.args.items.len;
-                try s.b.args.appendSlice(cte.query.args);
-                try appendRebasedSql(&s.b, cte.query.sql, arg_offset);
-                try s.b.writeByte(')');
-            }
-            try s.b.writeByte(' ');
-        }
-        try s.b.writeString("SELECT ");
-        if (s.distinct) try s.b.writeString("DISTINCT ");
-        for (s.columns.items, 0..) |col, i| {
-            if (i > 0) try s.b.writeString(", ");
-            try col.appendTo(&s.b);
-        }
-        if (s.table) |t| {
-            try s.b.writeString(" FROM ");
-            try t.appendTo(&s.b);
-        }
-        for (s.joins.items) |j| {
-            try s.b.writeByte(' ');
-            try j.appendTo(&s.b);
-        }
-        try s.writeWhereClause();
-        if (s.group_cols.items.len > 0) {
-            try s.b.writeString(" GROUP BY ");
-            for (s.group_cols.items, 0..) |col, i| {
-                if (i > 0) try s.b.writeString(", ");
-                try s.b.ident(col);
-            }
-        }
-        if (s.having_pred) |pred| {
-            try s.b.writeString(" HAVING ");
-            try pred.appendTo(&s.b);
-        }
-        if (s.order_terms.items.len > 0) {
-            try s.b.writeString(" ORDER BY ");
-            for (s.order_terms.items, 0..) |o, i| {
-                if (i > 0) try s.b.writeString(", ");
-                try o.appendTo(&s.b);
-            }
-        }
-        if (s.limit_val) |n| {
-            try s.b.writeString(" LIMIT ");
-            var num_buf: [32]u8 = undefined;
-            const num_str = try std.fmt.bufPrint(&num_buf, "{d}", .{n});
-            try s.b.writeString(num_str);
-        }
-        if (s.offset_val) |n| {
-            try s.b.writeString(" OFFSET ");
-            var num_buf: [32]u8 = undefined;
-            const num_str = try std.fmt.bufPrint(&num_buf, "{d}", .{n});
-            try s.b.writeString(num_str);
-        }
-        try s.writeLockSuffix();
+        try s.writeStatement();
         const result = try s.b.takeQuery();
         s.columns.deinit();
         s.columns = std.array_list.Managed(ColumnRef).init(s.b.allocator);
@@ -2043,7 +1990,8 @@ pub const UpdateBuilder = struct {
         return u;
     }
 
-    pub fn query(u: *UpdateBuilder) !QueryResult {
+    /// Shared body of `query` / `takeQuery` — see `Selector.writeStatement`.
+    fn writeStatement(u: *UpdateBuilder) !void {
         try u.b.writeString("UPDATE ");
         try u.b.ident(u.table);
         try u.b.writeString(" SET ");
@@ -2060,26 +2008,15 @@ pub const UpdateBuilder = struct {
                 try pred.appendTo(&u.b);
             }
         }
+    }
+
+    pub fn query(u: *UpdateBuilder) !QueryResult {
+        try u.writeStatement();
         return u.b.query();
     }
 
     pub fn takeQuery(u: *UpdateBuilder) !OwnedQuery {
-        try u.b.writeString("UPDATE ");
-        try u.b.ident(u.table);
-        try u.b.writeString(" SET ");
-        for (u.sets.items, 0..) |s, i| {
-            if (i > 0) try u.b.writeString(", ");
-            try u.b.ident(s.column);
-            try u.b.writeString(" = ");
-            try appendSetValue(&u.b, s.set_value);
-        }
-        if (u.wheres.items.len > 0) {
-            try u.b.writeString(" WHERE ");
-            for (u.wheres.items, 0..) |pred, i| {
-                if (i > 0) try u.b.writeString(" AND ");
-                try pred.appendTo(&u.b);
-            }
-        }
+        try u.writeStatement();
         return u.b.takeQuery();
     }
 };
@@ -2151,7 +2088,8 @@ pub const DeleteBuilder = struct {
         return d;
     }
 
-    pub fn query(d: *DeleteBuilder) !QueryResult {
+    /// Shared body of `query` / `takeQuery` — see `Selector.writeStatement`.
+    fn writeStatement(d: *DeleteBuilder) !void {
         try d.b.writeString("DELETE FROM ");
         try d.b.ident(d.table);
         if (d.wheres.items.len > 0) {
@@ -2161,19 +2099,15 @@ pub const DeleteBuilder = struct {
                 try pred.appendTo(&d.b);
             }
         }
+    }
+
+    pub fn query(d: *DeleteBuilder) !QueryResult {
+        try d.writeStatement();
         return d.b.query();
     }
 
     pub fn takeQuery(d: *DeleteBuilder) !OwnedQuery {
-        try d.b.writeString("DELETE FROM ");
-        try d.b.ident(d.table);
-        if (d.wheres.items.len > 0) {
-            try d.b.writeString(" WHERE ");
-            for (d.wheres.items, 0..) |pred, i| {
-                if (i > 0) try d.b.writeString(" AND ");
-                try pred.appendTo(&d.b);
-            }
-        }
+        try d.writeStatement();
         return d.b.takeQuery();
     }
 };
@@ -2259,10 +2193,11 @@ pub const BulkUpdateBuilder = struct {
         return u;
     }
 
-    pub fn query(u: *BulkUpdateBuilder) !QueryResult {
-        if (u.rows.items.len == 0) {
-            return u.b.query();
-        }
+    /// Shared body of `query` / `takeQuery` — see `Selector.writeStatement`.
+    /// An empty row list writes nothing (the caller still gets an empty
+    /// `Builder` query), matching the previous behaviour of both arms.
+    fn writeStatement(u: *BulkUpdateBuilder) !void {
+        if (u.rows.items.len == 0) return;
 
         var columns = std.array_list.Managed([]const u8).init(u.b.allocator);
         defer columns.deinit();
@@ -2317,69 +2252,15 @@ pub const BulkUpdateBuilder = struct {
             try u.b.arg(.{ .int = r.id });
         }
         try u.b.writeByte(')');
+    }
 
+    pub fn query(u: *BulkUpdateBuilder) !QueryResult {
+        try u.writeStatement();
         return u.b.query();
     }
 
     pub fn takeQuery(u: *BulkUpdateBuilder) !OwnedQuery {
-        if (u.rows.items.len == 0) {
-            return u.b.takeQuery();
-        }
-
-        var columns = std.array_list.Managed([]const u8).init(u.b.allocator);
-        defer columns.deinit();
-        for (u.rows.items) |r| {
-            for (r.sets.items) |s| {
-                var found = false;
-                for (columns.items) |c| {
-                    if (std.mem.eql(u8, c, s.column)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) try columns.append(s.column);
-            }
-        }
-
-        try u.b.writeString("UPDATE ");
-        try u.b.ident(u.table);
-        try u.b.writeString(" SET ");
-
-        for (columns.items, 0..) |col, ci| {
-            if (ci > 0) try u.b.writeString(", ");
-            try u.b.ident(col);
-            try u.b.writeString(" = CASE ");
-            try u.b.ident(u.id_column);
-            for (u.rows.items) |r| {
-                for (r.sets.items) |s| {
-                    if (std.mem.eql(u8, s.column, col)) {
-                        try u.b.writeString(" WHEN ");
-                        try u.b.arg(.{ .int = r.id });
-                        try u.b.writeString(" THEN ");
-                        try u.b.arg(s.value);
-                        break;
-                    }
-                }
-            }
-            try u.b.writeString(" ELSE ");
-            try u.b.ident(col);
-            try u.b.writeString(" END");
-        }
-
-        try u.b.writeString(" WHERE ");
-        for (u.predicates.items, 0..) |pred, pi| {
-            if (pi > 0) try u.b.writeString(" AND ");
-            try pred.appendTo(&u.b);
-        }
-        if (u.predicates.items.len > 0) try u.b.writeString(" AND ");
-        try u.b.ident(u.id_column);
-        try u.b.writeString(" IN (");
-        for (u.rows.items, 0..) |r, i| {
-            if (i > 0) try u.b.writeString(", ");
-            try u.b.arg(.{ .int = r.id });
-        }
-        try u.b.writeByte(')');
-
+        try u.writeStatement();
         return u.b.takeQuery();
     }
 };
@@ -2798,8 +2679,7 @@ test "pgvector distance predicates render all four operators with bound args" {
         _ = s.from(Table("docs"));
         _ = try s.where(c[0]);
         const q = try s.query();
-        const expected = try std.fmt.allocPrint(
-            allocator,
+        const expected = try allocator.print(
             "SELECT \"id\" FROM \"docs\" WHERE \"embedding\" {s} $1 < $2",
             .{c[1]},
         );
@@ -2831,8 +2711,7 @@ test "pgvector distance predicate compares with each comparison operator" {
         _ = s.from(Table("docs"));
         _ = try s.where(VectorDistancePred("embedding", .l2, vec, c[0], .{ .int = 1 }));
         const q = try s.query();
-        const expected = try std.fmt.allocPrint(
-            allocator,
+        const expected = try allocator.print(
             "SELECT \"id\" FROM \"docs\" WHERE \"embedding\" <-> $1 {s} $2",
             .{c[1]},
         );

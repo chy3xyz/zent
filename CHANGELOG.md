@@ -12,9 +12,21 @@ All notable changes to this project will be documented in this file.
 - **`compose.yaml`** — optional local MariaDB 10.11 + `pgvector/pgvector:pg17`
   matching the CI integration services, so MySQL-dialect behaviour can be
   reproduced against the same server CI uses.
+- **`zent.sql_ident.validateIdent`** — refuse a dynamic column / `ORDER BY`
+  name that is not a plain `[A-Za-z_][A-Za-z0-9_]*` identifier (Z28). Does
+  not replace `Dialect.quoteIdent`; builder `ident()` paths are unchanged.
 
 ### Fixed
 
+- **String field defaults with an embedded `'` no longer break DDL.**
+  `defaultValueStr` doubles single quotes (`O'Reilly` → `'O''Reilly'`).
+- **A `Through` edge whose through entity (or target) is outside the graph
+  now warns**, matching the existing cross-graph From-edge warning, instead
+  of silently omitting the junction.
+- **`dropColumnSQL` / `alterColumnTypeSQL` / `alterColumnNullabilitySQL`
+  quote table and column names** through `quoteIdentToBuffer`, matching
+  `alterTableAddColumnSQL`. Embedded `"` / `` ` `` are doubled instead of
+  terminating the identifier early.
 - **`PreparedCache.takeOrPrepare` now inserts on a cold miss.** The query()
   path (SQLite/MySQL) only ever calls `takeOrPrepare`; before this it prepared
   a statement, returned `slot = null`, and `Rows.deinit` finalized it — so
@@ -74,6 +86,19 @@ All notable changes to this project will be documented in this file.
 - **Named row scans and eager FK probes cache column indices** for the
   duration of a row / result set (`scanRowNamedImpl` resolves once per call;
   `loadEdgePath` / `loadJoinedEdges` reuse `__fk` / PK probes across rows).
+- **`Selector` / `UpdateBuilder` / `DeleteBuilder` / `BulkUpdateBuilder`
+  share one `writeStatement` between `query` and `takeQuery`**, the same
+  shape `BulkDeleteBuilder` already used after Z34 — so a clause added to
+  one arm cannot miss the other.
+- **`docs/UPGRADING.md` §3** no longer points at the removed
+  `std.time.Instant`; wall clock is `zent.walltime`, durations
+  `zent.sql_logger.nowUs()`.
+- **`examples/advanced`** stamps the outbox with
+  `zent.walltime.nowMilliChecked()` instead of a hand-rolled `gettimeofday`.
+- **MySQL parameterized `exec`/`query` use a 16-slot stack bind path** (heap
+  only above that), and string/bytes binds point at the caller's `Value`
+  slices instead of duping — libmysql copies on execute. Server-side
+  `max_execution_time` / `max_statement_time` also use a stack buffer.
 
 ## [0.97.3] - 2026-11-16
 

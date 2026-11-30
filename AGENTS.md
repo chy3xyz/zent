@@ -12,7 +12,7 @@
 ## Commands
 
 - `zig build` — build the library and example executables
-- `zig build test` — run unit tests (650 tests, 0 leaks; leaks fail the run; count grows when libpq/libmariadb headers are present)
+- `zig build test` — run unit tests (655 tests, 0 leaks; leaks fail the run; count grows when libpq/libmariadb headers are present)
 - `zig build test-integration` — run integration tests (SQLite always; PostgreSQL/MySQL too when their headers were found, otherwise those files are not compiled in. `SKIP_PG`/`SKIP_MYSQL` skip them at runtime; the 3 MySQL TLS cases need `MYSQL_SSL_CA`/`MYSQL_SSL_CERT`/`MYSQL_SSL_KEY` or they skip)
 - `zig build benchmark` — run performance benchmarks (builder/scan/pool/cache/eager/upsert)
 - `zig build run-start` — run the `examples/start` smoke test
@@ -51,7 +51,8 @@ fmt → build → unit tests → version consistency → integration tests
 MySQL 8/9.** They share the wire protocol and the errno numbering, so the same
 driver passes on both, but they are *not* behaviour-compatible — and a test that
 asserts one server's behaviour passes locally and fails in CI. This has shipped
-a red tag **three times**:
+a red tag **three times**. To match CI locally, `docker compose up -d` from
+`compose.yaml` (MariaDB 10.11 + `pgvector/pgvector:pg17`):
 
 | Pinned MySQL, broke on MariaDB | What actually differs |
 |---|---|
@@ -66,7 +67,7 @@ keep a meaningful assertion on *both* branches — do not weaken it into
 something both happen to satisfy, and do not delete the case. If a case cannot
 be set up at all on one server, create it only there and say why in a comment.
 
-`baseline` counts move with this: unit 650, integration 259 passed + 3 skipped
+`baseline` counts move with this: unit 655, integration 259 passed + 3 skipped
 (the 3 are MySQL TLS cases needing `MYSQL_SSL_CA`/`CERT`/`KEY`).
 
 ## Repository conventions

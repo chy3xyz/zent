@@ -36,6 +36,9 @@ pub const sql_explain = @import("sql/explain.zig");
 /// with the driver and discards it. See `sql/statement.zig` for what each
 /// dialect can and cannot see at that stage.
 pub const sql_statement = @import("sql/statement.zig");
+/// Validate a raw *identifier* (dynamic `ORDER BY` / column name) without
+/// preparing a statement — see `sql_ident.validateIdent` (Z28).
+pub const sql_ident = @import("sql/ident.zig");
 pub const sql_logger = @import("sql/logger.zig");
 /// Wall-clock readings: `nowSecs` / `nowMilli` / `nowMicros` / `nowNanos`.
 /// Zig 0.17 removed the wall-clock readers from `std.time`, and the library's

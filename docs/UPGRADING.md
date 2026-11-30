@@ -43,8 +43,10 @@ defer {
 
 ## 3. Time / timestamps
 
-- `std.time.milliTimestamp()` / `nanoTimestamp()` no longer exist; use
-  `std.time.Instant` or zent's `zent.sql_logger.nowUs()`.
+- `std.time.milliTimestamp()` / `nanoTimestamp()` / `std.time.Instant` no
+  longer exist in Zig 0.17. Wall-clock reads go through `zent.walltime`
+  (`nowMilliChecked` / `nowMilli`); monotonic durations use
+  `zent.sql_logger.nowUs()`.
 - `field.Time` columns are **BIGINT epoch seconds on every dialect**
   (PostgreSQL included): the application layer reads/writes `i64` epochs and
   the audit default is `EXTRACT(EPOCH FROM now())::bigint` /

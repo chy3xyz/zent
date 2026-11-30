@@ -414,83 +414,149 @@ pub const MySQLDriver = struct {
         }
 
         const ms = desired.?;
-        const sql = try self.allocator.print("SET SESSION max_execution_time = {d}", .{ms});
-        defer self.allocator.free(sql);
-        if (self.exec(sql, &.{})) |_| {
+        // Stack buffer: `SET SESSION max_execution_time = <u32>` fits well
+        // under 64 bytes. Mirrors PostgreSQL's `applyStatementTimeout`.
+        var sql_buf: [64]u8 = undefined;
+        const sql_z: [:0]const u8 = blk: {
+            const written = std.fmt.bufPrint(&sql_buf, "SET SESSION max_execution_time = {d}", .{ms}) catch
+                return error.DriverFailed;
+            sql_buf[written.len] = 0;
+            break :blk sql_buf[0..written.len :0];
+        };
+        if (c.mysql_real_query(self.conn, sql_z.ptr, @intCast(sql_z.len)) == 0) {
+            // Drain any unexpected result set the way the no-arg `exec` path does.
+            if (c.mysql_store_result(self.conn)) |res| c.mysql_free_result(res);
             self.current_server_timeout_ms = desired;
             return;
-        } else |err| {
-            // MySQL 8 accepts max_execution_time; MariaDB doesn't, so fall
-            // back to max_statement_time (seconds). If that also fails the
-            // query will run without a server-side timeout — log it rather
-            // than hanging silently.
-            const sec: u32 = if (ms == 0) 1 else @intCast((ms + 999) / 1000);
-            const sql2 = try self.allocator.print("SET SESSION max_statement_time = {d}", .{sec});
-            defer self.allocator.free(sql2);
-            if (self.exec(sql2, &.{})) |_| {
-                self.current_server_timeout_ms = desired;
-                return;
-            } else |err2| {
-                zent_log.warn("mysql: could not set server-side statement timeout ({s}, {s})", .{ @errorName(err), @errorName(err2) });
-            }
         }
+        const errno1 = c.mysql_errno(self.conn);
+        // MySQL 8 accepts max_execution_time; MariaDB doesn't, so fall
+        // back to max_statement_time (seconds). If that also fails the
+        // query will run without a server-side timeout — log it rather
+        // than hanging silently.
+        const sec: u32 = if (ms == 0) 1 else @intCast((ms + 999) / 1000);
+        const sql2_z: [:0]const u8 = blk: {
+            const written = std.fmt.bufPrint(&sql_buf, "SET SESSION max_statement_time = {d}", .{sec}) catch
+                return error.DriverFailed;
+            sql_buf[written.len] = 0;
+            break :blk sql_buf[0..written.len :0];
+        };
+        if (c.mysql_real_query(self.conn, sql2_z.ptr, @intCast(sql2_z.len)) == 0) {
+            if (c.mysql_store_result(self.conn)) |res| c.mysql_free_result(res);
+            self.current_server_timeout_ms = desired;
+            return;
+        }
+        zent_log.warn("mysql: could not set server-side statement timeout (errno {d}, {d})", .{ errno1, c.mysql_errno(self.conn) });
     }
 
-    /// Bind `args` to `binds`/`str_bufs`/`int_bufs`/`float_bufs`/`bool_bufs`.
-    /// On success, callers MUST keep these arrays alive until
-    /// `mysql_stmt_execute` returns; libmysql copies the values internally
-    /// so the buffers can be freed immediately after.
-    fn bindParams(
-        allocator: std.mem.Allocator,
-        args: []const Value,
+    /// Cap for the stack-backed bind path. Typical ORM statements stay well
+    /// under this; larger batches fall through to the heap.
+    const bind_stack_cap = 16;
+
+    /// Scratch for `mysql_stmt_bind_param`: typed value cells libmysql reads
+    /// until `mysql_stmt_execute` returns. String/bytes point at the caller's
+    /// `Value` slices (libmysql copies them on execute — no dupe).
+    const StmtParams = struct {
         binds: []c.MYSQL_BIND,
         is_nulls: []c.my_bool,
-        str_bufs: *std.ArrayListUnmanaged([]u8),
-        int_bufs: *std.ArrayListUnmanaged(i64),
-        float_bufs: *std.ArrayListUnmanaged(f64),
-        bool_bufs: *std.ArrayListUnmanaged(i8),
-    ) !void {
-        for (args, 0..) |arg, i| {
-            binds[i].is_null = &is_nulls[i];
-            switch (arg) {
-                .null => {
-                    binds[i].buffer_type = c.MYSQL_TYPE_NULL;
-                    is_nulls[i] = 1;
-                },
-                .bool => |v| {
-                    binds[i].buffer_type = c.MYSQL_TYPE_TINY;
-                    bool_bufs.items[i] = if (v) 1 else 0;
-                    binds[i].buffer = &bool_bufs.items[i];
-                },
-                .int => |v| {
-                    binds[i].buffer_type = c.MYSQL_TYPE_LONGLONG;
-                    int_bufs.items[i] = v;
-                    binds[i].buffer = &int_bufs.items[i];
-                },
-                .float => |v| {
-                    binds[i].buffer_type = c.MYSQL_TYPE_DOUBLE;
-                    float_bufs.items[i] = v;
-                    binds[i].buffer = &float_bufs.items[i];
-                },
-                .string => |v| {
-                    binds[i].buffer_type = c.MYSQL_TYPE_STRING;
-                    const dup = try allocator.dupe(u8, v);
-                    errdefer allocator.free(dup);
-                    try str_bufs.append(allocator, dup);
-                    binds[i].buffer = dup.ptr;
-                    binds[i].buffer_length = @intCast(dup.len);
-                },
-                .bytes => |v| {
-                    binds[i].buffer_type = c.MYSQL_TYPE_BLOB;
-                    const dup = try allocator.dupe(u8, v);
-                    errdefer allocator.free(dup);
-                    try str_bufs.append(allocator, dup);
-                    binds[i].buffer = dup.ptr;
-                    binds[i].buffer_length = @intCast(dup.len);
-                },
+        ints: []i64,
+        floats: []f64,
+        bools: []i8,
+        heap_binds: ?[]c.MYSQL_BIND = null,
+        heap_nulls: ?[]c.my_bool = null,
+        heap_ints: ?[]i64 = null,
+        heap_floats: ?[]f64 = null,
+        heap_bools: ?[]i8 = null,
+
+        fn deinit(self: *StmtParams, allocator: std.mem.Allocator) void {
+            if (self.heap_binds) |p| allocator.free(p);
+            if (self.heap_nulls) |p| allocator.free(p);
+            if (self.heap_ints) |p| allocator.free(p);
+            if (self.heap_floats) |p| allocator.free(p);
+            if (self.heap_bools) |p| allocator.free(p);
+            self.* = undefined;
+        }
+
+        fn init(
+            allocator: std.mem.Allocator,
+            n: usize,
+            binds_s: *[bind_stack_cap]c.MYSQL_BIND,
+            nulls_s: *[bind_stack_cap]c.my_bool,
+            ints_s: *[bind_stack_cap]i64,
+            floats_s: *[bind_stack_cap]f64,
+            bools_s: *[bind_stack_cap]i8,
+        ) !StmtParams {
+            if (n <= bind_stack_cap) {
+                return .{
+                    .binds = binds_s[0..n],
+                    .is_nulls = nulls_s[0..n],
+                    .ints = ints_s[0..n],
+                    .floats = floats_s[0..n],
+                    .bools = bools_s[0..n],
+                };
+            }
+            var self: StmtParams = .{
+                .binds = undefined,
+                .is_nulls = undefined,
+                .ints = undefined,
+                .floats = undefined,
+                .bools = undefined,
+            };
+            errdefer self.deinit(allocator);
+            self.heap_binds = try allocator.alloc(c.MYSQL_BIND, n);
+            self.binds = self.heap_binds.?;
+            self.heap_nulls = try allocator.alloc(c.my_bool, n);
+            self.is_nulls = self.heap_nulls.?;
+            self.heap_ints = try allocator.alloc(i64, n);
+            self.ints = self.heap_ints.?;
+            self.heap_floats = try allocator.alloc(f64, n);
+            self.floats = self.heap_floats.?;
+            self.heap_bools = try allocator.alloc(i8, n);
+            self.bools = self.heap_bools.?;
+            return self;
+        }
+
+        /// Fill `binds` from `args`. Keep `self` alive until
+        /// `mysql_stmt_execute` returns; libmysql copies values then.
+        fn bind(self: *StmtParams, args: []const Value) void {
+            @memset(self.binds, std.mem.zeroes(c.MYSQL_BIND));
+            @memset(self.is_nulls, 0);
+            for (args, 0..) |arg, i| {
+                self.binds[i].is_null = &self.is_nulls[i];
+                switch (arg) {
+                    .null => {
+                        self.binds[i].buffer_type = c.MYSQL_TYPE_NULL;
+                        self.is_nulls[i] = 1;
+                    },
+                    .bool => |v| {
+                        self.binds[i].buffer_type = c.MYSQL_TYPE_TINY;
+                        self.bools[i] = if (v) 1 else 0;
+                        self.binds[i].buffer = &self.bools[i];
+                    },
+                    .int => |v| {
+                        self.binds[i].buffer_type = c.MYSQL_TYPE_LONGLONG;
+                        self.ints[i] = v;
+                        self.binds[i].buffer = &self.ints[i];
+                    },
+                    .float => |v| {
+                        self.binds[i].buffer_type = c.MYSQL_TYPE_DOUBLE;
+                        self.floats[i] = v;
+                        self.binds[i].buffer = &self.floats[i];
+                    },
+                    .string => |v| {
+                        self.binds[i].buffer_type = c.MYSQL_TYPE_STRING;
+                        self.binds[i].buffer = @constCast(v.ptr);
+                        self.binds[i].buffer_length = @intCast(v.len);
+                    },
+                    .bytes => |v| {
+                        self.binds[i].buffer_type = c.MYSQL_TYPE_BLOB;
+                        self.binds[i].buffer = @constCast(v.ptr);
+                        self.binds[i].buffer_length = @intCast(v.len);
+                    },
+                }
             }
         }
-    }
+    };
 
     pub fn exec(self: *MySQLDriver, sql: []const u8, args: []const Value) !driver.Result {
         try self.ensureAlive();
@@ -570,33 +636,16 @@ pub const MySQLDriver = struct {
             return error.MySQLParamCountMismatch;
         }
 
-        const binds = try self.allocator.alloc(c.MYSQL_BIND, @intCast(n_params));
-        defer self.allocator.free(binds);
-        const is_nulls = try self.allocator.alloc(c.my_bool, args.len);
-        defer self.allocator.free(is_nulls);
-        @memset(is_nulls, 0);
+        var binds_s: [bind_stack_cap]c.MYSQL_BIND = undefined;
+        var nulls_s: [bind_stack_cap]c.my_bool = undefined;
+        var ints_s: [bind_stack_cap]i64 = undefined;
+        var floats_s: [bind_stack_cap]f64 = undefined;
+        var bools_s: [bind_stack_cap]i8 = undefined;
+        var params = try StmtParams.init(self.allocator, args.len, &binds_s, &nulls_s, &ints_s, &floats_s, &bools_s);
+        defer params.deinit(self.allocator);
+        params.bind(args);
 
-        var str_bufs = std.ArrayListUnmanaged([]u8).empty;
-        var int_bufs = std.ArrayListUnmanaged(i64).empty;
-        var float_bufs = std.ArrayListUnmanaged(f64).empty;
-        var bool_bufs = std.ArrayListUnmanaged(i8).empty;
-        defer {
-            for (str_bufs.items) |s| self.allocator.free(s);
-            str_bufs.deinit(self.allocator);
-            int_bufs.deinit(self.allocator);
-            float_bufs.deinit(self.allocator);
-            bool_bufs.deinit(self.allocator);
-        }
-
-        try str_bufs.ensureUnusedCapacity(self.allocator, args.len);
-        try int_bufs.resize(self.allocator, args.len);
-        try float_bufs.resize(self.allocator, args.len);
-        try bool_bufs.resize(self.allocator, args.len);
-        @memset(binds, std.mem.zeroes(c.MYSQL_BIND));
-
-        try bindParams(self.allocator, args, binds, is_nulls, &str_bufs, &int_bufs, &float_bufs, &bool_bufs);
-
-        if (c.mysql_stmt_bind_param(stmt, binds.ptr) != 0) {
+        if (c.mysql_stmt_bind_param(stmt, params.binds.ptr) != 0) {
             logMySQLError(self, self.conn, "stmt_bind_param");
             return error.MySQLStmtFailed;
         }
@@ -684,33 +733,16 @@ pub const MySQLDriver = struct {
             return error.MySQLParamCountMismatch;
         }
 
-        const binds = try self.allocator.alloc(c.MYSQL_BIND, @intCast(n_params));
-        defer self.allocator.free(binds);
-        const is_nulls = try self.allocator.alloc(c.my_bool, args.len);
-        defer self.allocator.free(is_nulls);
-        @memset(is_nulls, 0);
+        var binds_s: [bind_stack_cap]c.MYSQL_BIND = undefined;
+        var nulls_s: [bind_stack_cap]c.my_bool = undefined;
+        var ints_s: [bind_stack_cap]i64 = undefined;
+        var floats_s: [bind_stack_cap]f64 = undefined;
+        var bools_s: [bind_stack_cap]i8 = undefined;
+        var params = try StmtParams.init(self.allocator, args.len, &binds_s, &nulls_s, &ints_s, &floats_s, &bools_s);
+        defer params.deinit(self.allocator);
+        params.bind(args);
 
-        var str_bufs = std.ArrayListUnmanaged([]u8).empty;
-        var int_bufs = std.ArrayListUnmanaged(i64).empty;
-        var float_bufs = std.ArrayListUnmanaged(f64).empty;
-        var bool_bufs = std.ArrayListUnmanaged(i8).empty;
-        defer {
-            for (str_bufs.items) |s| self.allocator.free(s);
-            str_bufs.deinit(self.allocator);
-            int_bufs.deinit(self.allocator);
-            float_bufs.deinit(self.allocator);
-            bool_bufs.deinit(self.allocator);
-        }
-
-        try str_bufs.ensureUnusedCapacity(self.allocator, args.len);
-        try int_bufs.resize(self.allocator, args.len);
-        try float_bufs.resize(self.allocator, args.len);
-        try bool_bufs.resize(self.allocator, args.len);
-        @memset(binds, std.mem.zeroes(c.MYSQL_BIND));
-
-        try bindParams(self.allocator, args, binds, is_nulls, &str_bufs, &int_bufs, &float_bufs, &bool_bufs);
-
-        if (c.mysql_stmt_bind_param(stmt, binds.ptr) != 0) {
+        if (c.mysql_stmt_bind_param(stmt, params.binds.ptr) != 0) {
             logMySQLError(self, self.conn, "stmt_bind_param");
             return error.MySQLStmtFailed;
         }

@@ -884,6 +884,8 @@ test "createTableSQL adds epoch default to audit timestamp columns" {
 }
 
 /// Generate DROP COLUMN SQL for a table column in a dialect-specific format.
+/// Table and column names go through `quoteIdentToBuffer` (embedded quotes
+/// doubled), matching `alterTableAddColumnSQL` / `addForeignKeySQLAlloc`.
 fn dropColumnSQL(
     allocator: std.mem.Allocator,
     table_name: []const u8,
@@ -893,12 +895,18 @@ fn dropColumnSQL(
     // The first-character dispatch this replaces treated any name starting with
     // 's' as SQLite (`"sqlserver"` got SQLite's DROP COLUMN and would have been
     // sent to the server verbatim); an unrecognised name is refused instead.
-    return switch (dialect.kind()) {
-        .sqlite => allocator.print("ALTER TABLE \"{s}\" DROP COLUMN \"{s}\"", .{ table_name, column_name }),
-        .postgres => allocator.print("ALTER TABLE \"{s}\" DROP COLUMN \"{s}\" CASCADE", .{ table_name, column_name }),
-        .mysql => allocator.print("ALTER TABLE `{s}` DROP COLUMN `{s}`", .{ table_name, column_name }),
-        .unknown => error.UnsupportedDialect,
-    };
+    switch (dialect.kind()) {
+        .sqlite, .postgres, .mysql => {},
+        .unknown => return error.UnsupportedDialect,
+    }
+    var buf = std.array_list.Managed(u8).init(allocator);
+    errdefer buf.deinit();
+    try buf.appendSlice("ALTER TABLE ");
+    try quoteIdentToBuffer(dialect, &buf, table_name);
+    try buf.appendSlice(" DROP COLUMN ");
+    try quoteIdentToBuffer(dialect, &buf, column_name);
+    if (dialect.kind() == .postgres) try buf.appendSlice(" CASCADE");
+    return try buf.toOwnedSlice();
 }
 
 /// Generate ALTER COLUMN SQL to change a column's type.
@@ -907,6 +915,9 @@ fn dropColumnSQL(
 /// the full column definition and can silently strip NOT NULL, DEFAULT, UNIQUE,
 /// and AUTO_INCREMENT attributes. Until the migration layer can reproduce the
 /// complete existing definition, MySQL type changes fail closed.
+///
+/// Table/column identifiers are quoted; `new_type` is an internal DDL type
+/// string (from the schema mapping), not user-supplied input.
 fn alterColumnTypeSQL(
     allocator: std.mem.Allocator,
     table_name: []const u8,
@@ -916,8 +927,19 @@ fn alterColumnTypeSQL(
 ) ![]const u8 {
     return switch (dialect.kind()) {
         .sqlite, .unknown => error.UnsupportedDialect,
-        .postgres => allocator.print("ALTER TABLE \"{s}\" ALTER COLUMN \"{s}\" TYPE {s} USING \"{s}\"::{s}", .{ table_name, column_name, new_type, column_name, new_type }),
         .mysql => error.MySQLTypeChangeUnsafe,
+        .postgres => {
+            var buf = std.array_list.Managed(u8).init(allocator);
+            errdefer buf.deinit();
+            try buf.appendSlice("ALTER TABLE ");
+            try quoteIdentToBuffer(dialect, &buf, table_name);
+            try buf.appendSlice(" ALTER COLUMN ");
+            try quoteIdentToBuffer(dialect, &buf, column_name);
+            try buf.print(" TYPE {s} USING ", .{new_type});
+            try quoteIdentToBuffer(dialect, &buf, column_name);
+            try buf.print("::{s}", .{new_type});
+            return try buf.toOwnedSlice();
+        },
     };
 }
 
@@ -944,12 +966,18 @@ fn alterColumnNullabilitySQL(
     dialect: Dialect,
 ) ![]const u8 {
     return switch (dialect.kind()) {
-        .postgres => allocator.print(
-            "ALTER TABLE \"{s}\" ALTER COLUMN \"{s}\" {s} NOT NULL",
-            .{ table_name, column_name, if (not_null) "SET" else "DROP" },
-        ),
         .mysql => error.MySQLNullabilityChangeUnsafe,
         .sqlite, .unknown => error.UnsupportedDialect,
+        .postgres => {
+            var buf = std.array_list.Managed(u8).init(allocator);
+            errdefer buf.deinit();
+            try buf.appendSlice("ALTER TABLE ");
+            try quoteIdentToBuffer(dialect, &buf, table_name);
+            try buf.appendSlice(" ALTER COLUMN ");
+            try quoteIdentToBuffer(dialect, &buf, column_name);
+            try buf.print(" {s} NOT NULL", .{if (not_null) "SET" else "DROP"});
+            return try buf.toOwnedSlice();
+        },
     };
 }
 
@@ -1166,6 +1194,35 @@ test "ALTER COLUMN nullability renders on PostgreSQL, refuses elsewhere" {
     try std.testing.expectError(
         error.MySQLNullabilityChangeUnsafe,
         alterColumnNullabilitySQL(alloc, "t", "c", true, Dialect.mysql),
+    );
+}
+
+test "DROP/ALTER COLUMN SQL doubles embedded quotes in identifiers" {
+    const alloc = std.testing.allocator;
+
+    // A quote inside the name must not terminate the identifier early — the
+    // same contract `quoteIdentToBuffer` / `alterTableAddColumnSQL` already
+    // keep for ADD COLUMN.
+    const drop_pg = try dropColumnSQL(alloc, "t\"x", "c\"y", Dialect.postgres);
+    defer alloc.free(drop_pg);
+    try std.testing.expectEqualStrings("ALTER TABLE \"t\"\"x\" DROP COLUMN \"c\"\"y\" CASCADE", drop_pg);
+
+    const drop_my = try dropColumnSQL(alloc, "t`x", "c`y", Dialect.mysql);
+    defer alloc.free(drop_my);
+    try std.testing.expectEqualStrings("ALTER TABLE `t``x` DROP COLUMN `c``y`", drop_my);
+
+    const type_sql = try alterColumnTypeSQL(alloc, "t\"x", "c\"y", "TEXT", Dialect.postgres);
+    defer alloc.free(type_sql);
+    try std.testing.expectEqualStrings(
+        "ALTER TABLE \"t\"\"x\" ALTER COLUMN \"c\"\"y\" TYPE TEXT USING \"c\"\"y\"::TEXT",
+        type_sql,
+    );
+
+    const null_sql = try alterColumnNullabilitySQL(alloc, "t\"x", "c\"y", true, Dialect.postgres);
+    defer alloc.free(null_sql);
+    try std.testing.expectEqualStrings(
+        "ALTER TABLE \"t\"\"x\" ALTER COLUMN \"c\"\"y\" SET NOT NULL",
+        null_sql,
     );
 }
 
@@ -6209,6 +6266,44 @@ test "migrateSchema warns once about an edge that crosses the graph (SQLite)" {
     const row = meta.next() orelse return error.NoTableRow;
     try std.testing.expect(std.mem.indexOf(u8, row.getText(0).?, "image_id") != null);
     try std.testing.expect(std.mem.indexOf(u8, row.getText(0).?, "REFERENCES") == null);
+}
+
+test "migrateSchema warns about a Through edge whose through entity is outside the graph (SQLite)" {
+    const allocator = std.testing.allocator;
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const field = @import("./core/field.zig");
+    const edge = @import("./core/edge.zig");
+    const schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const Tag = schema("ThruWarnTag", .{ .fields = &.{field.String("name")} });
+    const Link = schema("ThruWarnLink", .{
+        .table_name = "thru_warn_link",
+        .fields = &.{ field.Int("member_id"), field.Int("tag_id") },
+    });
+    const Member = schema("ThruWarnMember", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("tags", Tag).Through(Link)},
+    });
+
+    // Link (the Through entity) deliberately omitted — previously this was
+    // silent; the junction was never created and nothing said so.
+    const graph = comptime buildGraph(&.{ Member, Tag });
+    const infos = graph.types;
+
+    WarnCapture.reset();
+    zent_log.setSink(WarnCapture.sink);
+    defer zent_log.setSink(null);
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrateSchema(allocator, drv.asDriver(), infos);
+
+    try std.testing.expectEqual(@as(usize, 1), WarnCapture.occurrences("Through edge"));
+    try std.testing.expect(WarnCapture.occurrences("'tags'") == 1);
+    try std.testing.expect(WarnCapture.occurrences("thru_warn_link") == 1);
+    try std.testing.expect(WarnCapture.occurrences("the through entity") == 1);
+    try std.testing.expect(WarnCapture.occurrences("Z16") == 1);
 }
 
 // ------------------------------------------------------------------
