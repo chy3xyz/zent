@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`QueryBuilder.Modify` + `Scan` / `ScanStrict`** — ent-style SQL modifier
+  on the assembled `Selector` (after privacy / interceptor / soft-delete,
+  before `takeQuery`) and DTO readers that do not materialise `joinEdge` /
+  `WithEdge`. `Selector.setColumns` replaces the SELECT list. Shrinking
+  predicate lists → `error.ModifyRemovedPredicates`; callback failure →
+  `error.ModifyFailed`. `Scan` is lenient (missing column → field default);
+  `ScanStrict` / `ScanOneStrict` answer `error.MissingColumn`. Owned DTO
+  strings: `deinitScanRows` / `EntityClient.deinitScanRows`. Design:
+  `docs/superpowers/specs/2026-12-01-query-modify-design.md`. Tables joined
+  inside the callback are not auto-scoped. Parameterised single-table
+  expression SET remains `setExprArgs`; expression-only SET is `Update.setExpr`
+  / `Update.Modify` (below).
+- **`GroupBy` + `Aggregate` + `Scan`** — same-table multi-aggregate DTO path
+  (ent `GroupBy.Aggregate.Scan`). `AggExpr{ .expr, .as }` and helpers
+  `AggExpr.{count,sum,avg,min,max}` (helpers quote columns like `Sum()`).
+  `All`/`First`/… answer `error.AggregateRequiresScan`. Join+aggregate still
+  uses Modify. Projection order: default/`Select` → `Aggregate` → `Modify`.
+- **`ScanOne` / `ScanInt`** — DTO only-row and first-column `i64` (ent
+  `Only` / `Modify.Int`). `Modify` also applies on the single-expression
+  aggregate build path (`AggregateOne` / `Sum` / …).
+- **`Update.Modify` / `setExpr`** — ent `Update.Modify` on the assembled
+  `*sql.UpdateBuilder` (predicate-length guard; empty-SET checked after
+  Modify so callback-only `setExpr` works); parameter-free `Update.setExpr`.
+  Having + `sql.Raw` / Aggregate+Having report paths covered by test.
+
 ## [0.97.4] - 2026-12-01
 
 ### Added

@@ -363,7 +363,7 @@ pub fn scanRowNamedMapped(comptime T: type, allocator: std.mem.Allocator, row: R
 /// Like `scanRowNamedMapped`, but JSON struct fields are parsed into
 /// `json_arena`.
 pub fn scanRowNamedMappedWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, columns: []const ColumnMap, json_arena: ?*std.heap.ArenaAllocator) !T {
-    return scanRowNamedImpl(T, allocator, row, columns, json_arena, false);
+    return scanRowNamedImpl(T, allocator, row, columns, json_arena, false, false);
 }
 
 fn mappedColumn(columns: []const ColumnMap, field_name: []const u8) ?[]const u8 {
@@ -375,13 +375,26 @@ fn mappedColumn(columns: []const ColumnMap, field_name: []const u8) ?[]const u8 
 
 /// Like `scanRowNamed`, but JSON struct fields are parsed into `json_arena`.
 pub fn scanRowNamedWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, json_arena: ?*std.heap.ArenaAllocator) !T {
-    return scanRowNamedImpl(T, allocator, row, &.{}, json_arena, false);
+    return scanRowNamedImpl(T, allocator, row, &.{}, json_arena, false, false);
+}
+
+/// Like `scanRowNamed`, but every data field must resolve to a result column
+/// (or `ColumnMap` entry). A missing alias / column answers
+/// `error.MissingColumn` instead of leaving the field at its zero value —
+/// the fail-loud twin for report DTOs whose `AggExpr.as` must match.
+pub fn scanRowNamedRequire(comptime T: type, allocator: std.mem.Allocator, row: Row) !T {
+    return scanRowNamedRequireWithArena(T, allocator, row, null);
+}
+
+/// Like `scanRowNamedRequire`, with JSON fields parsed into `json_arena`.
+pub fn scanRowNamedRequireWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, json_arena: ?*std.heap.ArenaAllocator) !T {
+    return scanRowNamedImpl(T, allocator, row, &.{}, json_arena, false, true);
 }
 
 /// Like `scanRowNamedLenient`, but JSON struct fields are parsed into
 /// `json_arena`.
 pub fn scanRowNamedLenientWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, json_arena: ?*std.heap.ArenaAllocator) !T {
-    return scanRowNamedImpl(T, allocator, row, &.{}, json_arena, true);
+    return scanRowNamedImpl(T, allocator, row, &.{}, json_arena, true, false);
 }
 
 /// Name-resolved counterpart of `scanRowLenient`, and the variant most
@@ -396,24 +409,23 @@ pub fn scanRowNamedLenient(comptime T: type, allocator: std.mem.Allocator, row: 
 /// explicit `columns` mapping (`ColumnMap.column` is read, `ColumnMap.name` is
 /// written), matching `scanRowNamedMappedWithArena`.
 pub fn scanRowNamedLenientMappedWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, columns: []const ColumnMap, json_arena: ?*std.heap.ArenaAllocator) !T {
-    return scanRowNamedImpl(T, allocator, row, columns, json_arena, true);
+    return scanRowNamedImpl(T, allocator, row, columns, json_arena, true, false);
 }
 
 /// Like `scanRowNamedLenientMappedWithArena` with the caller's allocator for
 /// JSON fields.
 pub fn scanRowNamedLenientMapped(comptime T: type, allocator: std.mem.Allocator, row: Row, columns: []const ColumnMap) !T {
-    return scanRowNamedImpl(T, allocator, row, columns, null, true);
+    return scanRowNamedImpl(T, allocator, row, columns, null, true, false);
 }
 
-/// Shared body of the name-resolved scanners. `lenient` picks the contract:
-/// strict keeps `zeroInit` and fails on a NULL, lenient uses `defaultInit`,
-/// tolerates a NULL or an ill-fitting value, and hands back owned string
-/// defaults (see `scanRowLenientWithArena`). An empty `columns` slice means
-/// "field name is the column name".
-///
-/// No column-count guard is needed here: a column that is absent from the
-/// result set is a legitimate partial projection, and `findColumnIndex` is
-/// bounds-safe, so nothing is ever indexed past the row.
+/// Shared body of the name-resolved scanners. `lenient` picks the NULL /
+/// type-mismatch contract: strict keeps `zeroInit` and fails on a NULL,
+/// lenient uses `defaultInit`, tolerates a NULL or an ill-fitting value, and
+/// hands back owned string defaults (see `scanRowLenientWithArena`).
+/// `require_columns` fails with `error.MissingColumn` when a data field has
+/// no matching result column — report DTOs want that; entity `Select`
+/// projections leave it false so unselected fields stay at zero. An empty
+/// `columns` slice means "field name is the column name".
 fn scanRowNamedImpl(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -421,6 +433,7 @@ fn scanRowNamedImpl(
     columns: []const ColumnMap,
     json_arena: ?*std.heap.ArenaAllocator,
     comptime lenient: bool,
+    comptime require_columns: bool,
 ) !T {
     const info = @typeInfo(T);
     if (info != .@"struct") @compileError("scanRowNamed supports structs only");
@@ -467,6 +480,8 @@ fn scanRowNamedImpl(
                         else
                             return err;
                 }
+            } else if (require_columns) {
+                return error.MissingColumn;
             } else if (lenient) {
                 // Absent column: the field keeps its default, but a string
                 // default still has to become owned memory.

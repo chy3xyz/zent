@@ -1398,6 +1398,15 @@ pub const Selector = struct {
         return s;
     }
 
+    /// Replace the SELECT list (ent `Selector.Select(...)`). Used by
+    /// `QueryBuilder.Modify` for report projections; does not touch FROM /
+    /// WHERE / JOIN already assembled by the builder.
+    pub fn setColumns(s: *Selector, columns: []const ColumnRef) !*Selector {
+        s.columns.clearRetainingCapacity();
+        try s.columns.appendSlice(columns);
+        return s;
+    }
+
     pub fn join(s: *Selector, j: Join) !*Selector {
         try s.joins.append(j);
         return s;
@@ -2432,6 +2441,27 @@ test "SELECT with expression columns and raw order by" {
     const q = try s.query();
     try std.testing.expectEqualStrings(
         "SELECT \"id\", COUNT(*) AS \"total\", strftime('%Y', created_at) FROM \"users\" ORDER BY COUNT(*) DESC, \"id\"",
+        q.sql,
+    );
+}
+
+test "Selector.setColumns replaces the SELECT list" {
+    const allocator = std.testing.allocator;
+    var s = try Select(allocator, .sqlite, &.{
+        .{ .table = null, .name = "id" },
+        .{ .table = null, .name = "name" },
+    });
+    defer s.deinit();
+    _ = s.from(Table("users"));
+    _ = try s.setColumns(&.{
+        .{ .table = null, .name = "status", .raw = false },
+        SelectExpr("COUNT(*)", "n"),
+    });
+    _ = try s.groupBy(&.{"status"});
+    const q = try s.takeQuery();
+    defer q.deinit();
+    try std.testing.expectEqualStrings(
+        "SELECT \"status\", COUNT(*) AS \"n\" FROM \"users\" GROUP BY \"status\"",
         q.sql,
     );
 }

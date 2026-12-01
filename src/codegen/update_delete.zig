@@ -37,6 +37,11 @@ const FieldValue = @import("create.zig").FieldValue;
 const validateSqlValue = @import("create.zig").validateSqlValue;
 const fillAuditUser = @import("create.zig").fillAuditUser;
 
+/// Callback for codegen `UpdateBuilder.Modify` (ent `Update.Modify`). Mutate
+/// the assembled `*sql.UpdateBuilder` after SET / WHERE (privacy,
+/// interceptors, `updated_at` / version) are applied. Do not shrink `wheres`.
+pub const UpdateModifyFn = *const fn (?*anyopaque, *sql.UpdateBuilder) anyerror!void;
+
 /// Copy `args` and mask values that came from `sensitive` fields (matched by
 /// field name against `values`), so exec/query logs never leak secrets.
 /// `value_arg_count` is how many of the leading args belong to the SET values
@@ -274,6 +279,8 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         privacy_ctx: ?privacy.PrivacyContext = null,
         /// Shared interceptor chain borrowed from the entity client.
         interceptors: ?*intercept.InterceptorChain = null,
+        modify_ctx: ?*anyopaque = null,
+        modify_fn: ?UpdateModifyFn = null,
         logger: Logger = .{},
         timeout_ms: ?u32 = null,
         execution_context: sql_driver.ExecutionContext = .{},
@@ -328,6 +335,36 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 .args = args_copy,
             });
             return self;
+        }
+
+        /// Set a column to a parameter-free SQL expression (`UPPER(name)`,
+        /// `version + 1`). Prefer `setExprArgs` when the expression needs
+        /// bound values.
+        pub fn setExpr(self: *Self, comptime field_name: []const u8, expr: []const u8) !*Self {
+            return self.setExprArgs(field_name, expr, &.{});
+        }
+
+        /// ent `Update.Modify`: mutate the assembled `*sql.UpdateBuilder`
+        /// (extra `setExpr` / `setSubquery`, extra WHERE). Runs after privacy /
+        /// interceptor / audit columns are applied. Shrinking `wheres` →
+        /// `error.ModifyRemovedPredicates`. Multi-table `UPDATE … JOIN/FROM`
+        /// stays raw `driver.exec`.
+        pub fn Modify(self: *Self, ctx: ?*anyopaque, modify_fn: UpdateModifyFn) *Self {
+            self.modify_ctx = ctx;
+            self.modify_fn = modify_fn;
+            return self;
+        }
+
+        fn applyModify(self: *Self, builder: *sql.UpdateBuilder) error{ OutOfMemory, ModifyRemovedPredicates, ModifyFailed }!void {
+            const f = self.modify_fn orelse return;
+            const where_len = builder.wheres.items.len;
+            f(self.modify_ctx, builder) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.ModifyFailed,
+                };
+            };
+            if (builder.wheres.items.len < where_len) return error.ModifyRemovedPredicates;
         }
 
         /// Set a per-query timeout in milliseconds. The deadline is computed
@@ -666,7 +703,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             try sql.appendEqUnlessPresent(&self.predicates, columnName(info, field_name), value);
         }
 
-        const SaveError = sql_driver.Error || HookError || error{ PrivacyDenied, ImmutableField, ValidationFailed, InterceptFailed, NoFieldsToUpdate };
+        const SaveError = sql_driver.Error || HookError || error{ PrivacyDenied, ImmutableField, ValidationFailed, InterceptFailed, NoFieldsToUpdate, ModifyRemovedPredicates, ModifyFailed };
         const SaveOneError = SaveError || error{ NotFound, NotSingular, RowsAffectedUnknown };
 
         /// Execute the UPDATE and return rows affected.
@@ -814,6 +851,17 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 _ = try builder.setExprArgs(columnName(info, fe.name), fe.expr, fe.args);
             }
 
+            for (self.predicates.items) |pred| {
+                _ = try builder.where(pred);
+            }
+
+            // After SET/WHERE assembly so Modify can append expressions (ent
+            // `Update.Modify`) while the predicate-length guard still sees the
+            // privacy/interceptor wheres. Empty-SET handling runs *after*
+            // Modify so a callback-only `setExpr` is not rejected as
+            // `NoFieldsToUpdate`.
+            try self.applyModify(&builder);
+
             // A SET-less UPDATE is invalid SQL (`UPDATE t WHERE …`), and it used
             // to be exactly what an edge-only update produced — a prepare error
             // that said nothing about the cause. Decide here instead:
@@ -828,17 +876,13 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             //     file assumes (MySQL still reports *changed* rows, which is the
             //     documented caveat for every no-op update).
             //
-            // The check sits after `fillAuditUser` and the `updated_at`/version
-            // maintenance above, so an entity that contributes a column there is
-            // not mistaken for empty.
+            // The check sits after `fillAuditUser`, the `updated_at`/version
+            // maintenance, and `Modify`, so an entity that contributes a column
+            // there is not mistaken for empty.
             if (builder.sets.items.len == 0) {
                 if (self.edge_actions.items.len == 0) return error.NoFieldsToUpdate;
                 const pk = comptime pkColumn(info);
                 _ = try builder.setExpr(pk, pk);
-            }
-
-            for (self.predicates.items) |pred| {
-                _ = try builder.where(pred);
             }
 
             const q = builder.query() catch |err| return mapBuildError(err);
@@ -2078,10 +2122,11 @@ test "Update and delete execution methods expose explicit driver error unions" {
     const Del = DeleteBuilder(info);
     const BulkUpd = BulkUpdateBuilder(info);
     const BulkDel = BulkDeleteBuilder(info);
-    const SaveError = sql_driver.Error || HookError || error{ PrivacyDenied, ImmutableField, ValidationFailed, InterceptFailed, NoFieldsToUpdate };
+    const UpdateSaveError = sql_driver.Error || HookError || error{ PrivacyDenied, ImmutableField, ValidationFailed, InterceptFailed, NoFieldsToUpdate, ModifyRemovedPredicates, ModifyFailed };
     // The singleton sets carry `RowsAffectedUnknown` beside `NotFound`: a driver
     // that obtained no count cannot be read as "the row is gone".
-    const SaveOneError = SaveError || error{ NotFound, NotSingular, RowsAffectedUnknown };
+    const SaveOneError = UpdateSaveError || error{ NotFound, NotSingular, RowsAffectedUnknown };
+    const BulkSaveError = sql_driver.Error || HookError || error{ PrivacyDenied, ImmutableField, ValidationFailed, InterceptFailed, NoFieldsToUpdate };
     const ExecError = sql_driver.Error || HookError || error{ PrivacyDenied, InterceptFailed };
     const ExecOneError = ExecError || error{ NotFound, NotSingular, RowsAffectedUnknown };
     // Bulk delete refuses a call that constrains nothing, before any statement
@@ -2090,13 +2135,13 @@ test "Update and delete execution methods expose explicit driver error unions" {
     const BulkDeleteExecError = ExecError || error{NoPredicate};
 
     comptime {
-        if (@typeInfo(@typeInfo(@TypeOf(Upd.Save)).@"fn".return_type.?).error_union.error_set != SaveError) @compileError("Update.Save error set is not explicit");
+        if (@typeInfo(@typeInfo(@TypeOf(Upd.Save)).@"fn".return_type.?).error_union.error_set != UpdateSaveError) @compileError("Update.Save error set is not explicit");
         if (@typeInfo(@typeInfo(@TypeOf(Upd.SaveOne)).@"fn".return_type.?).error_union.error_set != SaveOneError) @compileError("Update.SaveOne error set is not explicit");
         if (@typeInfo(@typeInfo(@TypeOf(Del.Exec)).@"fn".return_type.?).error_union.error_set != ExecError) @compileError("Delete.Exec error set is not explicit");
         if (@typeInfo(@typeInfo(@TypeOf(Del.ForceExec)).@"fn".return_type.?).error_union.error_set != ExecError) @compileError("Delete.ForceExec error set is not explicit");
         if (@typeInfo(@typeInfo(@TypeOf(Del.ExecOne)).@"fn".return_type.?).error_union.error_set != ExecOneError) @compileError("Delete.ExecOne error set is not explicit");
         if (@typeInfo(@typeInfo(@TypeOf(Del.ForceExecOne)).@"fn".return_type.?).error_union.error_set != ExecOneError) @compileError("Delete.ForceExecOne error set is not explicit");
-        if (@typeInfo(@typeInfo(@TypeOf(BulkUpd.Save)).@"fn".return_type.?).error_union.error_set != SaveError) @compileError("BulkUpdate.Save error set is not explicit");
+        if (@typeInfo(@typeInfo(@TypeOf(BulkUpd.Save)).@"fn".return_type.?).error_union.error_set != BulkSaveError) @compileError("BulkUpdate.Save error set is not explicit");
         if (@typeInfo(@typeInfo(@TypeOf(BulkDel.Exec)).@"fn".return_type.?).error_union.error_set != BulkDeleteExecError) @compileError("BulkDelete.Exec error set is not explicit");
     }
 }
@@ -3751,4 +3796,61 @@ test "the soft-delete statement carries sql_dialect_expr.nowSecs, the shared imp
     // And that spelling is the one the helper documents — written out here, so
     // this test and the helper's own cannot pass on two different strings.
     try std.testing.expect(std.mem.indexOf(u8, text, "= (unixepoch()) WHERE") != null);
+}
+
+test "Update.Modify setExpr UPPER and refuses shrinking wheres" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const deinitEntity = @import("entity.zig").deinitEntity;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const User = Schema("UpdModUser", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    const user_info = comptime fromSchema(User);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var c = try root.upd_mod_user.Create();
+    defer c.deinit();
+    _ = try c.setFieldValue("name", "alice");
+    var created = try c.Save();
+    defer deinitEntity(infos, user_info, &created, allocator);
+
+    var u = root.upd_mod_user.Update();
+    defer u.deinit();
+    _ = try u.Where(.{sql.EQ("id", .{ .int = created.id })});
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+            _ = try b.setExpr("name", "UPPER(name)");
+        }
+    }.modify);
+    try std.testing.expectEqual(@as(usize, 1), try u.Save());
+
+    var q = root.upd_mod_user.Query();
+    defer q.deinit();
+    _ = try q.Where(.{sql.EQ("id", .{ .int = created.id })});
+    var row = try q.Only();
+    defer deinitEntity(infos, user_info, &row, allocator);
+    try std.testing.expectEqualStrings("ALICE", row.name);
+
+    var u_strip = root.upd_mod_user.Update();
+    defer u_strip.deinit();
+    _ = try u_strip.Where(.{sql.EQ("id", .{ .int = created.id })});
+    _ = u_strip.Modify(null, struct {
+        fn strip(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+            b.wheres.clearRetainingCapacity();
+        }
+    }.strip);
+    try std.testing.expectError(error.ModifyRemovedPredicates, u_strip.Save());
 }

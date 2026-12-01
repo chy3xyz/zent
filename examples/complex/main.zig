@@ -6,7 +6,7 @@
 //!   3. BulkInsert with RETURNING id
 //!   4. Complex queries: filters, ordering, limit/offset
 //!   5. Aggregates: Count, Sum, Avg, Max, Min
-//!   6. GroupBy + Having
+//!   6. GroupBy + Aggregate + Having + ScanStrict; Modify + ScanInt
 //!   7. Eager loading (WithEdge)
 //!   8. EntQL predicate parsing
 //!   9. BulkUpdate (CASE WHEN)
@@ -236,18 +236,41 @@ pub fn main() !void {
         std.debug.print("  total revenue: ${d:.2}\n", .{try q.Sum("total")});
     }
 
-    // 4 — GroupBy + Having
-    std.debug.print("\n-- GroupBy tag value (count >= 2) --\n", .{});
+    // 4 — GroupBy + Aggregate + Having + ScanStrict (report DTO)
+    std.debug.print("\n-- GroupBy status Having COUNT(*) > 1 --\n", .{});
     {
-        var q = client.tag.Query();
+        const Report = struct {
+            status: []const u8 = "",
+            n: i64 = 0,
+            revenue: f64 = 0,
+        };
+        var q = client.order.Query();
         defer q.deinit();
-        _ = try q.GroupBy(&.{"value"});
-        _ = q.Having(sql.GT("COUNT(*)", .{ .int = 1 }));
-        var tags = try q.All();
-        defer q.deinitRows(&tags);
-        for (tags.items) |t| {
-            std.debug.print("  {s}\n", .{t.value});
+        _ = try q.GroupBy(&.{"status"});
+        _ = try q.Aggregate(&.{
+            zent.codegen.AggExpr.count("n"),
+            zent.codegen.AggExpr.sum("total", "revenue"),
+        });
+        // Aggregate expressions in HAVING need Raw (GT quotes the column name).
+        _ = q.Having(sql.Raw("COUNT(*) > 1"));
+        var rows = try q.ScanStrict(Report);
+        defer client.order.deinitScanRows(Report, &rows);
+        for (rows.items) |r| {
+            std.debug.print("  {s}: n={d} revenue=${d:.2}\n", .{ r.status, r.n, r.revenue });
         }
+    }
+
+    // 4c — Modify + Scan (custom SELECT list)
+    std.debug.print("\n-- Modify COUNT(*) ScanInt --\n", .{});
+    {
+        var q = client.product.Query();
+        defer q.deinit();
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                _ = try s.setColumns(&.{sql.SelectExpr("COUNT(*)", "n")});
+            }
+        }.modify);
+        std.debug.print("  product ScanInt: {d}\n", .{try q.ScanInt()});
     }
 
     // 5 — EntQL parser

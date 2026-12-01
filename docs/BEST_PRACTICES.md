@@ -21,7 +21,12 @@ exotic.
 | Delete / soft-delete | `crud_helpers.delete` | `delete(client.ad, .{preds.ad_idEQ(...)})` |
 | Filter + sort + limit | `client.X.Query()` | see §3 |
 | Aggregate (COUNT/SUM) | `q.Count()` / `q.Sum("col")` | §4 |
-| JOIN / GROUP BY / DISTINCT / dynamic SET | `driver.query/exec` raw | §5 |
+| Same-table GroupBy + multi-agg DTO | `GroupBy` + `Aggregate` + `Scan` | §5e |
+| Report JOIN + GROUP BY / custom SELECT | `Query().Modify(…).Scan(Row)` | §5e |
+| Scalar after Modify (`COUNT(*)`) | `Modify` + `ScanInt` / `ScanOne` | §5e |
+| Controlled m2o JOIN (entity + neighbour) | `Query().joinEdge(…)` | §5g |
+| Multi-root / `UPDATE…FROM` / fully exotic SQL | `driver.query/exec` raw + `zent.scope` | §5 |
+| Single-table expression SET | `Update().setExpr` / `setExprArgs` / `Modify` | §5c |
 | Transaction | `beginTx()` (codegen) | §6 |
 
 ### `crud_helpers` vs `CrudService`
@@ -419,6 +424,88 @@ Where a member only one method can produce, it lives in that method's own set
 (`Sum`/`Avg` return `QueryError || error{EmptyAggregate}`) so the shared
 readers are not widened with an error they cannot return.
 
+## 5e. `GroupBy`+`Aggregate`+`Scan` and `Modify` (ent-style reports)
+
+### Same-table multi-aggregate (prefer this over Modify)
+
+```zig
+const Report = struct {
+    status: []const u8 = "",
+    count: i64 = 0,
+    sum: i64 = 0,
+};
+
+var q = client.order.Query();
+defer q.deinit();
+_ = try q.GroupBy(&.{"status"});
+_ = try q.Aggregate(&.{
+    zent.codegen.AggExpr.count("count"),
+    zent.codegen.AggExpr.sum("amount", "sum"),
+});
+var rows = try q.ScanStrict(Report); // prefer Strict for report DTOs
+defer client.order.deinitScanRows(Report, &rows);
+```
+
+`All`/`First`/`Only`/`Iterate` refuse with `error.AggregateRequiresScan`.
+Without `GroupBy`, `Aggregate` alone yields one row (ent multi-`Aggregate`+`Scan`).
+`Scan` is lenient (mistyped `AggExpr.as` → silent `0`/`""`); `ScanStrict`
+answers `error.MissingColumn`. Projection order: default/`Select` →
+`Aggregate` → `Modify`/`setColumns` (later wins).
+
+### JOIN / expression SELECT — `Modify` + `Scan`
+
+```zig
+_ = q.Modify(null, struct {
+    fn modify(_: ?*anyopaque, s: *zent.sql.Selector) anyerror!void {
+        _ = try s.setColumns(&.{
+            .{ .table = null, .name = "status", .raw = false },
+            zent.sql.SelectExpr("SUM(amount)", "total"),
+        });
+        _ = try s.groupBy(&.{"status"});
+    }
+}.modify);
+var rows = try q.ScanStrict(Report);
+defer client.order.deinitScanRows(Report, &rows);
+```
+
+### Scalar (`Modify(…).Int()`)
+
+```zig
+_ = q.Modify(null, struct {
+    fn modify(_: ?*anyopaque, s: *zent.sql.Selector) anyerror!void {
+        _ = try s.setColumns(&.{zent.sql.SelectExpr("COUNT(*)", "n")});
+    }
+}.modify);
+const n = try q.ScanInt(); // or ScanOne(struct { n: i64 })
+```
+
+`ScanInt` / `ScanOne` / `ScanOneStrict`: empty → `NotFound`; extra rows →
+`NotSingular`. `Modify` also runs on the `AggregateOne` / `Sum`/`Avg`…
+build path.
+
+Rules:
+
+- **Modify hook**: after soft-delete / privacy / interceptor predicates;
+  shrinking them → `ModifyRemovedPredicates`.
+- **Tables joined inside Modify are not auto-scoped.** Prefer `joinEdge` or
+  qualify by hand.
+- **Builder `JoinWithGroupBy` / `Aggregate`+`joinEdge` stay refused** — join
+  reports use Modify.
+- **`Count()` does not run Modify** (its SELECT is fixed); use `ScanInt`.
+- **Having over an aggregate expression** needs `sql.Raw("COUNT(*) > 1")`
+  (or `RawArgs`) — `GT("COUNT(*)", …)` quotes the name as a column.
+- Owned DTO strings: `deinitScanRows` / `EntityClient.deinitScanRows` /
+  `sql.scan.freeDto`.
+
+vs `joinEdge` vs raw:
+
+| | Scope on root | Scope on joined table | Shape |
+|---|---|---|---|
+| `GroupBy`+`Aggregate`+`Scan` | yes | n/a | same-table report DTO |
+| `joinEdge` | yes | yes (target) | m2o/o2o-From → eager field |
+| `Modify`+`Scan` | yes | **no** (manual) | arbitrary SELECT / JOIN / GROUP BY → DTO |
+| raw + `zent.scope` | only if you splice it | only if you splice it | anything |
+
 ## 5. Raw driver (JOIN / GROUP BY / exotic SQL)
 
 ```zig
@@ -472,6 +559,7 @@ splice it in.
 | `sql.Explain` (`explainSql`) | n/a | diagnostic only: it wraps the statement in `EXPLAIN` and never executes it |
 | `sql_statement.checkStatement` | n/a | diagnostic only: it prepares the statement with the driver and discards it — no `step`/`execute`, and it takes the args, so it catches what `EXPLAIN` cannot |
 | `QueryBuilder` / `QueryEdge` / `WithEdge` | **yes** | nothing to do |
+| `QueryBuilder.Modify` + `Scan` | **yes (root only)** | joined tables inside Modify are not auto-scoped — qualify by hand or use `joinEdge` |
 | `QueryBuilder.joinEdge` (controlled JOIN, v0.88.0) | **yes** | nothing to do — the joined target's scope chain is appended and qualified to its alias by the builder |
 | `crud_helpers` entity helpers (`first`/`all`/…) | **yes** | they go through a builder |
 | `entql` (`Parse`) | **yes** | it lowers to builder predicates |
@@ -766,9 +854,7 @@ while (rows.next()) |row| {
 
 ## 5c. Complex UPDATE expressions (Z12)
 
-Single-table column expressions are fluent — no raw SQL needed. Use
-`setExprArgs(field, "expr with ? placeholders", args)` on the update builder,
-e.g. a clamped atomic stock decrement with `GREATEST`:
+Single-table column expressions are fluent — no raw SQL needed:
 
 ```zig
 var u = client.stock.Update();
@@ -778,13 +864,23 @@ _ = try u.Where(.{preds.sku_idEQ(.{ .int = sku_id })});
 const affected = try u.Save();
 ```
 
-- The expression is emitted verbatim inside `SET col = <expr>`; placeholders
-  bind through `args` in order (they come before any WHERE args).
-- Works for `LEAST`, `COALESCE`, string functions — any single-column
-  expression on the updated table.
-- **Still raw** (by design): multi-table UPDATE (`UPDATE a JOIN b ...`),
-  updating from a subquery, and dialect-specific `UPDATE ... FROM`. Keep those
-  in `driver.exec` and log them in your escape ledger.
+- `setExpr(field, "UPPER(name)")` — parameter-free expression.
+- `setExprArgs(field, "expr with ?", args)` — placeholders bind in order
+  (SET args before WHERE args).
+- **`Update.Modify`** (ent-style): mutate the assembled `*sql.UpdateBuilder`
+  after privacy / interceptor / audit columns; shrinking WHERE →
+  `ModifyRemovedPredicates`. Useful when SET comes only from the callback.
+
+```zig
+_ = u.Modify(null, struct {
+    fn modify(_: ?*anyopaque, b: *zent.sql.UpdateBuilder) anyerror!void {
+        _ = try b.setExpr("name", "UPPER(name)");
+    }
+}.modify);
+```
+
+- **Still raw** (by design): multi-table UPDATE (`UPDATE a JOIN b ...`) and
+  dialect-specific `UPDATE ... FROM`. Keep those in `driver.exec`.
 
 ## 5d. Interceptors (runtime query rewriting)
 

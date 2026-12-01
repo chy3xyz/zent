@@ -428,11 +428,25 @@ edges at all**, and every edge-based API (`joinEdge`, `WithEdge`,
 `WithEdgeOptions`) needs one. Declaring the m2o edges is the highest-yield step
 for that codebase, ahead of any new feature.
 
-Groups worth *not* chasing into the builder: report aggregation (`JOIN` +
-`GROUP BY` + `SUM`/`COUNT` over joined columns), self-joins with several
-aliases, and `UPDATE … FROM`. Their shapes are unbounded, the three dialects
-disagree, and they are precisely what `joinEdge` v1 refuses (`JoinWithGroupBy`)
-rather than approximates — keep them raw and scope them with `zent.scope`.
+Report aggregation (`JOIN` + `GROUP BY` + aggregates) that should keep the
+**root** entity's privacy / interceptor / soft-delete now goes through
+`Query().Modify(…).Scan(Row)` (ent's Modify middle layer) — see
+`BEST_PRACTICES` §5e. Builder-level `joinEdge` still refuses `GroupBy`
+(`JoinWithGroupBy`); the report shape joins inside the Modify callback.
+Self-joins with several aliases and `UPDATE … FROM` stay raw + `zent.scope`.
+
+### 13.7a `QueryError` / `Update.Save` gained Modify / Aggregate members (unreleased)
+
+`All` / `First` / `Scan` / `AllOwned` (and the client `AllOwned` pin) answer:
+
+- `ModifyRemovedPredicates` / `ModifyFailed` — `Modify` callback shrank
+  predicates or failed
+- `AggregateRequiresScan` — `Aggregate(...)` was set but the caller used
+  `All`/`First`/`Only`/`Iterate` instead of `Scan`
+
+`Update.Save` / `SaveOne` also answer `ModifyRemovedPredicates` /
+`ModifyFailed` when `Update.Modify` shrinks WHERE or fails. BulkUpdate is
+unchanged. Exhaustive switches need the new arms (or an `else`).
 
 ### 13.8 Two new error members, for servers that cannot answer a comparison (unreleased)
 

@@ -21,6 +21,7 @@ const entityOwnedCopy = @import("entity.zig").ownedCopy;
 const CreateGen = @import("create.zig").CreateBuilder;
 const BulkInsertGen = @import("create.zig").BulkInsertBuilder;
 const QueryGen = @import("query.zig").QueryBuilder;
+const query_deinitScanRows = @import("query.zig").deinitScanRows;
 const UpdateGen = @import("update_delete.zig").UpdateBuilder;
 const DeleteGen = @import("update_delete.zig").DeleteBuilder;
 const BulkUpdateGen = @import("update_delete.zig").BulkUpdateBuilder;
@@ -303,10 +304,17 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
             deinitEntityList(infos, info, self.allocator, rows);
         }
 
+        /// Free a `Query().Scan` / `ScanStrict` page (owned DTO strings +
+        /// list). Same contract as `zent.codegen.deinitScanRows`.
+        pub fn deinitScanRows(self: Self, comptime Row: type, rows: *std.array_list.Managed(Row)) void {
+            _ = self;
+            query_deinitScanRows(Row, rows);
+        }
+
         /// The set the query builder's `AllOwned` answers (`QueryError` there
         /// is private to the builder), restated so a drift on either side
         /// fails the compile below instead of silently widening the entry.
-        const AllOwnedError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed };
+        const AllOwnedError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan };
 
         /// Fetch every matching row with the page and its list under one
         /// owner — the client-side form of `Query().AllOwned()`, for a call
