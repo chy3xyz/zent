@@ -6,12 +6,25 @@
 # then, in another shell:
 #
 #   PG_DSN="host=127.0.0.1 dbname=zent_test user=postgres password=postgres" \
-#   MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASS=root MYSQL_DB=zent_test \
+#   MYSQL_HOST=127.0.0.1 MYSQL_PORT=3307 MYSQL_USER=root MYSQL_PASS=root MYSQL_DB=zent_test \
 #   zig build test-integration
 #
 # MariaDB 10.11 (not MySQL 8/9) is intentional: CI's `mysql` service is
 # MariaDB, and MySQL 8+ diverges on DEFAULT quoting, expression indexes, and
 # prepared `BEGIN` — see AGENTS.md "Two servers, one file".
+#
+# Host port is **3307** (not 3306): a machine that already runs MySQL 8/9
+# keeps `:3306`, and pointing `MYSQL_HOST=127.0.0.1` at that host daemon is
+# exactly how a "compose is up" run still hits the wrong server. Remap back
+# to `"3306:3306"` only when nothing else owns that port.
+#
+# Homebrew `mariadb-connector-c` 3.4 used to answer `SSL is required, but the
+# server does not support it` under `SslMode.preferred` against this plain
+# image (auth plugin treats `!tls_allow_invalid_server_cert` as force-SSL).
+# Unreleased driver fix clears verify on preferred/disabled so the default
+# connect works; `MYSQL_SSL_MODE=disabled` remains an escape hatch (honoured
+# by `tests/integration/mysql.zig` and `dialect_matrix.zig`). Do not treat a
+# green local MySQL 8 run as CI-equivalent.
 
 services:
   postgres:
@@ -34,7 +47,7 @@ services:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: zent_test
     ports:
-      - "3306:3306"
+      - "3307:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
       interval: 10s

@@ -3,6 +3,89 @@ const budget = @import("../base/budget.zig");
 const edgeTargetInfo = @import("graph.zig").edgeTargetInfo;
 const TypeInfo = @import("graph.zig").TypeInfo;
 const EdgeInfo = @import("graph.zig").EdgeInfo;
+const Value = @import("../base/value.zig").Value;
+
+/// Dynamically selected result columns on an entity (ent `selectValues`).
+/// Filled by `All` / `First` / `Only` / `Iterate` when the result set carries
+/// columns that are neither schema fields nor `joinEdge` projections —
+/// typically from `Modify` + `appendSelectAs` / `addColumn(SelectExpr(...))`.
+/// Read with `selectValue(&entity, "alias")`. Empty by default; `deinitEntity`
+/// releases owned names and string/bytes payloads.
+pub const SelectValues = struct {
+    entries: []Entry = &.{},
+
+    pub const Entry = struct {
+        name: []const u8,
+        value: Value,
+    };
+
+    /// Look up an alias. Absent → `error.ValueNotSelected` (ent's
+    /// `"<name> value was not selected"`). A stored SQL NULL is `.null`.
+    pub fn get(self: SelectValues, name: []const u8) error{ValueNotSelected}!Value {
+        for (self.entries) |e| {
+            if (std.mem.eql(u8, e.name, name)) return e.value;
+        }
+        return error.ValueNotSelected;
+    }
+
+    pub fn deinit(self: *SelectValues, allocator: std.mem.Allocator) void {
+        for (self.entries) |*e| {
+            allocator.free(e.name);
+            freeOwnedValue(allocator, e.value);
+        }
+        if (self.entries.len != 0) allocator.free(self.entries);
+        self.entries = &.{};
+    }
+
+    /// Arena / owned-copy twin: duplicate every entry into `allocator`.
+    pub fn dupe(self: SelectValues, allocator: std.mem.Allocator) std.mem.Allocator.Error!SelectValues {
+        if (self.entries.len == 0) return .{};
+        const out = try allocator.alloc(Entry, self.entries.len);
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |*e| {
+                allocator.free(e.name);
+                freeOwnedValue(allocator, e.value);
+            }
+            allocator.free(out);
+        }
+        for (self.entries, 0..) |e, i| {
+            const name = try allocator.dupe(u8, e.name);
+            errdefer allocator.free(name);
+            const value = try dupeOwnedValue(allocator, e.value);
+            out[i] = .{ .name = name, .value = value };
+            filled += 1;
+        }
+        return .{ .entries = out };
+    }
+};
+
+fn freeOwnedValue(allocator: std.mem.Allocator, v: Value) void {
+    switch (v) {
+        .string => |s| allocator.free(s),
+        .bytes => |b| allocator.free(b),
+        else => {},
+    }
+}
+
+fn dupeOwnedValue(allocator: std.mem.Allocator, v: Value) std.mem.Allocator.Error!Value {
+    return switch (v) {
+        .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .bytes => |b| .{ .bytes = try allocator.dupe(u8, b) },
+        else => v,
+    };
+}
+
+/// Read a dynamically selected column from an entity's `select_values` bag
+/// (ent `entity.Value(alias)`). `entity` may be a value or a pointer.
+pub fn selectValue(entity: anytype, name: []const u8) error{ValueNotSelected}!Value {
+    const E = @TypeOf(entity);
+    const ptr = if (comptime @typeInfo(E) == .pointer) entity else &entity;
+    if (comptime !@hasField(@TypeOf(ptr.*), "select_values")) {
+        @compileError("selectValue requires a full Entity with select_values");
+    }
+    return ptr.select_values.get(name);
+}
 
 /// Generate a light entity struct (fields only, no edges) from TypeInfo.
 /// This breaks comptime recursion when edges reference each other.
@@ -214,8 +297,10 @@ pub fn Entity(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
         @setEvalBranchQuota(budget.flat);
         const ET = EdgesType(infos, info);
         const edges_default: ET = .{};
+        const select_values_default: SelectValues = .{};
         const needs_arena = hasJsonStructField(info);
-        const extra_count = 1 + @as(usize, @intFromBool(needs_arena));
+        // Synthetic extras: optional json_arena + select_values + edges.
+        const extra_count = 2 + @as(usize, @intFromBool(needs_arena));
         var field_names: [info.fields.len + extra_count][:0]const u8 = undefined;
         var field_types: [info.fields.len + extra_count]type = undefined;
         var field_attrs: [info.fields.len + extra_count]std.lang.Type.Struct.FieldAttributes = undefined;
@@ -229,25 +314,33 @@ pub fn Entity(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
                 .@"align" = @alignOf(FieldType),
             };
         }
-        const arena_idx = info.fields.len;
-        const edges_idx = info.fields.len + @as(usize, @intFromBool(needs_arena));
+        var next = info.fields.len;
         if (needs_arena) {
-            field_names[arena_idx] = "json_arena";
-            field_types[arena_idx] = ?*std.heap.ArenaAllocator;
-            field_attrs[arena_idx] = .{
+            field_names[next] = "json_arena";
+            field_types[next] = ?*std.heap.ArenaAllocator;
+            field_attrs[next] = .{
                 .default_value_ptr = null,
                 .@"comptime" = false,
                 .@"align" = @alignOf(?*std.heap.ArenaAllocator),
             };
+            next += 1;
         }
-        field_names[edges_idx] = "edges";
-        field_types[edges_idx] = ET;
-        field_attrs[edges_idx] = .{
+        field_names[next] = "select_values";
+        field_types[next] = SelectValues;
+        field_attrs[next] = .{
+            .default_value_ptr = &select_values_default,
+            .@"comptime" = false,
+            .@"align" = @alignOf(SelectValues),
+        };
+        next += 1;
+        field_names[next] = "edges";
+        field_types[next] = ET;
+        field_attrs[next] = .{
             .default_value_ptr = &edges_default,
             .@"comptime" = false,
             .@"align" = @alignOf(ET),
         };
-        return @Struct(.auto, null, field_names[0 .. edges_idx + 1], field_types[0 .. edges_idx + 1], field_attrs[0 .. edges_idx + 1]);
+        return @Struct(.auto, null, field_names[0 .. next + 1], field_types[0 .. next + 1], field_attrs[0 .. next + 1]);
     }
 }
 
@@ -294,6 +387,10 @@ pub fn deinitEntity(comptime infos: []const TypeInfo, comptime info: TypeInfo, s
             allocator.destroy(arena);
             self.json_arena = null;
         }
+    }
+
+    if (comptime @hasField(@TypeOf(self.*), "select_values")) {
+        self.select_values.deinit(allocator);
     }
 
     inline for (info.fields) |f| {
@@ -552,6 +649,9 @@ fn dupeItem(
     // JSON payloads are re-duped field-by-field below; the arena pointer
     // itself is bookkeeping and must not survive the copy.
     if (comptime @hasField(T, "json_arena")) out.json_arena = null;
+    if (comptime @hasField(T, "select_values")) {
+        out.select_values = try item.select_values.dupe(arena);
+    }
     inline for (info.fields) |f| {
         const field_type = if (f.optional) ?f.zig_type else f.zig_type;
         @field(out, f.name) = try dupeDeep(field_type, @field(out, f.name), arena);
@@ -718,6 +818,10 @@ pub fn ownedCopy(
     // can be the single `deinitEntity` below instead of a ledger of the
     // allocations made so far: `deinitEntity` frees a cleared field as a no-op.
     if (comptime @hasField(T, "edges")) out.edges = .{};
+    // Drop dynamic selects on the owned copy (same stance as edges): the
+    // typical Value(alias) read happens on the scanned row, not a long-lived
+    // owned twin. Carrying them would need a second dupe pass below.
+    if (comptime @hasField(T, "select_values")) out.select_values = .{};
     inline for (info.fields) |f| {
         // `.json` payloads are arena-owned and were re-homed above —
         // `deinitEntity` releases them through the arena, never here.

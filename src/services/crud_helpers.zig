@@ -2124,6 +2124,7 @@ test "nullable fields: Optional survives Default, and NULL round-trips" {
             const expect_nullable = !std.mem.eql(u8, name, "required_n");
             try std.testing.expectEqual(!expect_nullable, not_null != 0);
         }
+        if (rows.nextError()) |err| return err;
         try std.testing.expectEqual(@as(usize, 5), seen);
     }
 

@@ -551,6 +551,7 @@ test "SQLite: migrateSchema is idempotent with zent_schema_migrations" {
     while (rows_versions1.next()) |r| {
         if (r.getInt(0)) |v| try first_versions.append(v);
     }
+    if (rows_versions1.nextError()) |err| return err;
     const first_count = first_versions.items.len;
     const first_slice = try allocator.dupe(i64, first_versions.items);
     defer allocator.free(first_slice);
@@ -576,6 +577,7 @@ test "SQLite: migrateSchema is idempotent with zent_schema_migrations" {
     while (rows_versions2.next()) |r| {
         if (r.getInt(0)) |v| try second_versions.append(v);
     }
+    if (rows_versions2.nextError()) |err| return err;
     try testing.expectEqual(first_slice.len, second_versions.items.len);
     for (first_slice, second_versions.items) |a, b| {
         try testing.expectEqual(a, b);
@@ -588,6 +590,7 @@ test "SQLite: migrateSchema is idempotent with zent_schema_migrations" {
     while (cols.next()) |r| {
         if (std.mem.eql(u8, r.getText(1) orelse "", "label")) found_label = true;
     }
+    if (cols.nextError()) |err| return err;
     try testing.expect(found_label);
 
     var idxs = try drv.query("PRAGMA index_list(zent_sqlite_migration)", &.{});
@@ -596,6 +599,7 @@ test "SQLite: migrateSchema is idempotent with zent_schema_migrations" {
     while (idxs.next()) |r| {
         if (std.mem.eql(u8, r.getText(1) orelse "", "idx_zent_sqlite_migration_score")) found_idx = true;
     }
+    if (idxs.nextError()) |err| return err;
     try testing.expect(found_idx);
 }
 
@@ -1351,6 +1355,7 @@ test "SQLite: migrateSchema drops removed column" {
         while (rows.next()) |row| {
             if (std.mem.eql(u8, row.getText(1) orelse "", "obsolete")) found_obsolete = true;
         }
+        if (rows.nextError()) |err| return err;
         try testing.expect(found_obsolete);
     }
 
@@ -1365,6 +1370,7 @@ test "SQLite: migrateSchema drops removed column" {
         while (rows.next()) |row| {
             if (std.mem.eql(u8, row.getText(1) orelse "", "obsolete")) found_obsolete = true;
         }
+        if (rows.nextError()) |err| return err;
         try testing.expect(!found_obsolete);
     }
 }
@@ -1399,6 +1405,7 @@ test "SQLite: migrateSchema dry-run outputs SQL without executing" {
     while (rows.next()) |_| {
         table_count += 1;
     }
+    if (rows.nextError()) |err| return err;
     try testing.expectEqual(@as(usize, 0), table_count);
 }
 
@@ -1448,6 +1455,7 @@ fn sqliteColumnNotNull(drv: *SQLiteDriver, table: []const u8, column: []const u8
     while (rows.next()) |row| {
         if (std.mem.eql(u8, row.getText(1) orelse "", column)) return (row.getInt(3) orelse 0) != 0;
     }
+    if (rows.nextError()) |err| return err;
     return null;
 }
 
@@ -4209,6 +4217,7 @@ test "SQLite: zent.scope scopes a raw SELECT that bypasses the builders" {
         defer rows.deinit();
         var n: usize = 0;
         while (rows.next()) |_| n += 1;
+        if (rows.nextError()) |err| return err;
         try testing.expectEqual(@as(usize, 3), n);
     }
 
@@ -4228,6 +4237,7 @@ test "SQLite: zent.scope scopes a raw SELECT that bypasses the builders" {
             n += 1;
             if (std.mem.eql(u8, row.getText(0).?, "o1")) saw_o1 = true;
         }
+        if (rows.nextError()) |err| return err;
         // Only tenant 1's live row survives: `o2` belongs to tenant 2 and
         // `o3` is soft-deleted.
         try testing.expectEqual(@as(usize, 1), n);
@@ -4263,6 +4273,7 @@ test "SQLite: zent.scope scopes a raw SELECT that bypasses the builders" {
             n += 1;
             try testing.expectEqualStrings("o2", row.getText(0).?);
         }
+        if (rows.nextError()) |err| return err;
         try testing.expectEqual(@as(usize, 1), n);
     }
 
@@ -4286,6 +4297,7 @@ test "SQLite: zent.scope scopes a raw SELECT that bypasses the builders" {
             try testing.expectEqualStrings(if (n == 0) "o1" else "o3", row.getText(0).?);
             n += 1;
         }
+        if (rows.nextError()) |err| return err;
         try testing.expectEqual(@as(usize, 2), n);
     }
 }
@@ -4891,6 +4903,7 @@ test "SQLite: StorageKey maps field names to distinct column names" {
             if (std.mem.indexOf(u8, ddl, "login_count") != null) found_mapped = true;
             try testing.expect(std.mem.indexOf(u8, ddl, "loginCount") == null);
         }
+        if (rows.nextError()) |err| return err;
         try testing.expect(found_mapped);
     }
 
@@ -6371,4 +6384,149 @@ fn migrationRowCount(drv: *SQLiteDriver) !i64 {
     const count = row.getInt(0) orelse return error.NoRow;
     if (rows.nextError()) |err| return err;
     return count;
+}
+
+test "SQLite: Modify GroupBy Aggregate ScanStrict report DTO" {
+    const allocator = testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    const Order = schema("ItgModOrder", .{
+        .fields = &.{ field.String("status"), field.Int("amount") },
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    inline for (.{ .{ "paid", @as(i64, 10) }, .{ "paid", @as(i64, 5) }, .{ "open", @as(i64, 100) } }) |spec| {
+        var b = try client.itg_mod_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("amount", spec[1]);
+        var row = try b.Save();
+        defer client.itg_mod_order.deinitRow(&row);
+    }
+
+    const Report = struct {
+        status: []const u8 = "",
+        total: i64 = 0,
+    };
+    var q = client.itg_mod_order.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{zent.codegen.AggExpr.sum("amount", "total")});
+    var rows = try q.ScanStrict(Report);
+    defer client.itg_mod_order.deinitScanRows(Report, &rows);
+    try testing.expectEqual(@as(usize, 2), rows.items.len);
+    var paid: ?i64 = null;
+    var open: ?i64 = null;
+    for (rows.items) |r| {
+        if (std.mem.eql(u8, r.status, "paid")) paid = r.total;
+        if (std.mem.eql(u8, r.status, "open")) open = r.total;
+    }
+    try testing.expectEqual(@as(i64, 15), paid.?);
+    try testing.expectEqual(@as(i64, 100), open.?);
+}
+
+test "SQLite: Modify appendSelectAs + selectValue" {
+    const allocator = testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    const User = schema("ItgValUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    {
+        var b = try client.itg_val_user.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        _ = try b.setFieldValue("age", @as(i64, 30));
+        var row = try b.Save();
+        defer client.itg_val_user.deinitRow(&row);
+    }
+
+    var q = client.itg_val_user.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *zent.sql.Selector) anyerror!void {
+            _ = try s.appendSelectAs("LENGTH(name)", "name_length");
+        }
+    }.modify);
+    const maybe = try q.First();
+    try testing.expect(maybe != null);
+    var row = maybe.?;
+    defer client.itg_val_user.deinitRow(&row);
+    const v = try client.itg_val_user.selectValue(&row, "name_length");
+    try testing.expectEqual(@as(i64, 5), v.int);
+    try testing.expectError(error.ValueNotSelected, client.itg_val_user.selectValue(&row, "missing"));
+}
+
+test "SQLite: Update.Modify as+join multi-table SET" {
+    const allocator = testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    const Customer = schema("ItgUpdCustomer", .{
+        .fields = &.{field.String("name")},
+    });
+    const Order = schema("ItgUpdOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.String("status"), field.Int("amount") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    var cust = blk: {
+        var b = try client.itg_upd_customer.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "acme");
+        break :blk try b.Save();
+    };
+    defer client.itg_upd_customer.deinitRow(&cust);
+
+    {
+        var b = try client.itg_upd_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("status", "open");
+        _ = try b.setFieldValue("amount", @as(i64, 10));
+        var row = try b.Save();
+        defer client.itg_upd_order.deinitRow(&row);
+    }
+
+    var u = client.itg_upd_order.Update();
+    defer u.deinit();
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *zent.sql.UpdateBuilder) anyerror!void {
+            _ = b.as("o");
+            _ = try b.join(.{
+                .kind = .inner,
+                .table = .{ .name = "itg_upd_customer", .alias = "c" },
+                .on_columns = .{
+                    .left = "buyer_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+            });
+            _ = try b.set("o.status", .{ .string = "paid" });
+            _ = try b.where(zent.sql.EQ("c.name", .{ .string = "acme" }));
+        }
+    }.modify);
+    const n = try u.Save();
+    try testing.expectEqual(@as(usize, 1), n);
+
+    var q = client.itg_upd_order.Query();
+    defer q.deinit();
+    var row = (try q.First()).?;
+    defer client.itg_upd_order.deinitRow(&row);
+    try testing.expectEqualStrings("paid", row.status);
 }

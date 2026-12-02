@@ -233,7 +233,13 @@ pub fn indexDefFromInfo(idx: IndexInfo) IndexDef {
     };
 }
 
-/// Generate a TableDef from a TypeInfo at comptime.
+/// Generate a `TableDef` from a single `TypeInfo` at comptime.
+///
+/// From-edge FK **columns** are included; the `REFERENCES` constraint is
+/// **not** — this signature has no graph to resolve the target's
+/// `.table_name` / `.pk`, and a guessed key is worse than none. Prefer
+/// `tableFromTypeInfoCrossRef` (or `migrateSchema`) when the constraint
+/// matters.
 pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
     comptime {
         // 字段/外键循环在 `inline for (infos)` 的迁移入口下按表×字段展开，
@@ -264,13 +270,21 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
             columns = columns ++ &[_]ColumnDef{col};
         }
 
-        // Generate foreign keys from O2O and O2M edges (stored in target table)
-        // For O2M edges where this entity is the "one" side, the foreign key
-        // is in the target table, so we don't add it here.
-        // For O2O edges and From edges, we might add a column.
-        // For M2M edges, we need a junction table.
-        var foreign_keys: []const ForeignKeyDef = &.{};
-
+        // From-edge FK **columns** only — no `REFERENCES` constraint.
+        //
+        // This export takes a single `TypeInfo` and has no `all_infos` to
+        // resolve the target's declared `table_name` / `.pk` against. Emitting
+        // `REFERENCES "<toSnakeCase(target)>" ("id")` was the historical
+        // guess, and a wrong guess is worse than no constraint: a target with
+        // `.pk = "fid"` or an explicit `.table_name` gets a key to a column /
+        // table that does not exist (first INSERT fails on SQLite; CREATE can
+        // fail on PostgreSQL). The migration path uses
+        // `tableFromTypeInfoCrossRef`, which resolves both through the graph;
+        // the cross-graph face already omits the constraint when the target is
+        // missing. Match that safe half here rather than keep guessing.
+        //
+        // Callers that need the constraint: pass the graph to CrossRef (or
+        // migrate through `migrateSchema`).
         for (info.edges) |e| {
             if (e.kind == .from and (e.relation == .o2m or e.relation == .m2o)) {
                 // O2M/M2O From edge: this entity has a foreign key column
@@ -286,21 +300,6 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
                     .unique = e.unique,
                 };
                 columns = columns ++ &[_]ColumnDef{col};
-
-                const fk = ForeignKeyDef{
-                    .columns = &[_][]const u8{fk_col_name},
-                    .ref_table = toSnakeCase(e.target_name),
-                    // TODO: the referenced column is hardcoded to "id", so a
-                    // target declaring `.pk` or a StorageKey-renamed `id` gets
-                    // an FK to a column it does not have. Resolving it needs
-                    // the target's TypeInfo, which this pub signature does not
-                    // carry. The migration paths are not affected: they go
-                    // through `tableFromTypeInfoCrossRef`, which references
-                    // `graph.pkColumn` — and so does `junctionTableForEdge`,
-                    // leaving this pub export the last of that family.
-                    .ref_columns = &[_][]const u8{"id"},
-                };
-                foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk};
             } else if (e.kind == .from and e.relation == .o2o) {
                 // O2O From edge: foreign key column
                 const fk_col_name = e.name ++ "_id";
@@ -311,21 +310,6 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
                     .unique = true, // O2O FK is always unique
                 };
                 columns = columns ++ &[_]ColumnDef{col};
-
-                const fk = ForeignKeyDef{
-                    .columns = &[_][]const u8{fk_col_name},
-                    .ref_table = toSnakeCase(e.target_name),
-                    // TODO: the referenced column is hardcoded to "id", so a
-                    // target declaring `.pk` or a StorageKey-renamed `id` gets
-                    // an FK to a column it does not have. Resolving it needs
-                    // the target's TypeInfo, which this pub signature does not
-                    // carry. The migration paths are not affected: they go
-                    // through `tableFromTypeInfoCrossRef`, which references
-                    // `graph.pkColumn` — and so does `junctionTableForEdge`,
-                    // leaving this pub export the last of that family.
-                    .ref_columns = &[_][]const u8{"id"},
-                };
-                foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk};
             }
         }
 
@@ -341,7 +325,7 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
             .name = info.table_name,
             .columns = columns,
             .primary_keys = pks,
-            .foreign_keys = foreign_keys,
+            .foreign_keys = &.{},
         };
     }
 }
@@ -782,9 +766,11 @@ pub fn createIndexSQLForTableAllocWithServer(
 ///     compatible (PostgreSQL allows columns to be added at the end, not
 ///     reordered or retyped).
 ///   - SQLite: `CREATE VIEW IF NOT EXISTS`, which creates a missing view and
-///     leaves an existing one alone. It has no way to replace a view in place,
-///     so on SQLite a changed `view_sql` still does not take effect — the
-///     original behaviour, and the only one SQLite offers.
+///     is a no-op when the view already exists. This helper alone cannot
+///     replace an existing SQLite view — the **migration planner** does that
+///     by comparing `sqlite_master.sql` to the rendered statement and
+///     `DROP VIEW` + re-CREATE when they differ (Z31; see
+///     `planMigrateStatements`). Unchanged definitions are left alone.
 pub fn createViewSQLAlloc(allocator: std.mem.Allocator, comptime info: TypeInfo, dialect: Dialect) ![]const u8 {
     const view_sql = info.view_sql orelse return error.MissingViewSQL;
     var buf = try std.array_list.Managed(u8).initCapacity(allocator, 256);
@@ -878,6 +864,23 @@ pub fn edgeFKUsesRefTarget(comptime e: EdgeInfo) bool {
 fn throughEntityInGraph(comptime through_table: []const u8, comptime all_infos: []const TypeInfo) bool {
     inline for (all_infos) |ti| {
         if (std.mem.eql(u8, ti.table_name, through_table)) return true;
+    }
+    return false;
+}
+
+/// `true` when `warnOutOfGraphEdgeRefs` would emit at least one line for `info`.
+/// Same conditions, no I/O — the opt-in refuse
+/// (`MigrateOptions.reject_cross_graph_edges`) shares this predicate so a
+/// warn-only deployment and a fail-loud one cannot disagree about *which*
+/// edges cross the graph.
+pub fn hasOutOfGraphEdgeRefs(comptime info: TypeInfo, comptime all_infos: []const TypeInfo) bool {
+    @setEvalBranchQuota(comptime budget.graph(all_infos.len));
+    inline for (info.edges) |e| {
+        if (comptime edgeFKUsesRefTarget(e) and edgeRefTarget(e, all_infos).info == null) return true;
+        if (comptime e.through_name) |tn| {
+            if (comptime !throughEntityInGraph(tn, all_infos) or edgeRefTarget(e, all_infos).info == null)
+                return true;
+        }
     }
     return false;
 }

@@ -80,7 +80,8 @@ columns scan by their `edge__field` aliases (`Row.columnIndex`, Z5) into a
 `LightEntity` with the same JSON-arena contract as `loadEdgePath`
 (`query.zig:337-351`). Known compromises, stated: one small allocation per
 row; no second-level edges off a joined row (LightEntity depth); option (ii)
-(a `JoinRow{source, target}` tuple family) stays a v2 candidate; option (iii)
+(a `JoinRow{source, target}` tuple family) is **won't-add** — ent's answer is
+`Modify`+`Scan` into a DTO (see the query-modify design); option (iii)
 (filter-only) is rejected as an EXISTS re-spelling.
 
 ## 4. Scope chain: no new entry point needed

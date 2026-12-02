@@ -291,6 +291,11 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
             }
             const q = try b.query();
             const res = try d.exec(q.sql, q.args);
+            // Same rule as `SaveOne` / `driver.Result`: a value that cannot be
+            // told apart from a real 0 is a claim the driver did not make.
+            // UPDATE counts are known on every in-tree dialect today; still
+            // refuse rather than report "reclaimed nothing" for an unknown.
+            if (!res.rows_affected_known) return error.RowsAffectedUnknown;
             return res.rows_affected;
         }
 
@@ -387,7 +392,15 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
             else
                 try d.beginTx();
             defer tx.deinit();
-            errdefer tx.rollback() catch {};
+            errdefer tx.rollback() catch |rb_err| {
+                // Same stance as `crud_helpers.withTx` / `driver.retryTx`: the
+                // claim error is what the caller sees, but a stuck transaction
+                // (or savepoint) must not be silent.
+                zent_log.warn(
+                    "outbox.claim: rollback failed ({s}); the transaction may still be open on the connection",
+                    .{@errorName(rb_err)},
+                );
+            };
 
             var rows = try tx.query(select_sql, &.{
                 .{ .string = Status.pending },
@@ -1189,6 +1202,57 @@ test "requeueStale with a threshold too large to be representable reclaims nothi
     // threshold's verdict on a row the sweep can otherwise see.
     try testing.expectEqual(@as(usize, 1), try OutboxOps.requeueStale(allocator, root, 0));
     try expectRowState(root, infos, id1, Status.pending, true);
+}
+
+test "requeueStale refuses an unknown row count instead of reporting 0" {
+    // Pins the `rows_affected_known` gate: a driver that cannot count must not
+    // look like "nothing was stale". The stub answers a known-shaped UPDATE
+    // with `rows_affected = 0` and `known = false` — the fail-open that would
+    // have returned `0` before the check.
+    const allocator = testing.allocator;
+    const graph = comptime @import("../codegen/graph.zig").buildGraph(&.{ TestSchema.Product, OutboxMessage });
+    const OutboxOps = Outbox(graph.types, info);
+
+    const UnknownCountDriver = struct {
+        const vtable = sql_driver.Driver.VTable{
+            .exec = exec,
+            .query = query,
+            .beginTx = beginTx,
+            .close = close,
+            .dialect = dialect,
+            .ping = ping,
+            .inTransaction = inTransaction,
+            .beginSavepoint = beginSavepoint,
+        };
+        fn asDriver(self: *@This()) sql_driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        fn exec(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            return .{ .rows_affected = 0, .rows_affected_known = false, .last_insert_id = null };
+        }
+        fn query(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            return error.DriverFailed;
+        }
+        fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.TxFailed;
+        }
+        fn close(_: *anyopaque) void {}
+        fn dialect(_: *anyopaque) @import("../base/dialect.zig").Dialect {
+            return .sqlite;
+        }
+        fn ping(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransaction(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.TxFailed;
+        }
+    };
+
+    const StubClient = struct { driver: sql_driver.Driver };
+    var stub_driver = UnknownCountDriver{};
+    var stub = StubClient{ .driver = stub_driver.asDriver() };
+    try testing.expectError(error.RowsAffectedUnknown, OutboxOps.requeueStale(allocator, &stub, 0));
 }
 
 // Stress tests: concurrent dispatchers hammering claim/markPublished

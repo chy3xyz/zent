@@ -12,7 +12,7 @@
 ## Commands
 
 - `zig build` — build the library and example executables
-- `zig build test` — run unit tests (664 tests, 0 leaks; leaks fail the run; count grows when libpq/libmariadb headers are present)
+- `zig build test` — run unit tests (703 tests, 0 leaks; leaks fail the run; count grows when libpq/libmariadb headers are present)
 - `zig build test-integration` — run integration tests (SQLite always; PostgreSQL/MySQL too when their headers were found, otherwise those files are not compiled in. `SKIP_PG`/`SKIP_MYSQL` skip them at runtime; the 3 MySQL TLS cases need `MYSQL_SSL_CA`/`MYSQL_SSL_CERT`/`MYSQL_SSL_KEY` or they skip)
 - `zig build benchmark` — run performance benchmarks (builder/scan/pool/cache/eager/upsert)
 - `zig build run-start` — run the `examples/start` smoke test
@@ -52,7 +52,11 @@ MySQL 8/9.** They share the wire protocol and the errno numbering, so the same
 driver passes on both, but they are *not* behaviour-compatible — and a test that
 asserts one server's behaviour passes locally and fails in CI. This has shipped
 a red tag **three times**. To match CI locally, `docker compose up -d` from
-`compose.yaml` (MariaDB 10.11 + `pgvector/pgvector:pg17`):
+`compose.yaml` (MariaDB 10.11 on host **3307** + `pgvector/pgvector:pg17`).
+See that file's header for local pitfalls: a host `mysqld` on `:3306` is
+why the compose port is remapped; Homebrew `mariadb-connector-c` 3.4's
+auth-plugin force-SSL against `have_ssl=DISABLED` is fixed in the driver
+(`preferred`/`disabled` clear verify).
 
 | Pinned MySQL, broke on MariaDB | What actually differs |
 |---|---|
@@ -67,8 +71,13 @@ keep a meaningful assertion on *both* branches — do not weaken it into
 something both happen to satisfy, and do not delete the case. If a case cannot
 be set up at all on one server, create it only there and say why in a comment.
 
-`baseline` counts move with this: unit 664, integration 259 passed + 3 skipped
-(the 3 are MySQL TLS cases needing `MYSQL_SSL_CA`/`CERT`/`KEY`).
+`baseline` counts move with this: unit 711, integration 269 passed + 3 skipped
+(the 3 are MySQL TLS cases needing `MYSQL_SSL_CA`/`CERT`/`KEY`; +3 SQLite,
++3 PostgreSQL, +3 MySQL Modify pins; +1 dialect_matrix Aggregate+Scan;
+Modify/Agg/TryBulkUpdate harden; Insert/`setExprArgs` OOM + DDL doc audit;
+`appliedMigrations`/`nextError` sweep; SQLite `prepareCheck` no-bind pin;
+`parseOrder`/`enqueueEvent`/`appliedMigrations` copy-then-append OOM;
+`strict_numeric_text` default on; MySQL `.column_size` VarChar width pin).
 
 ## Repository conventions
 
@@ -126,7 +135,7 @@ be set up at all on one server, create it only there and say why in a comment.
 | libpq argument values | `PQconnectdbParams` with one array entry per keyword, never a `key=value` conninfo string built by `allocPrint`: a value with a space is truncated (its tail read as a stray keyword) and `x sslmode=disable` overrides the keyword, because libpq honours the last occurrence |
 | dependency build options | A CLI `-D` is validated against the **root** package's declared options, so a dependency only sees what its parent forwards in `b.dependency("zent", .{…})`. That is why `xroot` is declared in `build.zig` **and** read from `XCOMPILE_ROOT`/`ZENT_XROOT`: the option is the channel for a parent's `-Dxroot=`, the environment is the channel for a shell. `linkDrivers` takes `.{ .root = … }` instead of declaring anything — it runs on the *consumer's* builder, and `b.option` panics on a name declared twice, which a consumer with its own `xroot` triggers immediately |
 | driver discovery vs `target` | `pg_config`, `pkg-config` and the Homebrew prefixes answer "what is on the **build machine**", so probing them for a foreign target puts the host's own `-I`/`-L` on a cross link line (a Mach-O archive to `ld`, ~190 errors). Host probing is gated on `isHostTarget`; the target's paths come from `XCOMPILE_ROOT` or the per-driver overrides, every module links through `DriverLink`, and consumers call the exported `linkDrivers` rather than mirroring it — three copies of this discovery existed, and two of them drifted |
-| allocation-failure coverage | `src/test/allocation_failures*.zig` fail every allocation in turn and hold the byte ledger (0.17's `std.testing.checkAllAllocationFailures`). Add a path there when you add an assembly routine — they have found fourteen leaks so far, none visible in a non-OOM run |
+| allocation-failure coverage | `src/test/allocation_failures*.zig` fail every allocation in turn and hold the byte ledger (0.17's `std.testing.checkAllAllocationFailures`). Add a path there when you add an assembly routine — they have found twenty-one leaks so far (OPEN_ITEMS), none visible in a non-OOM run |
 | diagnostics | Library code emits through `zent.runtime.log` (`src/runtime/log.zig`), which forwards to `std.log` byte-for-byte unless a sink is installed. Do not call `std.log` directly; `sql/logger.zig`'s per-query `Logger` keeps its own contract |
 
 ## Memory ownership
@@ -200,11 +209,14 @@ Entities and queries are explicitly owned by the caller. See the contract:
   `index_columns`, so `read_breaking_only` never fails on it — keep it that way.
   On PostgreSQL read the key columns from `pg_index` + `pg_attribute`, never by
   parsing `indexdef` text.
-- **`checkStatement` must never execute.** It prepares and discards, on all
-  three dialects (`sqlite3_prepare_v2`, `PQprepare`, `mysql_stmt_prepare`) — no
-  `step`/`execute`/`Bind+Execute`, no "run then roll back". A driver that cannot
-  prepare answers `not_checkable` rather than erroring, so a bulk audit does not
-  stop halfway; that is a normal result, not a failure.
+- **`checkStatement` must never execute (and must not bind).** It prepares and
+  discards, on all three dialects (`sqlite3_prepare_v2`, `PQprepare`,
+  `mysql_stmt_prepare`) — no `sqlite3_bind_*` / `mysql_stmt_bind_*` /
+  `PQexecPrepared`, no `step`/`execute`, no "run then roll back". `args` is
+  only for the parameter-count check. A driver that cannot prepare answers
+  `not_checkable` rather than erroring, so a bulk audit does not stop halfway;
+  that is a normal result, not a failure. Do not restore a `bindArgs(…) catch
+  {}` that still answers `.ok` on a bind failure — that made a check look green.
 - **SQLite binding is fail-loud.** `bindArgs` compares the argument list with
   `sqlite3_bind_parameter_count` and checks every `sqlite3_bind_*` return code.
   Do not go back to ignoring the return codes: a missing argument then binds as
@@ -234,6 +246,12 @@ Entities and queries are explicitly owned by the caller. See the contract:
   rollback is checked: if the `ROLLBACK` fails the connection is closed, not
   returned to `available`, and MySQL's `in_tx` is cleared only on success. A
   `catch {}` here hands the next borrower someone else's transaction.
+- **`Tx.rollback` propagates a failed `ROLLBACK`, and a best-effort undo warns.**
+  Swallowing the error then marking `.rolled_back` (SQLite used to) tells the
+  caller the transaction is gone while the connection is still inside it.
+  `crud_helpers.withTx` / `driver.retryTx` / `outbox.claim` / migration
+  savepoints / dialect savepoint+tx `deinit` all warn on a stuck undo — do not
+  restore a silent `catch {}` on those paths.
 - **A view clause is per dialect, and getting it wrong is fatal.** PostgreSQL has
   no `CREATE VIEW IF NOT EXISTS` (42601) and SQLite no `CREATE OR REPLACE VIEW`
   (near `OR`), so `createViewSQLAlloc` emits `OR REPLACE` for everything except
@@ -315,7 +333,10 @@ Entities and queries are explicitly owned by the caller. See the contract:
   silently dropped — a filter with fewer conditions than was written, i.e. more
   rows. Through `WhereEntQL` the input is user data, so this is the fail-open
   shape to watch for. Keep the EOF requirement and the `errdefer`s that free a
-  half-built tree on the failure paths.
+  half-built tree on the failure paths. The OrderBy twin is `entql.parseOrder`:
+  each column passes `sql_ident.validateIdent`, and direction tokens are only
+  `ASC`/`DESC` — trailing junk (`age DESC drop`) must not be dropped silently.
+
 - **A present junction table's shape is compared to `junctionTableForEdge`, not
   to a second opinion.** Columns are read-breaking; `.junction_pair_uniqueness` is
   not (a write constraint); a *unique* unreadable index suppresses the pair

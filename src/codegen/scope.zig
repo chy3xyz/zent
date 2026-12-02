@@ -225,6 +225,127 @@ pub fn isEmpty(fragment: sql.OwnedQuery) bool {
     return fragment.sql.len == 0;
 }
 
+/// Opt-in scope for a table joined **inside** `Query.Modify`: appends the
+/// same soft-delete → privacy → interceptor contract onto `selector` via
+/// `whereQualified`, so a Modify-added JOIN does not silently widen past
+/// the neighbour's read contract.
+///
+/// Default Modify behaviour stays unscoped (same as ent); call this when
+/// the joined table is in `infos`. Prefer `joinEdge` when the edge is
+/// admissible — it scopes automatically. `arg_index` / `marker` are unused
+/// here (the Selector owns dialect rendering).
+///
+/// ```zig
+/// _ = q.Modify(&client.order, struct {
+///     fn modify(ctx: ?*anyopaque, s: *sql.Selector) anyerror!void {
+///         const order = @as(*OrderClient, @ptrCast(@alignCast(ctx.?)));
+///         _ = try s.join(.{ .kind = .left, .table = .{ .name = "order", .alias = "o" }, .on_columns = .{…} });
+///         try zent.scope.appendForClient(infos, "order", order, s, .{ .alias = "o" });
+///         _ = try s.setColumns(&.{…});
+///         _ = try s.groupBy(&.{"customer.id"});
+///     }
+/// }.modify);
+/// ```
+pub fn appendToSelector(
+    comptime infos: []const TypeInfo,
+    comptime table_name: []const u8,
+    selector: *sql.Selector,
+    allocator: std.mem.Allocator,
+    privacy_ctx: ?privacy.PrivacyContext,
+    interceptors: ?*intercept.InterceptorChain,
+    opts: Options,
+) Error!void {
+    const info = comptime findTypeInfo(infos, table_name) orelse
+        @compileError("zent.scope.appendToSelector: no table or entity named '" ++ table_name ++ "' in this graph");
+
+    var preds = std.ArrayListUnmanaged(sql.Predicate).empty;
+    defer preds.deinit(allocator);
+    try appendTargetScopePreds(info, &preds, allocator, privacy_ctx, interceptors, opts.with_trashed, opts.op);
+
+    for (preds.items) |pred| {
+        _ = selector.whereQualified(pred, opts.alias) catch |err| return mapBuildError(err);
+    }
+}
+
+/// `appendToSelector` against an entity client (allocator / privacy /
+/// interceptors already on it). Intended for Modify callbacks that receive
+/// the client through `ctx`.
+pub fn appendForClient(
+    comptime infos: []const TypeInfo,
+    comptime table_name: []const u8,
+    client: anytype,
+    selector: *sql.Selector,
+    opts: Options,
+) Error!void {
+    return appendToSelector(
+        infos,
+        table_name,
+        selector,
+        client.allocator,
+        client.privacy_ctx,
+        client.interceptors,
+        opts,
+    );
+}
+
+/// Opt-in scope for a table joined inside `Update.Modify`: appends the same
+/// soft-delete → privacy → interceptor contract onto `builder` via
+/// `whereQualified`. Prefer `.{ .alias = "…", .op = .update }` so privacy /
+/// interceptors see a write. `arg_index` / `marker` are unused (the
+/// UpdateBuilder owns dialect rendering).
+///
+/// ```zig
+/// _ = u.Modify(&client.customer, struct {
+///     fn modify(ctx: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+///         const customer = @as(*CustomerClient, @ptrCast(@alignCast(ctx.?)));
+///         _ = b.as("o");
+///         _ = try b.join(.{ … });
+///         try zent.scope.appendUpdateForClient(infos, "customer", customer, b, .{ .alias = "c", .op = .update });
+///         _ = try b.set("o.status", .{ .string = "done" });
+///     }
+/// }.modify);
+/// ```
+pub fn appendToUpdate(
+    comptime infos: []const TypeInfo,
+    comptime table_name: []const u8,
+    builder: *sql.UpdateBuilder,
+    allocator: std.mem.Allocator,
+    privacy_ctx: ?privacy.PrivacyContext,
+    interceptors: ?*intercept.InterceptorChain,
+    opts: Options,
+) Error!void {
+    const info = comptime findTypeInfo(infos, table_name) orelse
+        @compileError("zent.scope.appendToUpdate: no table or entity named '" ++ table_name ++ "' in this graph");
+
+    var preds = std.ArrayListUnmanaged(sql.Predicate).empty;
+    defer preds.deinit(allocator);
+    try appendTargetScopePreds(info, &preds, allocator, privacy_ctx, interceptors, opts.with_trashed, opts.op);
+
+    for (preds.items) |pred| {
+        _ = builder.whereQualified(pred, opts.alias) catch |err| return mapBuildError(err);
+    }
+}
+
+/// `appendToUpdate` against an entity client. Intended for `Update.Modify`
+/// callbacks that receive the client through `ctx`.
+pub fn appendUpdateForClient(
+    comptime infos: []const TypeInfo,
+    comptime table_name: []const u8,
+    client: anytype,
+    builder: *sql.UpdateBuilder,
+    opts: Options,
+) Error!void {
+    return appendToUpdate(
+        infos,
+        table_name,
+        builder,
+        client.allocator,
+        client.privacy_ctx,
+        client.interceptors,
+        opts,
+    );
+}
+
 fn findTypeInfo(comptime infos: []const TypeInfo, comptime name: []const u8) ?TypeInfo {
     for (infos) |ti| {
         if (std.mem.eql(u8, ti.table_name, name)) return ti;
@@ -464,4 +585,87 @@ fn docFilter(ctx: privacy.PrivacyContext) ?*const anyopaque {
     const owner = ctx.user_id orelse return null;
     filter_pred = sql.EQ("owner_id", .{ .int = @intCast(owner) });
     return @ptrCast(&filter_pred);
+}
+
+test "scope.appendToSelector qualifies soft-delete and interceptor onto a Selector" {
+    const Order = schema("ScopeSelOrder", .{
+        .fields = &.{ field.Int("app_id"), field.String("code") },
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+
+    var chain = intercept.InterceptorChain.init(testing.allocator);
+    defer chain.deinit();
+    try chain.use(.{ .intercept = struct {
+        fn f(_: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+            try view.whereEq("app_id", .{ .int = 9 });
+        }
+    }.f });
+
+    var selector = try sql.Select(testing.allocator, Dialect.sqlite, &.{.{ .table = null, .name = "id", .raw = false }});
+    defer selector.deinit();
+    _ = selector.from(sql.Table("scope_sel_order"));
+    try appendToSelector(infos, "scope_sel_order", &selector, testing.allocator, null, &chain, .{ .alias = "o" });
+
+    try testing.expectEqual(@as(usize, 0), selector.predicates.items.len);
+    try testing.expectEqual(@as(usize, 2), selector.qualified_preds.items.len);
+
+    var owned = try selector.takeQuery();
+    defer owned.deinit();
+    try testing.expect(std.mem.indexOf(u8, owned.sql, "\"o\".\"deleted_at\" IS NULL") != null);
+    try testing.expect(std.mem.indexOf(u8, owned.sql, "\"o\".\"app_id\" = ?") != null);
+    try testing.expectEqual(@as(usize, 1), owned.args.len);
+    try testing.expectEqual(@as(i64, 9), owned.args[0].int);
+}
+
+test "scope.appendToSelector is fail-closed for a policy-bearing table" {
+    const Secret = schema("ScopeSelSecret", .{
+        .fields = &.{field.Int("owner_id")},
+        .policy = privacy.Policy{ .rules = &.{ privacy.Allow, privacy.Deny } },
+    });
+    const graph = comptime buildGraph(&.{Secret});
+    const infos = graph.types;
+
+    var selector = try sql.Select(testing.allocator, Dialect.sqlite, &.{.{ .table = null, .name = "id", .raw = false }});
+    defer selector.deinit();
+    try testing.expectError(
+        error.PrivacyDenied,
+        appendToSelector(infos, "scope_sel_secret", &selector, testing.allocator, null, null, .{}),
+    );
+}
+
+test "scope.appendToUpdate qualifies soft-delete onto an UpdateBuilder" {
+    const Customer = schema("ScopeUpdCustomer", .{
+        .fields = &.{field.String("name")},
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{Customer});
+    const infos = graph.types;
+
+    var builder = sql.Update(testing.allocator, Dialect.sqlite, "orders");
+    defer builder.deinit();
+    _ = builder.as("o");
+    _ = try builder.join(.{
+        .kind = .inner,
+        .table = .{ .name = "scope_upd_customer", .alias = "c" },
+        .on_columns = .{
+            .left = "buyer_id",
+            .left_qualifier = "o",
+            .right = "id",
+            .right_qualifier = "c",
+        },
+    });
+    try appendToUpdate(infos, "scope_upd_customer", &builder, testing.allocator, null, null, .{
+        .alias = "c",
+        .op = .update,
+    });
+    _ = try builder.set("o.status", .{ .string = "done" });
+
+    try testing.expectEqual(@as(usize, 1), builder.qualified_wheres.items.len);
+    var owned = try builder.takeQuery();
+    defer owned.deinit();
+    try testing.expect(std.mem.indexOf(u8, owned.sql, "\"c\".\"deleted_at\" IS NULL") != null);
 }

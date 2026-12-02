@@ -84,6 +84,8 @@ fn benchUpsertPk(allocator: std.mem.Allocator, io: std.Io) !Result {
             id = row.getInt(0) orelse return error.BenchmarkMismatch;
             score = row.getInt(1) orelse return error.BenchmarkMismatch;
         }
+        // `next() == null` is "finished" or "broke"; only `nextError()` separates them.
+        if (rows.nextError()) |e| return e;
         if (count != 1 or id != 1 or score != 42) return error.BenchmarkMismatch;
     }
 
@@ -145,6 +147,7 @@ fn benchUpsertOn(allocator: std.mem.Allocator, io: std.Io) !Result {
             id = row.getInt(0) orelse return error.BenchmarkMismatch;
             score = row.getInt(1) orelse return error.BenchmarkMismatch;
         }
+        if (rows.nextError()) |e| return e;
         if (count != 1 or id != 1 or score != 42) return error.BenchmarkMismatch;
     }
 

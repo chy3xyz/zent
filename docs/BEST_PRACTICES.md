@@ -25,7 +25,8 @@ exotic.
 | Report JOIN + GROUP BY / custom SELECT | `Query().Modify(…).Scan(Row)` | §5e |
 | Scalar after Modify (`COUNT(*)`) | `Modify` + `ScanInt` / `ScanOne` | §5e |
 | Controlled m2o JOIN (entity + neighbour) | `Query().joinEdge(…)` | §5g |
-| Multi-root / `UPDATE…FROM` / fully exotic SQL | `driver.query/exec` raw + `zent.scope` | §5 |
+| Multi-table `UPDATE…JOIN/FROM` | `Update.Modify` + `as`/`join` | §5c |
+| Multi-root / fully exotic SQL | `driver.query/exec` raw + `zent.scope` | §5 |
 | Single-table expression SET | `Update().setExpr` / `setExprArgs` / `Modify` | §5c |
 | Transaction | `beginTx()` (codegen) | §6 |
 
@@ -105,10 +106,11 @@ MySQL's problem to solve) and makes the write path reject a longer value with
 `error.ValidationFailed` on **every** dialect, so the trap surfaces at the call
 site instead of at MySQL. Without `.VarChar`, behaviour is exactly as before
 (`VARCHAR(255)`, no check). `.VarChar` on anything but `field.String` is a
-compile error, and `checkSchema` compares widths the same way it always has
-(lengths never participate, so a `120` schema over a `255` column stays
-drift-free — fix the column with the `UPGRADING.md` §12 recipe if you want the
-width enforced server-side).
+compile error. On MySQL, `checkSchema` reports a width disagreement as
+`.column_size` (`breaksReads` false — it does not block `read_breaking_only`);
+the type name comparison still strips lengths, so a `VARCHAR` stays
+type-matched. Auto-resize is not planned — fix the column with the
+`UPGRADING.md` §12 recipe when you want the width enforced server-side.
 
 ## 2. Memory contract (the one thing to get right)
 
@@ -122,6 +124,9 @@ shapes:
 | `q.All()` → `Managed(Entity)` | caller | `q.deinitRows(&rows)` (or `client.<entity>.deinitRows(&rows)`) |
 | `QueryEdge` → `Managed(Target)` | caller | `client.<source>.deinitEdgeRows("edge", &rows)` |
 | `q.AllIn(arena)` → `[]Entity` | **arena** | `arena.deinit()` — and nothing else |
+| `q.ScanIn` / `ScanStrictIn(arena)` → `[]Row` | **arena** | `arena.deinit()` — and nothing else (never `deinitScanRows`) |
+| `q.ScanOneIn` / `ScanOneStrictIn(arena)` → `Row` | **arena** | `arena.deinit()` — and nothing else (never `freeDto`) |
+| `q.ScanIntIn(arena)` → `i64` | n/a (scalar) | same as `ScanInt`; `arena` is session-shape only |
 | raw `driver.query` → `Rows` | caller | `rows.deinit()` (iterator) |
 | `crud_helpers.Rows(T)` | caller | `rows.deinit()` (frees strings + slice) |
 
@@ -133,13 +138,16 @@ back empty and reusable, so calling it twice is a no-op). `deinitEntity` /
 forms for generic code that already holds the graph.
 
 **One page, one release mechanism.** A page from `AllIn` / `FirstIn` / `SaveIn` /
-`queryRowsIn` belongs to the arena that was passed in, and `arena.deinit()` is the
-**only** thing that frees it. Do not call `deinitEntity`, `deinitRow`,
-`deinitRows` or `freeOwnedStrings` on such rows — the arena already owns them and
-those calls free the same memory twice. The `*In` calls return a plain slice for
-exactly this reason: a slice has no `deinit` to be reached for out of habit. If
-you need per-row release instead, use the non-arena form (`All()` + `deinitRows`);
-never mix the two on one page.
+`queryRowsIn` / `ScanIn` / `ScanStrictIn` / `ScanOneIn` / `ScanOneStrictIn`
+belongs to the arena that was passed in, and `arena.deinit()` is the **only**
+thing that frees it. Do not call `deinitEntity`, `deinitRow`, `deinitRows`,
+`deinitScanRows` or `freeOwnedStrings` on such rows — the arena already owns
+them and those calls free the same memory twice. The slice-shaped `*In` calls
+return a plain slice for exactly this reason: a slice has no `deinit` to be
+reached for out of habit. `ScanIntIn` is the scalar session twin (`i64` needs
+no owner) so handlers can keep one `*In` shape. If you need per-row release
+instead, use the non-arena form (`All()` + `deinitRows`,
+or `Scan` + `deinitScanRows`); never mix the two on one page.
 
 ```zig
 // (a) arena: one release for the whole page
@@ -398,7 +406,10 @@ const groups = try q.Count();               // the number of distinct statuses
 var per_group = try q.AggregateBy("SUM(amount)");   // free with freeGroupMetrics
 ```
 
-`COUNT(DISTINCT ...)` has no builder form — use the raw driver (§5).
+`COUNT(DISTINCT …)` on a report DTO: `AggExpr.countDistinct("col", "n")` with
+`Aggregate` + `Scan` — helpers dialect-quote the column at apply time. Raw
+`AggExpr{ .expr, .as }` is for expressions that are not a single column
+(`COUNT(*)`, `SUM(a)+SUM(b)`, …).
 
 ### Error sets that grow
 
@@ -432,6 +443,7 @@ readers are not widened with an error they cannot return.
 const Report = struct {
     status: []const u8 = "",
     count: i64 = 0,
+    buyers: i64 = 0,
     sum: i64 = 0,
 };
 
@@ -440,17 +452,19 @@ defer q.deinit();
 _ = try q.GroupBy(&.{"status"});
 _ = try q.Aggregate(&.{
     zent.codegen.AggExpr.count("count"),
+    zent.codegen.AggExpr.countDistinct("buyer_id", "buyers"),
     zent.codegen.AggExpr.sum("amount", "sum"),
 });
 var rows = try q.ScanStrict(Report); // prefer Strict for report DTOs
 defer client.order.deinitScanRows(Report, &rows);
 ```
 
-`All`/`First`/`Only`/`Iterate` refuse with `error.AggregateRequiresScan`.
-Without `GroupBy`, `Aggregate` alone yields one row (ent multi-`Aggregate`+`Scan`).
-`Scan` is lenient (mistyped `AggExpr.as` → silent `0`/`""`); `ScanStrict`
-answers `error.MissingColumn`. Projection order: default/`Select` →
-`Aggregate` → `Modify`/`setColumns` (later wins).
+Entity readers and fixed aggregates (`Count`/`Sum`/…) refuse with
+`error.AggregateRequiresScan`. Without `GroupBy`, `Aggregate` alone yields
+one row (ent multi-`Aggregate`+`Scan`). `Scan` is lenient (mistyped
+`AggExpr.as` → silent `0`/`""`); `ScanStrict` answers `error.MissingColumn`.
+Projection order: default/`Select` → `Aggregate` → `Modify`/`setColumns`
+(later wins).
 
 ### JOIN / expression SELECT — `Modify` + `Scan`
 
@@ -476,37 +490,78 @@ _ = q.Modify(null, struct {
         _ = try s.setColumns(&.{zent.sql.SelectExpr("COUNT(*)", "n")});
     }
 }.modify);
-const n = try q.ScanInt(); // or ScanOne(struct { n: i64 })
+const n = try q.ScanInt(); // or ScanOne(struct { n: i64 }) / ScanIntIn(&arena)
 ```
 
-`ScanInt` / `ScanOne` / `ScanOneStrict`: empty → `NotFound`; extra rows →
-`NotSingular`. `Modify` also runs on the `AggregateOne` / `Sum`/`Avg`…
-build path.
+`ScanInt` / `ScanIntIn` / `ScanOne` / `ScanOneStrict`: empty → `NotFound`;
+extra rows → `NotSingular`. All set `Limit(2)` before build (same as `Only`)
+so a multi-row match fails without materialising the rest of the page. That
+overwrites a prior caller `Limit(n)`; a Modify callback's `s.limit(…)` runs
+*after* and can replace it again (e.g. `limit(1)` disables the
+`NotSingular` probe). `ScanInt` / `Scan` share the `JoinWithGroupBy` refuse
+when `joinEdge`+`GroupBy` has no `Aggregate`. `Modify` also runs on the
+`AggregateOne` / `Sum`/`Avg`… build path. `Explain` shares the same build
+path (including `Aggregate` projection + Modify) and does **not** refuse
+with `AggregateRequiresScan` — it diagnoses the statement that would be
+scanned.
 
 Rules:
 
 - **Modify hook**: after soft-delete / privacy / interceptor predicates;
   shrinking them → `ModifyRemovedPredicates`.
-- **Tables joined inside Modify are not auto-scoped.** Prefer `joinEdge` or
-  qualify by hand.
-- **Builder `JoinWithGroupBy` / `Aggregate`+`joinEdge` stay refused** — join
-  reports use Modify.
-- **`Count()` does not run Modify** (its SELECT is fixed); use `ScanInt`.
-- **Having over an aggregate expression** needs `sql.Raw("COUNT(*) > 1")`
-  (or `RawArgs`) — `GT("COUNT(*)", …)` quotes the name as a column.
+- **Tables joined inside Modify are not auto-scoped** (same as ent). Prefer
+  `joinEdge`, or opt in with `zent.scope.appendForClient(infos, table,
+  &client.<entity>, s, .{ .alias = "…" })` / `appendToSelector` so the
+  neighbour gets the same soft-delete → privacy → interceptor contract.
+- **`joinEdge` + `GroupBy` + `Aggregate` + `Scan`** is allowed (JOIN filters
+  the neighbour; Aggregate replaces the SELECT). Without `Aggregate`,
+  `joinEdge`+`GroupBy` → `error.JoinWithGroupBy`. Hand-rolled joins still
+  use Modify.
+- **Modify runs on** `All`/`First`/`Scan*`/`Exist`/`Explain` and the
+  single-value aggregate build path (`Sum`/`Avg`/`AggregateOne`…).
+- **`IDs` runs Modify then re-pins the PK column** — WHERE/order from the
+  callback apply; `setColumns` cannot replace the key (same contract as
+  ignoring `Select(...)`).
+- **Modify is ignored by** `Count` / `CountBy` / `AggregateBy` (fixed
+  SELECT) — use `ScanInt` / `Scan` when the projection must change.
+- **`paged` refuses Modify** (`error.PagedIncompatibleWithModify`): `Count`
+  ignores Modify while `All` runs it, so a callback would desync
+  `total`/`items`. Compose `Count` + `All`/`Scan` yourself instead.
+- **Having over an aggregate expression** needs a raw fragment —
+  `sql.Raw("COUNT(*) > 1")` or
+  `sql.RawArgs("COUNT(*) > ?", &.{.{ .int = 1 }})`. `GT("COUNT(*)", …)`
+  quotes the name as a column and does not filter.
+- **`Aggregate(...)`** + entity readers (`All`/`First`/`Only`/`Iterate`/
+  `Exist`/`IDs`/`paged`) **and** fixed aggregates (`Count`/`CountBy`/
+  `Sum`/`Avg`/…/`AggregateBy`) → `error.AggregateRequiresScan` (use
+  `Scan`/`ScanStrict`).
 - Owned DTO strings: `deinitScanRows` / `EntityClient.deinitScanRows` /
-  `sql.scan.freeDto`.
+  `sql.scan.freeDto`. Arena reports: `ScanIn` / `ScanStrictIn` /
+  `ScanOneIn` / `ScanOneStrictIn` / `ScanIntIn` + `arena.deinit()` only
+  (scalar `ScanIntIn` needs no free).
+- **Entity `Value(alias)`** — keep entity columns and append an expression
+  with `s.appendSelectAs("LENGTH(name)", "name_length")` inside Modify,
+  then `All`/`First` and `client.<entity>.selectValue(&e, "name_length")`
+  (or `zent.selectValue`). Absent alias → `error.ValueNotSelected`.
+  `joinEdge` projection aliases never enter the bag. Prefer `Scan(Row)`
+  when the whole projection is a DTO.
 
 vs `joinEdge` vs raw:
 
 | | Scope on root | Scope on joined table | Shape |
 |---|---|---|---|
 | `GroupBy`+`Aggregate`+`Scan` | yes | n/a | same-table report DTO |
+| `joinEdge`+`GroupBy`+`Aggregate`+`Scan` | yes | yes (target) | join-filter report DTO |
 | `joinEdge` | yes | yes (target) | m2o/o2o-From → eager field |
-| `Modify`+`Scan` | yes | **no** (manual) | arbitrary SELECT / JOIN / GROUP BY → DTO |
+| `Modify`+`Scan` | yes | **no** by default; opt-in `scope.appendForClient` | arbitrary SELECT / JOIN / GROUP BY → DTO |
 | raw + `zent.scope` | only if you splice it | only if you splice it | anything |
 
-## 5. Raw driver (JOIN / GROUP BY / exotic SQL)
+## 5. Raw driver (multi-root / exotic SQL)
+
+Same-table reports and scoped JOIN+GROUP BY belong in §5e
+(`GroupBy`+`Aggregate`+`Scan` / `Modify`+`Scan`). Use raw here for
+multi-root `UPDATE…FROM`, several aliases of the same table, or SQL the
+builder cannot express — and splice privacy with `zent.scope`.
 
 ```zig
 var rows = try client.driver.query(
@@ -689,27 +744,17 @@ field is an integer but the column holds a decimal string like `"12.34"`:
 |---|---|---|
 | MySQL | parse fails → `error.TypeMismatch` | field default (documented lenient contract) |
 | PostgreSQL | parse fails → `error.TypeMismatch` | field default |
-| SQLite | `sqlite3_column_int64` coerces → **`12`, silently** | **`12`, silently** |
+| SQLite (default / strict) | parse fails → null → `TypeMismatch` | field default |
+| SQLite (`strict_numeric_text = false`) | `sqlite3_column_int64` coerces → **`12`, silently** | **`12`, silently** |
 
-SQLite's C API coerces instead of parsing, so the strict contract's
-`TypeMismatch` simply cannot happen there — a wrong column mapping is masked as
-a truncated value on SQLite but errors on the other two. **Advice: do not point
-an integer DTO field at a `Decimal` column**; use `field.Text`-style access
-(`getText` + parse) or a `Decimal`-typed destination.
-
-**SQLite can be made to behave (v0.90.0, opt-in):**
-`SQLiteDriver.openWithOptions(allocator, path, .{ .strict_numeric_text = true })`
-makes `getInt`/`getFloat` parse instead of coerce whenever the column has TEXT
-affinity *and* the value's storage class is TEXT — the `Decimal` case exactly.
-Integers reject a fractional part, a separator and an overflow (each answers
-`null`, which the strict scanner reports as `TypeMismatch` and the lenient one
-turns into the field's default), `+`/`-` and surrounding whitespace are
-accepted like PG and MySQL accept them, and expression columns (no declared
-type) keep the old behaviour. The default is unchanged on purpose: flipping it
-would turn reads that succeed today into errors. SQLite's coercion is
-pinned by a driver test precisely so that "fixing" it into a precise parse —
-which would turn currently succeeding reads into errors — is a reviewable
-decision, not an accident (`OPEN_ITEMS.md`, needs-a-decision table).
+**Default (unreleased):** `strict_numeric_text = true` — SQLite parses a
+TEXT-affinity column the way PG/MySQL do. Opt out with
+`SQLiteDriver.openWithOptions(allocator, path, .{ .strict_numeric_text = false })`
+for the historical C-API coercion. Integers reject a fractional part, a
+separator and an overflow (each answers `null`); `+`/`-` and surrounding
+whitespace are accepted; expression columns (no declared type) keep the
+coercing read. **Advice:** still prefer not pointing an integer DTO field at a
+`Decimal` column — use text access or a Decimal-typed destination.
 
 ### `Save()`'s returned id when there is no generated key
 
@@ -879,8 +924,33 @@ _ = u.Modify(null, struct {
 }.modify);
 ```
 
-- **Still raw** (by design): multi-table UPDATE (`UPDATE a JOIN b ...`) and
-  dialect-specific `UPDATE ... FROM`. Keep those in `driver.exec`.
+- **Multi-table UPDATE** via `Update.Modify` + `b.as("o")` + `b.join(…)`:
+  MySQL emits `UPDATE t AS a JOIN … SET …`; PostgreSQL/SQLite emit
+  `UPDATE t AS a SET … FROM …` (ON folded into WHERE; SQLite ≥ 3.33).
+  Pass dotted SET names (`"o.status"`) uniformly — MySQL keeps the
+  qualifier; PG/SQLite strip it in SET (PG rejects qualified SET targets).
+  Joined neighbours are **not** auto-scoped — opt in with
+  `zent.scope.appendUpdateForClient(…, .{ .alias = "c", .op = .update })`.
+  Fully exotic shapes still use `driver.exec`.
+
+```zig
+_ = u.Modify(&client.customer, struct {
+    fn modify(ctx: ?*anyopaque, b: *zent.sql.UpdateBuilder) anyerror!void {
+        const customer = @as(*@TypeOf(client.customer), @ptrCast(@alignCast(ctx.?)));
+        _ = b.as("o");
+        _ = try b.join(.{
+            .kind = .inner,
+            .table = .{ .name = "customer", .alias = "c" },
+            .on_columns = .{
+                .left = "buyer_id", .left_qualifier = "o",
+                .right = "id", .right_qualifier = "c",
+            },
+        });
+        try zent.scope.appendUpdateForClient(infos, "customer", customer, b, .{ .alias = "c", .op = .update });
+        _ = try b.set("o.status", .{ .string = "done" });
+    }
+}.modify);
+```
 
 ## 5d. Interceptors (runtime query rewriting)
 
@@ -1226,11 +1296,11 @@ Two rules worth knowing before adopting it:
   "no match" from a match. `alias` defaults to the edge name, which is also
   how a self-join stays unambiguous.
 
-A JOIN with `GroupBy` is refused (`error.JoinWithGroupBy`, raised by whichever
-of the two calls comes second), and `right`/`full` joins, o2m/m2m projection
-joins and cross-graph joins are out of v1 scope by design — see
-`docs/superpowers/specs/2026-10-09-controlled-join-design.md` for the
-reasoning and the v2 candidates.
+`joinEdge` + `GroupBy` + `Aggregate` + `Scan` is the join-filter report path;
+without `Aggregate`, `joinEdge`+`GroupBy` answers `error.JoinWithGroupBy`.
+`right`/`full` joins, o2m/m2m projection joins and cross-graph joins stay out
+of joinEdge scope — see
+`docs/superpowers/specs/2026-10-09-controlled-join-design.md`.
 
 ## 5h. Nullability: schema vs database
 
@@ -1409,6 +1479,22 @@ not yet have is an inline column constraint, not a named index, so an existing
 table gaining it gets a plain column and **neither** drift kind can see it
 (there is no index by that name on either side). Add such a constraint in a real
 migration.
+
+#### Refusing cross-graph edges (`reject_cross_graph_edges`)
+
+A migration that is handed a partial `infos` slice (chunked / per-database)
+warns and omits the foreign key it cannot name — see UPGRADING §13.9. When
+every edge target is expected in the same slice and a silent omit would be a
+deploy bug, turn the refuse on:
+
+```zig
+try zent.sql_schema.migrateSchemaWithOptions(alloc, drv.asDriver(), infos, .{
+    .reject_cross_graph_edges = true, // error.CrossGraphEdge after the warning
+});
+```
+
+Default stays `false`. Dry-run shares the check. `createAllTables` does not
+take `MigrateOptions` and stays warn-only.
 
 #### Converging nullability (`allow_nullability_change`)
 
@@ -1594,7 +1680,11 @@ methods, so a declared `hnsw` index stays drift-free.
 ```zig
 var tx = try beginTx(infos, client.*);   // or zent_layer.beginTx() in the app
 defer tx.deinit();                        // frees the Tx struct
-errdefer tx.rollback() catch {};
+errdefer tx.rollback() catch |rb_err| {
+    // Same stance as `withTx` / `retryTx` / `outbox.claim`: the body error
+    // is what the caller sees, but a stuck transaction must not be silent.
+    std.log.warn("rollback failed ({s}); the transaction may still be open", .{@errorName(rb_err)});
+};
 
 _ = try tx.client.driver.exec("UPDATE ... SET money = money + $1 WHERE ...", args);
 var created = try create(tx.client.supplier_capital, .{ ... });
@@ -1602,12 +1692,15 @@ try tx.commit();
 ```
 
 - `rollback()` + `deinit()` are **both** required; `deinit` frees the Tx
-  struct (PG auto-rolls-back an active tx on close).
+  struct (PG auto-rolls-back an active tx on close). Prefer
+  `crud_helpers.withTx` when you do not need the fluent client — it already
+  warns if the undo fails. Do not restore a silent `catch {}` on rollback.
 - Nested `beginTx` degrades to savepoints — safe to nest in service
   orchestration.
 - Relative updates (`SET balance = balance + $1`) are fluent on a single
   table: `u.setExprArgs("balance", "balance + ?", &.{.{ .int = delta }})`
-  (§5c). Only multi-table `UPDATE ... JOIN` and `UPDATE ... FROM` stay raw.
+  (§5c). Multi-table `UPDATE … JOIN/FROM` goes through `Update.Modify` +
+  `as`/`join` (§5c); fully exotic SQL stays `driver.exec`.
 
 ## 7. Anti-patterns (each cost a debugging session)
 

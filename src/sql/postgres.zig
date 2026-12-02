@@ -1074,6 +1074,9 @@ const PostgresTx = struct {
     fn deinit(ptr: *anyopaque) void {
         const self: *PostgresTx = @ptrCast(@alignCast(ptr));
         if (self.state == .active) {
+            // Same stance as SQLite/MySQL: a leaked transaction must be loud
+            // even when the undo itself succeeds.
+            zent_log.warn("postgres tx deinit without commit/rollback; rolling back", .{});
             _ = self.driver.exec("ROLLBACK", &.{}) catch |err| {
                 zent_log.warn("postgres tx deinit: rollback failed ({s})", .{@errorName(err)});
             };

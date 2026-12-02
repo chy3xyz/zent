@@ -20,16 +20,237 @@ All notable changes to this project will be documented in this file.
   / `Update.Modify` (below).
 - **`GroupBy` + `Aggregate` + `Scan`** — same-table multi-aggregate DTO path
   (ent `GroupBy.Aggregate.Scan`). `AggExpr{ .expr, .as }` and helpers
-  `AggExpr.{count,sum,avg,min,max}` (helpers quote columns like `Sum()`).
-  `All`/`First`/… answer `error.AggregateRequiresScan`. Join+aggregate still
-  uses Modify. Projection order: default/`Select` → `Aggregate` → `Modify`.
-- **`ScanOne` / `ScanInt`** — DTO only-row and first-column `i64` (ent
-  `Only` / `Modify.Int`). `Modify` also applies on the single-expression
-  aggregate build path (`AggregateOne` / `Sum` / …).
+  `AggExpr.{count,countDistinct,sum,avg,min,max}` (helpers carry
+  `column` + `fn_name`; apply-time `quoteIdent` — MySQL `` `col` `` /
+  PG·SQLite `"col"`; `Sum`/`Avg`/… likewise). `All`/`First`/… answer
+  `error.AggregateRequiresScan`. `joinEdge`+`GroupBy`+`Aggregate`+`Scan`
+  is allowed; without Aggregate → `JoinWithGroupBy`. Projection order:
+  default/`Select` → `Aggregate` → `Modify`.
+- **`ScanOne` / `ScanInt` / `ScanIntIn` / `ScanIn` / `ScanStrictIn` /
+  `ScanOneIn` / `ScanOneStrictIn`** — DTO only-row, first-column `i64`
+  (ent `Only` / `Modify.Int`), arena-owned report pages (`AllIn` twin:
+  `arena.deinit()` only), and arena only-row twins of `ScanOne*`.
+  `Modify` also applies on the single-expression aggregate build path
+  (`AggregateOne` / `Sum` / …).
 - **`Update.Modify` / `setExpr`** — ent `Update.Modify` on the assembled
   `*sql.UpdateBuilder` (predicate-length guard; empty-SET checked after
   Modify so callback-only `setExpr` works); parameter-free `Update.setExpr`.
   Having + `sql.Raw` / Aggregate+Having report paths covered by test.
+- **`AggregateRequiresScan` on `Exist` / `IDs` / `paged`** — same refuse as
+  `All`/`First`/`Only`/`Iterate`; also on `Count`/`CountBy`/`Sum`/…/
+  `AggregateBy`. `joinEdge`+`Aggregate`+`Scan` is allowed (see below).
+- **`PagedIncompatibleWithModify`** — `paged` refuses a registered Modify
+  so `Count` (ignores Modify) and `All` (runs it) cannot desync
+  `total`/`items`.
+- **`ScanOne` / `ScanOneStrict` / `ScanInt` `Limit(2)`** — same singularity
+  probe as `Only`; does not materialise / stream a full page to detect
+  `NotSingular`.
+- **`zent.scope.appendToSelector` / `appendForClient`** — opt-in soft-delete
+  → privacy → interceptor scope for a table joined inside `Query.Modify`
+  (`whereQualified` onto the assembled Selector). Default Modify stays
+  unscoped (ent parity); prefer `joinEdge` when the edge is admissible.
+- **`UpdateBuilder.as` / `join`** — multi-table UPDATE for `Update.Modify`:
+  MySQL renders `UPDATE t AS a JOIN … SET …`; PostgreSQL/SQLite render
+  `UPDATE t AS a SET … FROM …` (ON folded into WHERE). Target alias always
+  emits `AS` (SQLite requires it). Callers may pass dotted SET names
+  (`"o.status"`); MySQL keeps the qualifier, PostgreSQL/SQLite strip to a
+  bare column (PG rejects qualified SET targets). Single-table UPDATE SQL
+  unchanged.
+- **`UpdateBuilder.whereQualified` + `zent.scope.appendToUpdate` /
+  `appendUpdateForClient`** — opt-in soft-delete → privacy → interceptor
+  scope for a table joined inside `Update.Modify` (mirror of the Query
+  `appendToSelector` helper). `ModifyRemovedPredicates` also watches
+  `qualified_wheres`.
+- **`joinEdge` + `GroupBy` + `Aggregate` + `Scan`** — lifts the v1
+  `JoinWithGroupBy` config-time refuse for report pages; JOINs still
+  scope the neighbour, Aggregate replaces the SELECT (no eager target
+  columns). `joinEdge`+`GroupBy` without `Aggregate` →
+  `error.JoinWithGroupBy` on `Scan` / entity readers (`QueryError` member).
+- **Entity `select_values` + `zent.selectValue`** — ent `entity.Value(alias)`
+  bag. `All` / `First` / `Only` / `Iterate` park result columns that are
+  neither schema fields nor `joinEdge` projections into
+  `entity.select_values`; read with `zent.selectValue(&e, "alias")` or
+  `client.<entity>.selectValue(&e, "alias")` (`error.ValueNotSelected`
+  when absent). Prefer `Selector.appendSelectAs(expr, alias)` inside
+  `Modify` (keeps entity columns). `ownedCopy` drops the bag (same stance
+  as edges); `dupeEntityTo` copies it into the arena. `deinitEntity`
+  releases it. `joinEdge` projection aliases are denylisted so they do
+  not leak into the bag alongside an `appendSelectAs`.
+- **Modify lane harden** — `ScanIn`/`ScanOneIn*` error-set comptime pins;
+  `fillSelectValues` allocation-failure sweep; SQLite integration pins for
+  `GroupBy`+`Aggregate`+`ScanStrict`, `appendSelectAs`+`selectValue`, and
+  `Update.Modify` `as`/`join`.
+- **`ScanIntIn`** — arena-session twin of `ScanInt` (scalar needs no owner;
+  keeps `AllIn`/`ScanIn`/`ScanIntIn` one shape on a request arena).
+  `ScanInt` now refuses `joinEdge`+`GroupBy` without `Aggregate`
+  (`JoinWithGroupBy`), matching `Scan`.
+- **PostgreSQL Modify/Scan/Value/Update-JOIN pins** — same three shapes as
+  the SQLite harden pins (`GroupBy`+`Aggregate`+`ScanStrict`,
+  `appendSelectAs`+`selectValue`, `Update.Modify` `as`/`join` FROM form).
+- **MySQL Modify/Scan/Value/Update-JOIN pins** — same three shapes; the
+  Update pin exercises the MySQL-only `JOIN…SET` render (qualified
+  `o.status`).
+- **`AggExpr` apply-time `quoteIdent`** — helpers store `column` +
+  `fn_name` (`"SUM"` / `"COUNT_DISTINCT"` / …);
+  `applyAggregateProjection` dialect-quotes the column and concatenates
+  (Zig 0.17 `allocator.print` needs a comptime format — no runtime
+  `{s}` template).
+- **dialect_matrix `GroupBy`+`Aggregate`+`ScanStrict`** — cross-dialect
+  SUM totals case (guards the MySQL quote / DECIMAL regressions).
+- **`Aggregate` helper assembly OOM sweep** —
+  `checkAllAllocationFailures` over `GroupBy`+multi-`AggExpr` `buildQuery`
+  (covers `owned_aggs` renders + Selector buffers; `NoRemap` wrapper).
+- **`tableFromTypeInfo` known-gap pin** — comptime test locks the
+  single-TypeInfo export's hardcoded FK `ref_columns = "id"` / short-name
+  `ref_table` against `tableFromTypeInfoCrossRef`'s correct `.pk` +
+  declared `table_name` (OPEN_ITEMS; migration paths already use CrossRef).
+- **`TryBulkUpdate` + codegen `BulkUpdateBuilder.initCapacity`** —
+  fallible twin of the swallowing `BulkUpdate()` / `init` (mirrors
+  `BulkDelete`); OOM sweep over `sql.BulkUpdateBuilder.initCapacity` +
+  row/set/where/`takeQuery`. `BulkUpdate()` stays non-`try` (non-breaking).
+- **`UpdateBuilder` / `DeleteBuilder.initCapacity` OOM sweeps** — covers
+  multi-table UPDATE (`as`/`join`/`setExpr`/`whereQualified`/`takeQuery`)
+  and single-row DELETE. Codegen `Update()`/`Delete()`/`Create()` allocate
+  nothing at init (empty lists); Save/Exec already use `initCapacity`, so
+  no `TryUpdate`/`TryDelete`/`TryCreate` surface is needed.
+- **`InsertBuilder.initCapacity` + `UpdateBuilder.setExprArgs` OOM
+  sweeps** — single-row INSERT (columns/values/`takeQuery`) and the dual
+  expr+args dupe path.
+- **DDL / dialect_expr doc catch-up** — `createViewSQLAlloc` notes the
+  migration planner's SQLite drop+recreate (Z31); `dialect_expr` points
+  `auditTimestampDefault` at `migrate/types.zig` + `nowSecsParenthesized`
+  (was a stale `sql/schema/migrate.zig` path).
+- **`MigrateOptions.reject_cross_graph_edges`** — opt-in refuse for a
+  From / implicit-M2M / `Through` edge whose target (or through entity)
+  is not in the migration's `infos`. Default stays warn-and-omit
+  (multi-database / chunked migrations); `true` → warning then
+  `error.CrossGraphEdge` from the shared planner (`hasOutOfGraphEdgeRefs`
+  matches `warnOutOfGraphEdgeRefs`). Dry-run and the real run agree;
+  legacy `createAllTables` stays warn-only. UPGRADING §13.9.
+- **`MYSQL_SSL_MODE` in integration harness** — `mysql.zig` /
+  `dialect_matrix.zig` honour `disabled`/`preferred`/`required`/
+  `verify_ca` (default preferred). Compose MariaDB host port is **3307**
+  so a local `mysqld` on `:3306` is not mistaken for CI's MariaDB.
+- **`SchemaDrift.Kind.column_size`** — MySQL `VARCHAR`/`CHAR` width
+  disagreement (`CHARACTER_MAXIMUM_LENGTH` vs declared `VarChar(n)` /
+  default `VARCHAR(255)`). Type comparison still strips lengths;
+  `breaksReads` is **false**; no auto-`MODIFY`. MySQL integration pin.
+
+### Changed
+
+- **SQLite `strict_numeric_text` defaults to on** — `open` /
+  `openWithOptions(.{})` parse TEXT-affinity numerics like PG/MySQL
+  instead of coercing `"12.34"` → `12`. Opt out with
+  `.{ .strict_numeric_text = false }`. UPGRADING §13.2 /
+  BEST_PRACTICES §5.
+
+### Documented
+
+- **JoinRow won't-add; Z16 defer posture** — ent's answer is
+  `Modify`+`Scan` (already shipped); multi-graph stage 2b stays deferred
+  until a consumer asks. OPEN_ITEMS / query-modify + controlled-join
+  specs.
+
+### Fixed
+
+- **`tableFromTypeInfo` no longer emits a guessed `REFERENCES`** — the
+  single-TypeInfo export cannot resolve the target's `.pk` /
+  `table_name`, so the FK **column** stays and the constraint is left
+  out (same safe half as cross-graph DDL). Migration paths keep using
+  `tableFromTypeInfoCrossRef`. Pin renamed accordingly.
+- **`QueryIterator.deinit` clears `nextError` after draining** — release
+  path still discards a mid-drain break (no `!void` to report into) but
+  no longer leaves a sticky error on the handle.
+- **`retryTx` warns when rollback fails** — after a rejected commit or
+  body error, a stuck transaction is no longer silent (same stance as
+  migration savepoints / `crud_helpers.withTx`).
+- **SQLite `Tx.rollback` / savepoint+tx `deinit` match MySQL/PostgreSQL** —
+  `rollback()` no longer swallows a failed `ROLLBACK` then marks
+  `.rolled_back` (callers would think the transaction was gone while the
+  connection was still inside it); savepoint/tx `deinit` warn on a failed
+  undo instead of `catch {}`. `outbox.claim`'s MySQL-path `errdefer`
+  rollback warns the same way as `withTx` / `retryTx`. Docs:
+  `UPGRADING` §13.11, `BEST_PRACTICES` §6 example, AGENTS security
+  invariant.
+- **`entql.parseOrder` fail-closes on bad names and trailing junk** — each
+  column must pass `sql_ident.validateIdent` (Z28; the helper was exported
+  but unused by the dynamic-ORDER-BY entry that needs it), and direction
+  tokens are only `ASC`/`DESC`. Trailing junk (`age DESC drop`) used to be
+  dropped silently — the OrderBy twin of the EntQL prefix-parse fail-open.
+  Unit-pinned.
+- **`outbox.requeueStale` refuses an unknown row count** —
+  `error.RowsAffectedUnknown` instead of returning `0` when
+  `rows_affected_known` is false (same rule as `SaveOne`). Unit-pinned.
+- **MySQL/PostgreSQL tx `deinit` warn when rolling back a leaked tx** —
+  same "deinit without commit/rollback" warn SQLite already emitted, so a
+  forgotten `commit`/`rollback` is loud on every dialect.
+- **MySQL preferred/disabled SSL options pinned without a server** —
+  `applySslConfig` extracted; unit test asserts enforce+verify are 0.
+- **MySQL `SslMode.preferred` / `.disabled` against plain MariaDB** —
+  Connector/C 3.4's auth plugin treats
+  `!tls_allow_invalid_server_cert` (calloc default 0) as force-SSL, so
+  `MYSQL_OPT_SSL_ENFORCE=0` alone still failed with `TLS/SSL error: SSL
+  is required, but the server does not support it` when
+  `have_ssl=DISABLED`. Preferred (no TLS material) and disabled now also
+  set `MYSQL_OPT_SSL_VERIFY_SERVER_CERT=0`. Local compose MariaDB integ:
+  268 pass + 3 skipped.
+
+- **Migration savepoint RELEASE/ROLLBACK failures warn** —
+  `runPlannedStatement`'s `sp.commit()` / `sp.rollback()` were `catch {}`;
+  semantics unchanged (statement error still wins; `defer sp.deinit()` may
+  retry), but a stuck savepoint is no longer silent.
+- **`appliedMigrations` checksum copy-then-append leak** — a non-null
+  checksum was duped then `append`ed without a scoped `errdefer`, so an
+  OOM on list growth leaked the copy the list-level teardown could not
+  see. OOM-swept.
+- **`entql.parseOrder` / `TxClient.enqueueEvent` copy-then-append leaks** —
+  each duped the name/payload then `append`ed without a scoped `errdefer`,
+  so an OOM on list growth leaked the copy the list-level teardown could
+  not see. OOM-swept.
+- **SQLite `prepareCheck` no longer binds (and no longer swallows bind
+  failures as `.ok`)** — `checkStatement` is prepare-and-discard on every
+  dialect; MySQL/`PQprepare` never bind, and a prior
+  `bindArgs(…) catch {}` could still answer `.ok` after `SqliteBindFailed`.
+  `args` is count-only; unit-pinned. AGENTS `checkStatement` invariant
+  updated.
+- **`appliedMigrations` asks `nextError()` after `next()`** — a mid-scan
+  driver break no longer looks like a short applied-migration list (and
+  can no longer skip a recorded version). Integration / unit loops that
+  hand-rolled `while (rows.next())` without the check (MySQL storage-key
+  pin, SQLite migrate / scope-raw, PostgreSQL bytea / interceptor /
+  storage-key, migrate schema PRAGMA readers, `crud_helpers` nullable
+  DDL pin) now match the bulk-reader contract.
+- **`bench/upsert` correctness checks ask `nextError()` after `next()`** —
+  the last production-shaped `while (rows.next())` loops without
+  `nextError()` (OPEN_ITEMS v0.72.0 bench note). A mid-scan driver break
+  no longer looks like a short page that still passes the count assert.
+- **`examples/advanced` / `examples/pool` ownership** — use
+  `deinitRows` / `deinitRow` instead of a hand-rolled per-item loop /
+  leaking Save/`Only` entities on `page_allocator`.
+
+- **`AggExpr` helpers were MySQL-silent-wrong** — hardcoded `SUM("amount")`
+  is a string literal under MySQL's default `sql_mode` (not `ANSI_QUOTES`),
+  so `GroupBy`+`Aggregate`+`Scan` summed zeros. Helpers now dialect-quote
+  at apply; `Sum`/`Avg`/`Min`/`Max`/`SumOrZero` use `Dialect.quoteIdent`.
+  Caught by the MySQL Modify pin.
+- **MySQL `getInt` accepts integer-valued DECIMAL text** — `SUM`/`AVG` over
+  INT often returns `15.0000`; `parseInt` alone failed and Scan(i64) broke
+  (`parseIntText` unit-pinned).
+- **PostgreSQL multi-table UPDATE SET qualification** — `SET "o"."status"`
+  is rejected by PostgreSQL (`SET target columns cannot be qualified with
+  the relation name`). `writeUpdateSetColumn` now strips the qualifier on
+  PG the same way it already did on SQLite; MySQL still keeps `o.status`.
+  Caught by the new PostgreSQL `Update.Modify as+join` integration pin.
+- **MySQL prepared-statement cache integration** — enable the cache *after*
+  DDL/`INSERT` setup. `exec` with `?` also prepares through the cache, so
+  attaching it beforehand left `misses == 2` after the first SELECT and the
+  hit-path assertions failed.
+
+- **`Selector.groupBy` dotted names** — `GROUP BY customer.id` now renders
+  `"customer"."id"` via `qualifiedIdent` (was one identifier
+  `"customer.id"`, which collapsed multi-row Modify JOIN reports).
+- **`IDs` after `Modify.setColumns`** — re-pins the PK column so a report
+  projection cannot replace the key list (mirrors ignoring `Select`).
 
 ## [0.97.4] - 2026-12-01
 

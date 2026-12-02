@@ -61,7 +61,8 @@ pub const CheckReport = struct {
     param_count: ?usize = null,
 
     pub const Kind = enum {
-        /// The statement prepared with `args`. Nothing was executed.
+        /// The statement prepared and takes exactly `args.len` parameters.
+        /// Nothing was bound or executed (prepare-and-discard on every dialect).
         ok,
         /// It did not prepare at all.
         prepare_failed,
@@ -742,7 +743,15 @@ pub fn retryTx(d: Driver, ctx: anytype, body: anytype, opts: RetryOpts) anyerror
         if (body(ctx, tx)) |_| {
             tx.commit() catch |err| {
                 // A failed commit still requires exactly one deinit.
-                tx.rollback() catch {};
+                // Best-effort undo: the commit error is what the caller sees,
+                // but a stuck transaction must not be silent (same stance as
+                // migration savepoints / `crud_helpers.withTx`).
+                tx.rollback() catch |rb_err| {
+                    zent_log.warn(
+                        "zent: retryTx rollback failed after a rejected commit ({s}) ({s}); the transaction may still be open on the connection",
+                        .{ @errorName(err), @errorName(rb_err) },
+                    );
+                };
                 tx.deinit();
                 if (isRetryableAny(err) and attempt < opts.max_attempts) {
                     sleepBackoffMs(backoffDelay(attempt, opts));
@@ -753,7 +762,12 @@ pub fn retryTx(d: Driver, ctx: anytype, body: anytype, opts: RetryOpts) anyerror
             tx.deinit();
             return;
         } else |err| {
-            tx.rollback() catch {};
+            tx.rollback() catch |rb_err| {
+                zent_log.warn(
+                    "zent: retryTx rollback failed after the body returned '{s}' ({s}); the transaction may still be open on the connection",
+                    .{ @errorName(err), @errorName(rb_err) },
+                );
+            };
             tx.deinit();
             if (isRetryableAny(err) and attempt < opts.max_attempts) {
                 sleepBackoffMs(backoffDelay(attempt, opts));

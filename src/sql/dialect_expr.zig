@@ -30,11 +30,10 @@
 //!   `sql.InsertOrIgnore(…)` (and its `fromSelect` form) already renders exactly
 //!   these fragments — reach for the fragments only where the builder cannot
 //!   reach, and see the test that keeps the two in step.
-//! - `nowSecs` is the *set-expression / operand* form. The DDL `DEFAULT` spelling
-//!   lives in `sql/schema/migrate.zig`'s `auditTimestampDefault`, wrapped in the
-//!   parentheses a default needs (`(EXTRACT(EPOCH FROM now())::bigint)`); that
-//!   is a paren-different form of these strings, not a second opinion, and can
-//!   be folded onto this function by adding the parens at the DDL emitter.
+//! - `nowSecs` is the *set-expression / operand* form. The DDL `DEFAULT`
+//!   spelling is `nowSecsParenthesized` below (consumed by
+//!   `migrate/types.zig`'s `auditTimestampDefault`) — a paren-different form
+//!   of these strings, not a second opinion.
 
 const std = @import("std");
 const Dialect = @import("../base/dialect.zig").Dialect;

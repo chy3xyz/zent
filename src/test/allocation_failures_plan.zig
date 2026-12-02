@@ -299,10 +299,12 @@ const plan_infos = graph_mod.buildGraph(&.{ PlanDoc, PlanTag }).types;
 ///
 /// The positions each dialect reads: SQLite's `table_info` (name, type,
 /// notnull, pk at 1/2/3/5) and `index_list` (name, unique at 1/2/4); MySQL's
-/// `information_schema.columns` (name, type, `is_nullable` at 0/1/2) and
-/// `statistics` (name, `non_unique`, column, `sub_part` at 0..3); PostgreSQL's
-/// `information_schema.columns` (same three) and its `pg_index` join, which is
-/// the widest at eight columns — `attname` last, at 7.
+/// `information_schema.columns` (name, type, `is_nullable` at 0/1/2;
+/// `character_maximum_length` at 4 when answered — stubs that omit it leave
+/// `char_max_length` null) and `statistics` (name, `non_unique`, column,
+/// `sub_part` at 0..3); PostgreSQL's `information_schema.columns` (same three)
+/// and its `pg_index` join, which is the widest at eight columns — `attname`
+/// last, at 7.
 const StubRow = struct {
     text: []const ?[]const u8 = &.{},
     int: []const ?i64 = &.{},

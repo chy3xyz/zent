@@ -434,6 +434,7 @@ test "Postgres: a BYTEA column reads back the bytes it was written with" {
             try testing.expectEqualSlices(u8, payloads[2 - seen], row.getBlob(0).?);
             seen += 1;
         }
+        if (ordered.nextError()) |err| return err;
         try testing.expectEqual(payloads.len, seen);
 
         // Two bytea columns of one row, read one after the other: the value read
@@ -976,6 +977,7 @@ test "Postgres: ForUpdate / ForShare in transaction" {
         while (rows.next()) |_| {
             count += 1;
         }
+        if (rows.nextError()) |err| return err;
         try testing.expectEqual(@as(usize, 2), count);
 
         try tx.commit();
@@ -2679,6 +2681,7 @@ test "Postgres: a scope fragment numbers its placeholders after the head's args"
             try testing.expectEqual(tenant, row.getInt(0).?);
             try testing.expectEqualStrings("t1-order", row.getText(1).?);
         }
+        if (rows.nextError()) |err| return err;
         try testing.expectEqual(@as(usize, 1), seen);
     }
 
@@ -3309,6 +3312,7 @@ test "Postgres: StorageKey maps field names to distinct column names" {
             if (std.mem.indexOf(u8, ddl, "login_count") != null) found_mapped = true;
             try testing.expect(std.mem.indexOf(u8, ddl, "loginCount") == null);
         }
+        if (rows.nextError()) |err| return err;
         try testing.expect(found_mapped);
     }
 
@@ -5522,4 +5526,155 @@ test "Postgres: a ?-style raw statement runs after translatePlaceholdersAlloc" {
     const row = rows.next() orelse return error.NoRow;
     try testing.expectEqualStrings("why?", row.getText(0).?);
     try testing.expectEqual(@as(i64, 7), row.getInt(1).?);
+}
+
+test "Postgres: Modify GroupBy Aggregate ScanStrict report DTO" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const Order = schema("PgModOrder", .{
+        .fields = &.{ field.String("status"), field.Int("amount") },
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    defer _ = drv.exec("DROP TABLE IF EXISTS pg_mod_order CASCADE", &.{}) catch {};
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    inline for (.{ .{ "paid", @as(i64, 10) }, .{ "paid", @as(i64, 5) }, .{ "open", @as(i64, 100) } }) |spec| {
+        var b = try client.pg_mod_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("amount", spec[1]);
+        var row = try b.Save();
+        defer client.pg_mod_order.deinitRow(&row);
+    }
+
+    const Report = struct {
+        status: []const u8 = "",
+        total: i64 = 0,
+    };
+    var q = client.pg_mod_order.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{zent.codegen.AggExpr.sum("amount", "total")});
+    var rows = try q.ScanStrict(Report);
+    defer client.pg_mod_order.deinitScanRows(Report, &rows);
+    try testing.expectEqual(@as(usize, 2), rows.items.len);
+    var paid: ?i64 = null;
+    var open: ?i64 = null;
+    for (rows.items) |r| {
+        if (std.mem.eql(u8, r.status, "paid")) paid = r.total;
+        if (std.mem.eql(u8, r.status, "open")) open = r.total;
+    }
+    try testing.expectEqual(@as(i64, 15), paid.?);
+    try testing.expectEqual(@as(i64, 100), open.?);
+}
+
+test "Postgres: Modify appendSelectAs + selectValue" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const User = schema("PgValUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    defer _ = drv.exec("DROP TABLE IF EXISTS pg_val_user CASCADE", &.{}) catch {};
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    {
+        var b = try client.pg_val_user.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        _ = try b.setFieldValue("age", @as(i64, 30));
+        var row = try b.Save();
+        defer client.pg_val_user.deinitRow(&row);
+    }
+
+    var q = client.pg_val_user.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *zent.sql.Selector) anyerror!void {
+            _ = try s.appendSelectAs("LENGTH(name)", "name_length");
+        }
+    }.modify);
+    const maybe = try q.First();
+    try testing.expect(maybe != null);
+    var row = maybe.?;
+    defer client.pg_val_user.deinitRow(&row);
+    const v = try client.pg_val_user.selectValue(&row, "name_length");
+    try testing.expectEqual(@as(i64, 5), v.int);
+    try testing.expectError(error.ValueNotSelected, client.pg_val_user.selectValue(&row, "missing"));
+}
+
+test "Postgres: Update.Modify as+join multi-table SET" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const Customer = schema("PgUpdCustomer", .{
+        .fields = &.{field.String("name")},
+    });
+    const Order = schema("PgUpdOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.String("status"), field.Int("amount") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    defer {
+        _ = drv.exec("DROP TABLE IF EXISTS pg_upd_order CASCADE", &.{}) catch {};
+        _ = drv.exec("DROP TABLE IF EXISTS pg_upd_customer CASCADE", &.{}) catch {};
+    }
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    var cust = blk: {
+        var b = try client.pg_upd_customer.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "acme");
+        break :blk try b.Save();
+    };
+    defer client.pg_upd_customer.deinitRow(&cust);
+
+    {
+        var b = try client.pg_upd_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("status", "open");
+        _ = try b.setFieldValue("amount", @as(i64, 10));
+        var row = try b.Save();
+        defer client.pg_upd_order.deinitRow(&row);
+    }
+
+    var u = client.pg_upd_order.Update();
+    defer u.deinit();
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *zent.sql.UpdateBuilder) anyerror!void {
+            _ = b.as("o");
+            _ = try b.join(.{
+                .kind = .inner,
+                .table = .{ .name = "pg_upd_customer", .alias = "c" },
+                .on_columns = .{
+                    .left = "buyer_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+            });
+            _ = try b.set("o.status", .{ .string = "paid" });
+            _ = try b.where(zent.sql.EQ("c.name", .{ .string = "acme" }));
+        }
+    }.modify);
+    const n = try u.Save();
+    try testing.expectEqual(@as(usize, 1), n);
+
+    var q = client.pg_upd_order.Query();
+    defer q.deinit();
+    var row = (try q.First()).?;
+    defer client.pg_upd_order.deinitRow(&row);
+    try testing.expectEqualStrings("paid", row.status);
 }

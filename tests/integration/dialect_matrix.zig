@@ -350,11 +350,22 @@ fn observePg(a: std.mem.Allocator, allocator: std.mem.Allocator, c: Case, obs: *
     }
 }
 
+fn mysqlSslModeFromEnv() zent.sql_mysql.MySQLDriver.SslMode {
+    // Same knob as `tests/integration/mysql.zig`: Homebrew connector against a
+    // plain compose MariaDB often needs `MYSQL_SSL_MODE=disabled`.
+    const raw = std.process.Environ.getPosix(testing.environ, "MYSQL_SSL_MODE") orelse return .preferred;
+    if (std.ascii.eqlIgnoreCase(raw, "disabled")) return .disabled;
+    if (std.ascii.eqlIgnoreCase(raw, "preferred")) return .preferred;
+    if (std.ascii.eqlIgnoreCase(raw, "required")) return .required;
+    if (std.ascii.eqlIgnoreCase(raw, "verify_ca")) return .verify_ca;
+    return .preferred;
+}
+
 fn observeMysql(a: std.mem.Allocator, allocator: std.mem.Allocator, c: Case, obs: *[3]Obs, n: *usize) !void {
     if (comptime build_options.have_mysql) {
         const MyDriver = zent.sql_mysql.MySQLDriver;
         const d = mysqlEnv();
-        var drv = MyDriver.connect(allocator, d.host, d.port, d.user, d.pass, d.db) catch |err| {
+        var drv = MyDriver.connectOpts(allocator, d.host, d.port, d.user, d.pass, d.db, mysqlSslModeFromEnv()) catch |err| {
             std.log.warn("dialect-matrix: mysql unavailable ({s})", .{@errorName(err)});
             return;
         };
@@ -685,6 +696,56 @@ fn caseGroupedCountTotals(a: std.mem.Allocator, drv: Driver) ![]const u8 {
     const all = try plain.Count();
 
     return a.print("groups={d}|empty={d}|ungrouped={d}", .{ groups, none, all });
+}
+
+/// GroupBy + AggExpr.sum + ScanStrict: the report path that used to sum zeros
+/// on MySQL (`SUM("amount")` as a string literal) and fail to parse DECIMAL
+/// text into i64. Answers must match across dialects.
+fn caseAggregateScanStrictTotals(a: std.mem.Allocator, drv: Driver) ![]const u8 {
+    const allocator = testing.allocator;
+    const DmAggRow = schema("DmAggRow", .{
+        .table_name = "dm_agg_row",
+        .fields = &.{ field.String("status"), field.Int("amount") },
+    });
+
+    const graph = comptime buildGraph(&.{DmAggRow});
+    const infos = graph.types;
+    try freshTable(allocator, drv, infos, &.{"dm_agg_row"});
+    defer dropTable(drv, "dm_agg_row");
+
+    const client = Client.makeClient(infos, allocator, drv);
+
+    inline for (.{ .{ "paid", @as(i64, 10) }, .{ "paid", @as(i64, 5) }, .{ "open", @as(i64, 100) } }) |spec| {
+        var b = try client.dm_agg_row.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("amount", spec[1]);
+        var row = try b.Save();
+        defer zent.codegen.deinitEntity(infos, infos[0], &row, allocator);
+    }
+
+    const Report = struct {
+        status: []const u8 = "",
+        total: i64 = 0,
+    };
+    var q = client.dm_agg_row.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{zent.codegen.AggExpr.sum("amount", "total")});
+    var rows = q.ScanStrict(Report) catch |err| return a.print("scan=err:{s}", .{@errorName(err)});
+    defer client.dm_agg_row.deinitScanRows(Report, &rows);
+
+    var paid: ?i64 = null;
+    var open: ?i64 = null;
+    for (rows.items) |r| {
+        if (std.mem.eql(u8, r.status, "paid")) paid = r.total;
+        if (std.mem.eql(u8, r.status, "open")) open = r.total;
+    }
+    return a.print("groups={d}|paid={d}|open={d}", .{
+        rows.items.len,
+        paid orelse -1,
+        open orelse -1,
+    });
 }
 
 fn caseUniqueIndexAddedToExistingTable(a: std.mem.Allocator, drv: Driver) ![]const u8 {
@@ -1395,6 +1456,11 @@ const cases = [_]Case{
         .name = "a grouped Count() answers the number of groups, on every server",
         .expect = "groups=2|empty=0|ungrouped=4",
         .run = caseGroupedCountTotals,
+    },
+    .{
+        .name = "GroupBy+Aggregate+ScanStrict: SUM totals agree across dialects",
+        .expect = "groups=2|paid=15|open=100",
+        .run = caseAggregateScanStrictTotals,
     },
     .{
         .name = "migrate: a column-level UNIQUE is enforced on a table that already exists",

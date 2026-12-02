@@ -6,7 +6,8 @@
 //!   3. BulkInsert with RETURNING id
 //!   4. Complex queries: filters, ordering, limit/offset
 //!   5. Aggregates: Count, Sum, Avg, Max, Min
-//!   6. GroupBy + Aggregate + Having + ScanStrict; Modify + ScanInt
+//!   6. GroupBy + Aggregate + Having + ScanStrict; Modify + ScanInt / JOIN report / Value(alias);
+//!      Update.Modify setExpr + multi-table as/join
 //!   7. Eager loading (WithEdge)
 //!   8. EntQL predicate parsing
 //!   9. BulkUpdate (CASE WHEN)
@@ -260,7 +261,7 @@ pub fn main() !void {
         }
     }
 
-    // 4c — Modify + Scan (custom SELECT list)
+    // 4c — Modify + ScanInt (custom SELECT list)
     std.debug.print("\n-- Modify COUNT(*) ScanInt --\n", .{});
     {
         var q = client.product.Query();
@@ -271,6 +272,104 @@ pub fn main() !void {
             }
         }.modify);
         std.debug.print("  product ScanInt: {d}\n", .{try q.ScanInt()});
+    }
+
+    // 4d — Modify JOIN report (joined table is not auto-scoped)
+    std.debug.print("\n-- Modify LEFT JOIN order_count ScanStrict --\n", .{});
+    {
+        const Row = struct {
+            id: i64 = 0,
+            order_count: i64 = 0,
+        };
+        var q = client.customer.Query();
+        defer q.deinit();
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                const t = sql.TableBuilder{ .name = "order", .alias = "o" };
+                _ = try s.join(.{
+                    .kind = .left,
+                    .table = t,
+                    .on_columns = .{
+                        .left = "id",
+                        .left_qualifier = "customer",
+                        .right = "customer_id",
+                        .right_qualifier = "o",
+                    },
+                });
+                _ = try s.setColumns(&.{
+                    .{ .table = "customer", .name = "id", .raw = false },
+                    sql.SelectExpr("COUNT(o.id)", "order_count"),
+                });
+                _ = try s.groupBy(&.{"customer.id"});
+            }
+        }.modify);
+        var rows = try q.ScanStrict(Row);
+        defer client.customer.deinitScanRows(Row, &rows);
+        for (rows.items) |r| {
+            std.debug.print("  customer id={d} orders={d}\n", .{ r.id, r.order_count });
+        }
+    }
+
+    // 4e — Modify appendSelectAs + selectValue (entity stays entity-shaped)
+    std.debug.print("\n-- Modify appendSelectAs selectValue --\n", .{});
+    {
+        var q = client.product.Query();
+        defer q.deinit();
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                _ = try s.appendSelectAs("price * stock", "inventory_value");
+            }
+        }.modify);
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        for (rows.items) |*p| {
+            const v = try client.product.selectValue(p, "inventory_value");
+            const n: f64 = switch (v) {
+                .float => |f| f,
+                .int => |i| @floatFromInt(i),
+                else => 0,
+            };
+            std.debug.print("  product id={d} inventory_value={d:.2}\n", .{ p.id, n });
+        }
+    }
+
+    // 4f — Update.Modify expression SET
+    std.debug.print("\n-- Update.Modify UPPER(name) --\n", .{});
+    {
+        var u = client.customer.Update();
+        defer u.deinit();
+        _ = try u.Where(.{sql.EQ("name", .{ .string = "Bob" })});
+        _ = u.Modify(null, struct {
+            fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                _ = try b.setExpr("name", "UPPER(name)");
+            }
+        }.modify);
+        std.debug.print("  updated {d} row(s)\n", .{try u.Save()});
+    }
+
+    // 4g — Update.Modify multi-table as/join (SQLite UPDATE…FROM)
+    std.debug.print("\n-- Update.Modify JOIN set status from customer --\n", .{});
+    {
+        var u = client.order.Update();
+        defer u.deinit();
+        _ = u.Modify(null, struct {
+            fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                _ = b.as("o");
+                _ = try b.join(.{
+                    .kind = .inner,
+                    .table = .{ .name = "customer", .alias = "c" },
+                    .on_columns = .{
+                        .left = "customer_id",
+                        .left_qualifier = "o",
+                        .right = "id",
+                        .right_qualifier = "c",
+                    },
+                });
+                _ = try b.set("o.status", .{ .string = "shipped" });
+                _ = try b.where(sql.EQ("c.name", .{ .string = "Alice" }));
+            }
+        }.modify);
+        std.debug.print("  updated {d} order(s)\n", .{try u.Save()});
     }
 
     // 5 — EntQL parser

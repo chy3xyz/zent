@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const sql = @import("../sql/builder.zig");
+const sql_ident = @import("../sql/ident.zig");
 
 // ------------------------------------------------------------------
 // Tokenizer
@@ -849,8 +850,14 @@ test "EntQL: NOT IN and EQFold with SQL builder" {
     }
 }
 
-/// Parse an OrderBy string (e.g., "age DESC, created_at ASC") into a slice of `sql.Order` terms.
+/// Parse an OrderBy string (e.g., "age DESC, created_at ASC, name") into a slice of `sql.Order` terms.
 /// Caller owns returned slice and must free each `Order.column.name` string plus slice.
+///
+/// Each column name must pass `sql_ident.validateIdent` (Z28): this is the
+/// dynamic-ORDER-BY entry that used to accept any byte string and hand it to
+/// `quoteIdent`. Direction tokens are only `ASC` / `DESC` (case-insensitive);
+/// anything else — including trailing junk after a valid direction — is
+/// `UnexpectedToken`, same fail-closed stance as `parse`'s end-of-input check.
 pub fn parseOrder(allocator: std.mem.Allocator, input: []const u8) ![]const sql.Order {
     var terms = std.array_list.Managed(sql.Order).init(allocator);
     errdefer {
@@ -871,18 +878,39 @@ pub fn parseOrder(allocator: std.mem.Allocator, input: []const u8) ![]const sql.
         var parts_iter = std.mem.splitScalar(u8, term, ' ');
         const name_part = parts_iter.next() orelse continue;
         if (name_part.len == 0) continue;
+        // Refuse before the dupe: a nonsense name never becomes an owned term
+        // the errdefer would have to free.
+        try sql_ident.validateIdent(name_part);
 
         var is_desc = false;
+        var saw_dir = false;
         while (parts_iter.next()) |dir_part| {
             const trimmed_dir = std.mem.trim(u8, dir_part, " \t\r\n");
             if (trimmed_dir.len == 0) continue;
             if (std.ascii.eqlIgnoreCase(trimmed_dir, "DESC")) {
+                if (saw_dir) return ParseError.UnexpectedToken;
                 is_desc = true;
+                saw_dir = true;
+            } else if (std.ascii.eqlIgnoreCase(trimmed_dir, "ASC")) {
+                if (saw_dir) return ParseError.UnexpectedToken;
+                is_desc = false;
+                saw_dir = true;
+            } else {
+                // Trailing junk used to be dropped (`age DESC drop` → DESC),
+                // which is the OrderBy twin of the EntQL prefix-parse fail-open.
+                return ParseError.UnexpectedToken;
             }
         }
 
+        // Copy-then-append: the name is owned by this frame until `append`
+        // takes it. A bare `append(try dupe(…))` leaks the copy when the
+        // append itself fails; the errdefer above only sees items already
+        // in `terms`.
         const name_duped = try allocator.dupe(u8, name_part);
-        try terms.append(sql.Order{ .column = .{ .name = name_duped, .desc = is_desc } });
+        {
+            errdefer allocator.free(name_duped);
+            try terms.append(sql.Order{ .column = .{ .name = name_duped, .desc = is_desc } });
+        }
     }
 
     return terms.toOwnedSlice();
@@ -903,6 +931,50 @@ test "EntQL: parseOrder terms" {
     try std.testing.expect(!orders[1].column.desc);
     try std.testing.expectEqualStrings("name", orders[2].column.name);
     try std.testing.expect(!orders[2].column.desc);
+}
+
+test "EntQL: parseOrder refuses a bad column name and trailing junk" {
+    const allocator = std.testing.allocator;
+
+    // Z28: anything outside `[A-Za-z_][A-Za-z0-9_]*` is refused before it
+    // reaches `quoteIdent` (quotes would escape injection, but a nonsense
+    // name is still not a column the caller meant).
+    const bad_names = [_][]const u8{
+        "age;drop",
+        "1age",
+        "id\"x",
+        "id.table",
+        "age-desc",
+    };
+    for (bad_names) |input| {
+        try std.testing.expectError(error.InvalidIdentifier, parseOrder(allocator, input));
+    }
+
+    // Direction is ASC/DESC only; a second direction or any other token is
+    // the OrderBy twin of `parse`'s "must consume the whole input". A space
+    // inside what looked like a name (`id name`) also lands here — the first
+    // token validates as an ident, the second is not ASC/DESC.
+    const bad_dirs = [_][]const u8{
+        "age DESC junk",
+        "age ASC DESC",
+        "age DESC DESC",
+        "age FOO",
+        "age DESC;DROP",
+        "id name",
+    };
+    for (bad_dirs) |input| {
+        try std.testing.expectError(ParseError.UnexpectedToken, parseOrder(allocator, input));
+    }
+
+    // Controls: bare name, ASC, DESC, and mixed case still parse.
+    const ok = try parseOrder(allocator, "age desc, created_at Asc");
+    defer {
+        for (ok) |o| allocator.free(o.column.name);
+        allocator.free(ok);
+    }
+    try std.testing.expectEqual(@as(usize, 2), ok.len);
+    try std.testing.expect(ok[0].column.desc);
+    try std.testing.expect(!ok[1].column.desc);
 }
 
 // The parser is a prefix parser: it stops at the first token it cannot

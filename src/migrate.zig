@@ -126,6 +126,7 @@ const EdgeRefTarget = ddl_mod.EdgeRefTarget;
 const edgeRefTarget = ddl_mod.edgeRefTarget;
 const edgeFKUsesRefTarget = ddl_mod.edgeFKUsesRefTarget;
 const warnOutOfGraphEdgeRefs = ddl_mod.warnOutOfGraphEdgeRefs;
+const hasOutOfGraphEdgeRefs = ddl_mod.hasOutOfGraphEdgeRefs;
 const tableFromTypeInfoCrossRef = ddl_mod.tableFromTypeInfoCrossRef;
 const defaultValueStr = ddl_mod.defaultValueStr;
 
@@ -152,6 +153,8 @@ const requiredPostgresExtensions = types_mod.requiredPostgresExtensions;
 const requiredExtensionsJoined = types_mod.requiredExtensionsJoined;
 pub const ColumnDef = types_mod.ColumnDef;
 const columnSQLType = types_mod.columnSQLType;
+const declaredCharLength = types_mod.declaredCharLength;
+const parseCharLength = types_mod.parseCharLength;
 const DeclaredTypeRewrite = types_mod.DeclaredTypeRewrite;
 const declaredTypeRewrite = types_mod.declaredTypeRewrite;
 const dialectDisplayName = types_mod.dialectDisplayName;
@@ -332,6 +335,21 @@ pub const MigrateOptions = struct {
     /// `error.TypeMismatch` on a NULL the schema did not expect. This is the
     /// moment the two are known to meet, so the mismatch is reported here.
     check_nullability: bool = true,
+
+    /// If true, an edge whose target (or `Through` entity) is **not** in the
+    /// `infos` this migration was handed fails the plan with
+    /// `error.CrossGraphEdge` instead of the default warn-and-omit. The warning
+    /// still fires first — it names the edge, the source and the missing
+    /// target — then the planner returns; nothing is executed.
+    ///
+    /// False by default: a multi-database / chunked migration that deliberately
+    /// migrates one graph at a time keeps working (the column stays, the
+    /// unresolvable foreign key is left out — see `warnOutOfGraphEdgeRefs` and
+    /// UPGRADING §13.9). Turn this on when every edge target is expected to be
+    /// in the same `infos` slice and a silent omit would be a deploy bug.
+    /// Only the `migrateSchemaWithOptions` / `planMigrateStatements` path
+    /// honours it; the legacy `createAllTables` helper stays warn-only.
+    reject_cross_graph_edges: bool = false,
 };
 
 /// CREATE TABLE statement for the migration history table.
@@ -402,9 +420,16 @@ fn appliedMigrations(allocator: std.mem.Allocator, drv: sql_driver.Driver) ![]Ap
     }
     while (rows.next()) |row| {
         const version = row.getInt(0) orelse continue;
+        // Copy-then-append: a non-null checksum is owned here until `append`
+        // takes it. The list-level errdefer only sees items already in
+        // `list`, so an OOM on growth would leak the just-duped bytes.
         const checksum: ?[]u8 = if (row.getText(1)) |t| try allocator.dupe(u8, t) else null;
-        try list.append(.{ .version = version, .checksum = checksum });
+        {
+            errdefer if (checksum) |c| allocator.free(c);
+            try list.append(.{ .version = version, .checksum = checksum });
+        }
     }
+    if (rows.nextError()) |err| return err;
     return list.toOwnedSlice();
 }
 
@@ -1392,6 +1417,14 @@ pub fn planMigrateStatements(
         } else {
             const table = comptime tableFromTypeInfoCrossRef(info, infos);
             warnOutOfGraphEdgeRefs(info, infos);
+            // Same predicate the warning uses: refuse here when the caller asked
+            // for fail-loud, so warn-only and reject cannot disagree about which
+            // edges cross. Checked on the shared planner so dry_run and the real
+            // run answer the same way; the plan's errdefer frees anything already
+            // appended for earlier entities.
+            if (opts.reject_cross_graph_edges and comptime hasOutOfGraphEdgeRefs(info, infos)) {
+                return error.CrossGraphEdge;
+            }
             warnDegradedColumnTypes(table, dialect);
             const version = computeMigrationVersion(info.table_name, "create_table", "");
             // `created` is true only when the table is genuinely absent
@@ -2097,7 +2130,15 @@ fn runPlannedStatement(tx_drv: sql_driver.Driver, sql_text: []const u8) !void {
     defer sp.deinit();
 
     _ = tx_drv.exec(sql_text, &.{}) catch |err| {
-        sp.rollback() catch {};
+        // Best-effort undo: the statement error is what the caller sees. A
+        // failed ROLLBACK is still reported (was `catch {}`) so a stuck
+        // savepoint is not silent — `defer sp.deinit()` may try again.
+        sp.rollback() catch |rb_err| {
+            zent_log.warn(
+                "zent: migration savepoint rollback failed ({s}) after a rejected statement ({s}): {s}",
+                .{ @errorName(rb_err), @errorName(err), sql_text },
+            );
+        };
         zent_log.warn(
             "zent: this migration statement was rejected ({s}) and is undone; the batch stops here: {s}",
             .{ @errorName(err), sql_text },
@@ -2116,7 +2157,16 @@ fn runPlannedStatement(tx_drv: sql_driver.Driver, sql_text: []const u8) !void {
             else => err,
         };
     };
-    sp.commit() catch {};
+    // RELEASE SAVEPOINT. Failure leaves the savepoint active so
+    // `defer sp.deinit()` will ROLLBACK TO it — same outcome as before the
+    // warn, but a silent RELEASE failure used to hide a connection that can
+    // no longer clean up.
+    sp.commit() catch |err| {
+        zent_log.warn(
+            "zent: migration savepoint release failed ({s}); the statement ran, but the savepoint stays open for deinit: {s}",
+            .{ @errorName(err), sql_text },
+        );
+    };
 }
 
 /// Compare every column's nullability between the schema and the database and
@@ -2595,15 +2645,12 @@ test "a schema-declared VarChar width reaches the DDL on MySQL only" {
     try std.testing.expect(std.mem.indexOf(u8, sqlite_sql, "VARCHAR") == null);
 }
 
-test "a declared VarChar width compares drift-free against the database's varchar" {
-    // checkSchema compares `normalizeTypeForCompare(columnSQLType(col))`
-    // against `normalizeTypeForCompare(db answer)`. MySQL's
-    // information_schema.columns.data_type answers `varchar` — the storage
-    // name, without the length — so the declared width must vanish in
-    // normalization. It does, by the same parenthesis-stripping that made the
-    // old VARCHAR(255) compare clean; bare `varchar` is already the canonical
-    // form (`character varying` maps onto it), so no alias entry is needed
-    // and none is added.
+test "a declared VarChar width compares type-matched against the database's varchar" {
+    // Type comparison strips lengths: MySQL's data_type answers `varchar`
+    // without the width, and `normalizeSqlType` drops `VARCHAR(n)`'s
+    // parentheses the same way. Width disagreements are a separate
+    // `.column_size` drift (see the pins below) — they must not become
+    // `.type_mismatch`.
     var schema_buf: [128]u8 = undefined;
     var db_buf: [128]u8 = undefined;
 
@@ -2622,6 +2669,43 @@ test "a declared VarChar width compares drift-free against the database's varcha
     var pg_buf: [128]u8 = undefined;
     const pg_schema = try normalizeSqlType("TEXT", &pg_buf, Dialect.postgres);
     try std.testing.expectEqualStrings("text", pg_schema);
+}
+
+test "parseCharLength and declaredCharLength read MySQL VARCHAR widths" {
+    try std.testing.expectEqual(@as(?i64, 120), parseCharLength("VARCHAR(120)"));
+    try std.testing.expectEqual(@as(?i64, 255), parseCharLength("varchar(255)"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("TEXT"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("varchar"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("DECIMAL(10,2)"));
+
+    const declared: ColumnDef = .{
+        .name = "bio",
+        .sql_type = "TEXT",
+        .logical_type = .string,
+        .varchar_sql = field_mod.varCharSQL(120),
+    };
+    try std.testing.expectEqual(@as(?i64, 120), declaredCharLength(declared, Dialect.mysql));
+    try std.testing.expectEqual(@as(?i64, null), declaredCharLength(declared, Dialect.postgres));
+    try std.testing.expectEqual(@as(?i64, null), declaredCharLength(declared, Dialect.sqlite));
+
+    const plain: ColumnDef = .{
+        .name = "name",
+        .sql_type = "TEXT",
+        .logical_type = .string,
+    };
+    try std.testing.expectEqual(@as(?i64, 255), declaredCharLength(plain, Dialect.mysql));
+}
+
+test "column_size drift does not break reads" {
+    const d = SchemaDrift{
+        .table = "t",
+        .column = "bio",
+        .kind = .column_size,
+        .schema_type = "VARCHAR(120)",
+        .schema_size = 120,
+        .db_size = 255,
+    };
+    try std.testing.expect(!d.breaksReads());
 }
 
 test "a declared Other/SqlType reaches the DDL, on PostgreSQL only" {
@@ -2968,6 +3052,7 @@ test "Migrate schema adds missing columns" {
         if (std.mem.eql(u8, col_name, "age")) found_age = true;
         if (std.mem.eql(u8, col_name, "email")) found_email = true;
     }
+    if (rows.nextError()) |err| return err;
     try std.testing.expect(found_age);
     try std.testing.expect(found_email);
 }
@@ -3007,6 +3092,7 @@ test "Migrate schema drops columns when opts.drop_columns set (SQLite)" {
         const col_name = row.getText(1) orelse continue;
         if (std.mem.eql(u8, col_name, "legacy_field")) found_legacy = true;
     }
+    if (rows.nextError()) |err| return err;
     try std.testing.expect(!found_legacy);
 }
 
@@ -3042,6 +3128,7 @@ test "Migrate schema does NOT drop columns when opts.drop_columns false (default
         const col_name = row.getText(1) orelse continue;
         if (std.mem.eql(u8, col_name, "extra_col")) found_extra = true;
     }
+    if (rows.nextError()) |err| return err;
     try std.testing.expect(found_extra);
 }
 
@@ -3083,6 +3170,7 @@ test "Migrate schema alters column type when opts.allow_data_loss set (SQLite �
             try std.testing.expect(std.mem.eql(u8, col_type, "TEXT"));
         }
     }
+    if (rows.nextError()) |err| return err;
 }
 
 /// Test-only driver wrapper: forwards every operation to a real driver and
@@ -3294,6 +3382,7 @@ test "dry-run plans exactly the statements an incremental migrate executes (SQLi
         if (std.mem.eql(u8, col_name, "age")) found_age = true;
         if (std.mem.eql(u8, col_name, "obsolete")) found_obsolete = true;
     }
+    if (rows.nextError()) |err| return err;
     try std.testing.expect(found_age);
     try std.testing.expect(!found_obsolete);
 }
@@ -3471,6 +3560,7 @@ test "migrateSchemaWithOptions dry_run executes nothing but plans the incrementa
     while (rows.next()) |row| {
         try std.testing.expect(!std.mem.eql(u8, row.getText(1) orelse "", "age"));
     }
+    if (rows.nextError()) |err| return err;
 
     // The real run then applies exactly the diff the dry-run previewed.
     const applied = try appliedMigrations(allocator, rec.asDriver());
@@ -3481,6 +3571,63 @@ test "migrateSchemaWithOptions dry_run executes nothing but plans the incrementa
     var ddl = try recordedDdl(allocator, &rec);
     defer ddl.deinit();
     try expectPlanMatchesRecorded(plan.items, ddl.items);
+}
+
+test "appliedMigrations unwinds a checksum copy when append fails" {
+    // Pins the scoped errdefer around the checksum dupe → list.append path.
+    // Without it, an OOM on list growth leaked the just-duped checksum the
+    // list-level errdefer could not see yet.
+    const NoRemap = struct {
+        inner: std.mem.Allocator,
+        fn asAllocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawResize(buf, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            _ = ctx;
+            _ = buf;
+            _ = alignment;
+            _ = new_len;
+            _ = ret_addr;
+            return null;
+        }
+        fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(buf, alignment, ret_addr);
+        }
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+    };
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+            var drv = try SQLiteDriver.open(allocator, ":memory:");
+            defer drv.close();
+            try ensureMigrationsTable(drv.asDriver());
+            // Several checksum-bearing rows so list growth is in the sweep.
+            try recordMigration(drv.asDriver(), 1, "deadbeef");
+            try recordMigration(drv.asDriver(), 2, "cafebabe");
+            try recordMigration(drv.asDriver(), 3, "feedface");
+            try recordMigration(drv.asDriver(), 4, "0badf00d");
+            const applied = try appliedMigrations(allocator, drv.asDriver());
+            defer freeAppliedMigrations(allocator, applied);
+            try std.testing.expectEqual(@as(usize, 4), applied.len);
+            try std.testing.expectEqualStrings("deadbeef", applied[0].checksum.?);
+        }
+    }.run, .{});
 }
 
 test "file migration checksum mismatch is rejected" {
@@ -5903,6 +6050,45 @@ test "an edge FK references a StorageKey-renamed id column (SQLite)" {
     _ = try drv.exec("INSERT INTO \"xdaofood_order_product\" (\"image_id\", \"title\") VALUES (1, 'p')", &.{});
 }
 
+test "tableFromTypeInfo omits the FK constraint it cannot name (column stays)" {
+    // The single-TypeInfo export cannot resolve the target's `.pk` /
+    // StorageKey / declared `table_name`. It used to guess
+    // `REFERENCES "<short>" ("id")`; that is gone — same safe half as the
+    // cross-graph DDL face (column stays, constraint out). Migration paths
+    // use `tableFromTypeInfoCrossRef`, which still emits the real key.
+    // Pin both sides so a "cleanup" cannot fold one onto the other.
+    const field = @import("./core/field.zig");
+    const edge = @import("./core/edge.zig");
+    const schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const Parent = schema("UploadFile", .{
+        .table_name = "xdaofood_upload_file",
+        .pk = "fid",
+        .fields = &.{ field.Int("fid"), field.String("name") },
+    });
+    const Child = schema("TfiChild", .{
+        .table_name = "tfi_child",
+        .fields = &.{ field.Int("parent_id"), field.String("title") },
+        .edges = &.{edge.From("parent", Parent).Field("parent_id")},
+    });
+    const graph = comptime buildGraph(&.{ Child, Parent });
+    const child_info = graph.types[0];
+
+    const lone = comptime tableFromTypeInfo(child_info);
+    try std.testing.expectEqual(@as(usize, 0), lone.foreign_keys.len);
+    var has_parent_id = false;
+    for (lone.columns) |col| {
+        if (std.mem.eql(u8, col.name, "parent_id")) has_parent_id = true;
+    }
+    try std.testing.expect(has_parent_id);
+
+    const cross = comptime tableFromTypeInfoCrossRef(child_info, graph.types);
+    try std.testing.expectEqual(@as(usize, 1), cross.foreign_keys.len);
+    try std.testing.expectEqualStrings("fid", cross.foreign_keys[0].ref_columns[0]);
+    try std.testing.expectEqualStrings("xdaofood_upload_file", cross.foreign_keys[0].ref_table);
+}
+
 test "a cross-referenced To edge FK references the target's pk too (SQLite)" {
     // The other half of the same fix: when Owner declares To("files", UploadFile)
     // and UploadFile has no inverse From edge, the FK column auto-added to the
@@ -6304,6 +6490,128 @@ test "migrateSchema warns about a Through edge whose through entity is outside t
     try std.testing.expect(WarnCapture.occurrences("thru_warn_link") == 1);
     try std.testing.expect(WarnCapture.occurrences("the through entity") == 1);
     try std.testing.expect(WarnCapture.occurrences("Z16") == 1);
+}
+
+test "migrateSchemaWithOptions reject_cross_graph_edges refuses a From edge outside the graph (SQLite)" {
+    // Opt-in twin of the warn-and-omit pin above: when every edge target is
+    // expected in `infos`, a silent omit is a deploy bug — refuse the plan
+    // instead. The warning still fires (same names), then the planner returns
+    // `error.CrossGraphEdge` and nothing for this entity is executed.
+    const allocator = std.testing.allocator;
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const field = @import("./core/field.zig");
+    const edge = @import("./core/edge.zig");
+    const schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const UploadFile = schema("UploadFile", .{
+        .table_name = "xdaofood_upload_file",
+        .fields = &.{ field.Int("id"), field.String("path") },
+    });
+    const OrderProduct = schema("OrderProduct", .{
+        .fields = &.{ field.Int("image_id"), field.String("title") },
+        .edges = &.{edge.From("file", UploadFile).Field("image_id")},
+    });
+
+    const graph = comptime buildGraph(&.{OrderProduct});
+    const infos = graph.types;
+
+    WarnCapture.reset();
+    zent_log.setSink(WarnCapture.sink);
+    defer zent_log.setSink(null);
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try std.testing.expectError(
+        error.CrossGraphEdge,
+        migrateSchemaWithOptions(allocator, drv.asDriver(), infos, .{ .reject_cross_graph_edges = true }),
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), WarnCapture.occurrences("is not in this graph's infos"));
+    try std.testing.expect(WarnCapture.occurrences("'file'") == 1);
+    try std.testing.expect(WarnCapture.occurrences("targets UploadFile") == 1);
+
+    // The entity table must not exist — the refuse happens in the planner,
+    // before any CREATE for this entity runs. (The history table may still
+    // have been bootstrapped outside the plan; that is intentional and
+    // idempotent.)
+    var meta = try drv.query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'order_product'",
+        &.{},
+    );
+    defer meta.deinit();
+    try std.testing.expect(meta.next() == null);
+}
+
+test "migrateSchemaWithOptions reject_cross_graph_edges refuses a Through entity outside the graph (SQLite)" {
+    const allocator = std.testing.allocator;
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const field = @import("./core/field.zig");
+    const edge = @import("./core/edge.zig");
+    const schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const Tag = schema("ThruRejectTag", .{ .fields = &.{field.String("name")} });
+    const Link = schema("ThruRejectLink", .{
+        .table_name = "thru_reject_link",
+        .fields = &.{ field.Int("member_id"), field.Int("tag_id") },
+    });
+    const Member = schema("ThruRejectMember", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("tags", Tag).Through(Link)},
+    });
+
+    const graph = comptime buildGraph(&.{ Member, Tag });
+    const infos = graph.types;
+
+    WarnCapture.reset();
+    zent_log.setSink(WarnCapture.sink);
+    defer zent_log.setSink(null);
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try std.testing.expectError(
+        error.CrossGraphEdge,
+        migrateSchemaWithOptions(allocator, drv.asDriver(), infos, .{ .reject_cross_graph_edges = true }),
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), WarnCapture.occurrences("Through edge"));
+    try std.testing.expect(WarnCapture.occurrences("the through entity") == 1);
+}
+
+test "migrateSchemaWithOptions reject_cross_graph_edges accepts a self-contained graph (SQLite)" {
+    // The refuse is keyed on *missing* targets, not on the flag alone: a graph
+    // that carries every edge target plans and runs under reject=true exactly
+    // as under the default.
+    const allocator = std.testing.allocator;
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const field = @import("./core/field.zig");
+    const edge = @import("./core/edge.zig");
+    const schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const Parent = schema("RejectOkParent", .{
+        .fields = &.{field.String("name")},
+    });
+    const Child = schema("RejectOkChild", .{
+        .fields = &.{ field.Int("parent_id"), field.String("title") },
+        .edges = &.{edge.From("parent", Parent).Field("parent_id")},
+    });
+
+    const graph = comptime buildGraph(&.{ Parent, Child });
+    const infos = graph.types;
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrateSchemaWithOptions(allocator, drv.asDriver(), infos, .{ .reject_cross_graph_edges = true });
+
+    var meta = try drv.query(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'reject_ok_child'",
+        &.{},
+    );
+    defer meta.deinit();
+    const row = meta.next() orelse return error.NoTableRow;
+    try std.testing.expect(std.mem.indexOf(u8, row.getText(0).?, "REFERENCES") != null);
 }
 
 // ------------------------------------------------------------------

@@ -23,6 +23,10 @@ const privacy = @import("../privacy/policy.zig");
 const field = @import("../core/field.zig");
 const schema_mod = @import("../core/schema.zig");
 const shard_mod = @import("../services/shard.zig");
+const entql = @import("../entql/parser.zig");
+const codegen_client = @import("../codegen/client.zig");
+const migrate = @import("../migrate.zig");
+const sqlite_driver = @import("../sql/sqlite.zig");
 const TypeInfo = graph_mod.TypeInfo;
 
 /// A pass-through allocator whose `remap` always declines, so a list that
@@ -238,6 +242,131 @@ test "BulkDeleteBuilder.init unwinds cleanly when any single allocation fails" {
     }.run, .{});
 }
 
+test "BulkUpdateBuilder.initCapacity unwinds cleanly when any single allocation fails" {
+    // The fallible twin of the swallowing `BulkUpdateBuilder.init`: builder
+    // buffers, one row's sets list, the SET/WHERE render, and `takeQuery`
+    // move-out. The generated `client.<entity>.TryBulkUpdate()` reaches this
+    // path; `BulkUpdate()` keeps the swallow for callers that cannot `try`.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+
+            var u = try sql.BulkUpdateBuilder.initCapacity(allocator, .sqlite, "caaf_row");
+            defer u.deinit();
+            _ = try u.row(1);
+            _ = try u.set("age", .{ .int = 31 });
+            _ = try u.where(sql.EQ("tenant", .{ .int = 7 }));
+
+            var q = try u.takeQuery();
+            defer q.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, q.sql, "UPDATE \"caaf_row\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, q.sql, "\"age\"") != null);
+        }
+    }.run, .{});
+}
+
+test "UpdateBuilder.initCapacity + as/join/setExpr/whereQualified unwinds on OOM" {
+    // Covers the multi-table UPDATE path `Update.Modify` uses: preallocation,
+    // join list growth, owned `setExpr` copy, qualified WHERE, and takeQuery
+    // move-out. Codegen `Update()` itself allocates nothing at init — Save
+    // already goes through `initCapacity`.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+
+            var u = try sql.UpdateBuilder.initCapacity(allocator, .sqlite, "orders");
+            defer u.deinit();
+            _ = u.as("o");
+            _ = try u.join(.{
+                .kind = .inner,
+                .table = .{ .name = "customer", .alias = "c" },
+                .on_columns = .{
+                    .left = "buyer_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+            });
+            _ = try u.setExpr("status", "'done'");
+            _ = try u.whereQualified(sql.EQ("name", .{ .string = "alice" }), "c");
+            _ = try u.where(sql.EQ("o.id", .{ .int = 1 }));
+
+            var q = try u.takeQuery();
+            defer q.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, q.sql, "UPDATE \"orders\" AS \"o\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, q.sql, "FROM \"customer\"") != null);
+        }
+    }.run, .{});
+}
+
+test "DeleteBuilder.initCapacity unwinds cleanly when any single allocation fails" {
+    // Mirror of the BulkDelete sweep for the single-row Delete builder:
+    // preallocation, WHERE append, render, takeQuery move-out. Codegen
+    // `Delete()` allocates nothing at init; Exec uses `initCapacity`.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+
+            var d = try sql.DeleteBuilder.initCapacity(allocator, .sqlite, "caaf_row");
+            defer d.deinit();
+            _ = try d.where(sql.EQ("id", .{ .int = 9 }));
+
+            var q = try d.takeQuery();
+            defer q.deinit();
+            try std.testing.expect(std.mem.startsWith(u8, q.sql, "DELETE FROM \"caaf_row\" WHERE "));
+            try std.testing.expectEqual(@as(usize, 1), q.args.len);
+            try std.testing.expectEqual(@as(i64, 9), q.args[0].int);
+        }
+    }.run, .{});
+}
+
+test "InsertBuilder.initCapacity + columns/values unwinds cleanly on OOM" {
+    // Single-row INSERT twin of MultiInsert: preallocation, column list,
+    // one values row, render, takeQuery. CreateBuilder.Save already uses
+    // `initCapacity`; this pins the sql-layer path without the codegen shell.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+
+            var ib = try sql.InsertBuilder.initCapacity(allocator, .sqlite, "caaf_row");
+            defer ib.deinit();
+            _ = try ib.columns(&.{ "tenant", "title" });
+            _ = try ib.values(&.{ .{ .string = "a" }, .{ .string = "one" } });
+
+            var q = try ib.takeQuery();
+            defer q.deinit();
+            try std.testing.expect(std.mem.startsWith(u8, q.sql, "INSERT INTO \"caaf_row\""));
+            try std.testing.expectEqual(@as(usize, 2), q.args.len);
+        }
+    }.run, .{});
+}
+
+test "UpdateBuilder.setExprArgs unwinds both owned copies on OOM" {
+    // `setExprArgs` dupes the expression and the args slice with nested
+    // errdefer; a failure on either copy (or the sets append) must free the
+    // other. Distinct from the setExpr-only multi-table sweep above.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+
+            var u = try sql.UpdateBuilder.initCapacity(allocator, .sqlite, "stock");
+            defer u.deinit();
+            _ = try u.setExprArgs("qty", "qty - ?", &.{.{ .int = 3 }});
+            _ = try u.where(sql.EQ("id", .{ .int = 1 }));
+
+            var q = try u.takeQuery();
+            defer q.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, q.sql, "qty - ?") != null);
+            try std.testing.expectEqual(@as(usize, 2), q.args.len);
+        }
+    }.run, .{});
+}
+
 // ------------------------------------------------------------------
 // multi-row insert assembly
 // ------------------------------------------------------------------
@@ -273,6 +402,60 @@ test "MultiInsert unwinds cleanly when any single allocation fails" {
 }
 
 // ------------------------------------------------------------------
+// copy-then-append assembly (entql / TxClient)
+// ------------------------------------------------------------------
+
+test "entql.parseOrder unwinds owned column names on OOM" {
+    // Each term dupes its column name before `terms.append`. Without the
+    // scoped errdefer around the append, a growth OOM leaked the name the
+    // list-level errdefer could not see yet.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+            const orders = try entql.parseOrder(allocator, "age DESC, created_at ASC, name");
+            defer {
+                for (orders) |o| allocator.free(o.column.name);
+                allocator.free(orders);
+            }
+            try std.testing.expectEqual(@as(usize, 3), orders.len);
+        }
+    }.run, .{});
+}
+
+const EnqueueOomItem = schema_mod.Schema("EnqueueOomItem", .{
+    .fields = &.{field.String("name")},
+});
+const enqueue_oom_infos: []const TypeInfo = graph_mod.buildGraph(&.{EnqueueOomItem}).types;
+
+test "TxClient.enqueueEvent unwinds the payload copy on OOM" {
+    // Same copy-then-append shape as parseOrder: `dupe` then `events.append`.
+    // Three enqueues walk the unmanaged list through a growth so the sweep
+    // can fail the append after a successful copy.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const allocator = no_remap.asAllocator();
+
+            var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+            defer driver.close();
+            try migrate.migrateSchema(allocator, driver.asDriver(), enqueue_oom_infos);
+            const root = codegen_client.makeClient(enqueue_oom_infos, allocator, driver.asDriver());
+
+            var tx = try codegen_client.beginTx(enqueue_oom_infos, root);
+            defer tx.deinit();
+            try tx.enqueueEvent("{\"type\":\"a\"}");
+            try tx.enqueueEvent("{\"type\":\"b\"}");
+            try tx.enqueueEvent("{\"type\":\"c\"}");
+            // Assert through the queue itself — `takePendingEvents` swallows a
+            // hand-over OOM into `&.{}` (documented), which the sweep would
+            // misread as a successful empty page. `deinit` frees the copies.
+            try std.testing.expectEqual(@as(usize, 3), tx.events.items.len);
+        }
+    }.run, .{});
+}
+
+// ------------------------------------------------------------------
 // shard routing
 // ------------------------------------------------------------------
 
@@ -303,8 +486,6 @@ test "ShardRouter.assignTenant growth unwinds cleanly when any single allocation
 
 test "ShardSet.init's client copy unwinds cleanly when the single allocation fails" {
     const allocator = std.testing.allocator;
-    const codegen_client = @import("../codegen/client.zig");
-    const sqlite_driver = @import("../sql/sqlite.zig");
 
     const Shards = shard_mod.ShardSet(shard_alloc_infos);
 

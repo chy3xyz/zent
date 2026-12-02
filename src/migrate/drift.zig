@@ -26,6 +26,7 @@ const ForeignKeyDef = types.ForeignKeyDef;
 const IndexDef = types.IndexDef;
 const normalizeSqlType = types.normalizeSqlType;
 const columnSQLType = types.columnSQLType;
+const declaredCharLength = types.declaredCharLength;
 const dialectDisplayName = types.dialectDisplayName;
 const getExistingColumns = introspect.getExistingColumns;
 const getExistingIndexes = introspect.getExistingIndexes;
@@ -76,10 +77,15 @@ pub const SchemaDrift = struct {
     /// For `.nullability`: the schema's view, and the database's.
     schema_optional: bool = false,
     db_nullable: bool = false,
-    /// For `.type_mismatch`: the schema's declared type. The database's type is
-    /// on the `ExistingColumn` for the same name — one string here rather than
-    /// two avoids owning it.
+    /// For `.type_mismatch` / `.column_size`: the schema's declared type. The
+    /// database's type is on the `ExistingColumn` for the same name — one
+    /// string here rather than two avoids owning it.
     schema_type: []const u8 = "",
+    /// For `.column_size`: the schema's declared `VARCHAR(n)` / `CHAR(n)` width
+    /// and the database's `CHARACTER_MAXIMUM_LENGTH`. Meaningful only when
+    /// `kind == .column_size`.
+    schema_size: i64 = 0,
+    db_size: i64 = 0,
     /// True when `column` was **duplicated** into this entry and must be freed.
     ///
     /// Only `.extra_column` needs it: every other kind names a column that comes
@@ -116,6 +122,23 @@ pub const SchemaDrift = struct {
         missing_column,
         extra_column,
         type_mismatch,
+        /// The schema declares a MySQL `VARCHAR(n)` / `CHAR(n)` (including the
+        /// default `VARCHAR(255)` for `field.String` / `field.Enum`) and the
+        /// database's `CHARACTER_MAXIMUM_LENGTH` disagrees.
+        ///
+        /// Type comparison deliberately strips parenthesized lengths
+        /// (`varchar(120)` ≡ `varchar`), so a width-only change was invisible
+        /// until this kind: a `VarChar(120)` schema over an existing
+        /// `VARCHAR(255)` column stayed green while writes still hit the wider
+        /// column and the write-path ceiling alone enforced the declaration.
+        ///
+        /// Reported only when both sides have a comparable length (MySQL
+        /// string columns) and the base types already agree — a `TEXT` vs
+        /// `VARCHAR` disagreement stays `.type_mismatch`. `breaksReads()` is
+        /// **false**: a wider or narrower column still answers every SELECT;
+        /// the difference is whether a long write is rejected by the server.
+        /// Auto-`MODIFY` is deliberately not planned — see `UPGRADING.md` §12.
+        column_size,
         nullability,
         /// The schema declares a **view** (`Schema(…, .{ .view = true })`) and
         /// the database has no relation of that name — neither a view nor a
@@ -341,6 +364,7 @@ pub const SchemaDrift = struct {
             .nullability => !self.schema_optional and self.db_nullable,
             .extra_column,
             .type_mismatch,
+            .column_size,
             .index_columns,
             .index_uniqueness,
             .unique_constraint,
@@ -549,13 +573,30 @@ pub fn checkSchema(
                         // cannot disagree with the drift report it previews.
                         var schema_buf: [128]u8 = undefined;
                         var db_buf: [128]u8 = undefined;
-                        if (!try columnTypesAgree(allocator, columnSQLType(col, dialect), db_col, &schema_buf, &db_buf, dialect)) {
+                        const schema_type = columnSQLType(col, dialect);
+                        if (!try columnTypesAgree(allocator, schema_type, db_col, &schema_buf, &db_buf, dialect)) {
                             try drifts.append(.{
                                 .table = table.name,
                                 .column = col.name,
                                 .kind = .type_mismatch,
-                                .schema_type = columnSQLType(col, dialect),
+                                .schema_type = schema_type,
                             });
+                        } else if (declaredCharLength(col, dialect)) |schema_len| {
+                            // Width only when the base type already matches —
+                            // otherwise `.type_mismatch` is the report. MySQL
+                            // alone carries `char_max_length` today.
+                            if (db_col.char_max_length) |db_len| {
+                                if (schema_len != db_len) {
+                                    try drifts.append(.{
+                                        .table = table.name,
+                                        .column = col.name,
+                                        .kind = .column_size,
+                                        .schema_type = schema_type,
+                                        .schema_size = schema_len,
+                                        .db_size = db_len,
+                                    });
+                                }
+                            }
                         }
                     } else {
                         try drifts.append(.{

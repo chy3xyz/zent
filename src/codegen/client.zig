@@ -18,6 +18,8 @@ const EntityGen = @import("entity.zig").Entity;
 const deinitEntity = @import("entity.zig").deinitEntity;
 const deinitEntityList = @import("entity.zig").deinitEntityList;
 const entityOwnedCopy = @import("entity.zig").ownedCopy;
+const entitySelectValue = @import("entity.zig").selectValue;
+const Value = @import("../base/value.zig").Value;
 const CreateGen = @import("create.zig").CreateBuilder;
 const BulkInsertGen = @import("create.zig").BulkInsertBuilder;
 const QueryGen = @import("query.zig").QueryBuilder;
@@ -232,6 +234,18 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
             return bub;
         }
 
+        /// Fallible twin of `BulkUpdate`: reports the builder preallocation
+        /// failure instead of swallowing it (`BulkUpdateBuilder.initCapacity`).
+        /// Prefer this in new code / OOM-sensitive paths; `BulkUpdate()` stays
+        /// for callers that cannot `try` (non-breaking).
+        pub fn TryBulkUpdate(self: Self) !BulkUpdateBuilder {
+            if (info.is_view) @compileError("BulkUpdate is not supported for view entities");
+            var bub = try BulkUpdateBuilder.initCapacity(self.allocator, self.driver, self.hooks, self.privacy_ctx);
+            bub.logger = self.logger;
+            bub.interceptors = self.interceptors;
+            return bub;
+        }
+
         pub fn BulkDelete(self: Self) !BulkDeleteBuilder {
             if (info.is_view) @compileError("BulkDelete is not supported for view entities");
             var bdb = try BulkDeleteBuilder.init(self.allocator, self.driver, self.hooks, self.privacy_ctx);
@@ -311,10 +325,18 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
             query_deinitScanRows(Row, rows);
         }
 
+        /// Read a dynamically selected column from an entity's `select_values`
+        /// bag (ent `entity.Value(alias)`). Filled by `All`/`First` after
+        /// `Modify` + `appendSelectAs`. Absent → `error.ValueNotSelected`.
+        pub fn selectValue(self: Self, entity: *const Entity, name: []const u8) error{ValueNotSelected}!Value {
+            _ = self;
+            return entitySelectValue(entity, name);
+        }
+
         /// The set the query builder's `AllOwned` answers (`QueryError` there
         /// is private to the builder), restated so a drift on either side
         /// fails the compile below instead of silently widening the entry.
-        const AllOwnedError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan };
+        const AllOwnedError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan, PagedIncompatibleWithModify, JoinWithGroupBy };
 
         /// Fetch every matching row with the page and its list under one
         /// owner — the client-side form of `Query().AllOwned()`, for a call
@@ -452,7 +474,14 @@ pub fn TxClient(comptime infos: []const TypeInfo) type {
         /// for the transaction's lifetime.
         pub fn enqueueEvent(self: *@This(), payload: []const u8) !void {
             const alloc = self.client.allocator;
-            try self.events.append(alloc, try alloc.dupe(u8, payload));
+            // Copy-then-append: the dupe is owned here until `append` takes it.
+            // Without the scoped errdefer an OOM on growth leaks the payload
+            // copy — `deinit` only frees what already reached `events`.
+            const copy = try alloc.dupe(u8, payload);
+            {
+                errdefer alloc.free(copy);
+                try self.events.append(alloc, copy);
+            }
         }
 
         /// Transfer ownership of the collected event payloads to the caller

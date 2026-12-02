@@ -269,7 +269,10 @@ key length, or defaulted.
 
 After converting, `sql_schema.checkSchema` stops reporting those columns. It
 compares normalized types (`varchar(255)` → `varchar`, `text` → `text`), so
-before the conversion each such column appears as `type_mismatch`.
+before the conversion each such column appears as `type_mismatch`. A
+**width-only** disagreement between two `VARCHAR`s is `.column_size`
+(unreleased; `breaksReads` false) — still resize by hand with the recipe
+above; `migrateSchema` does not auto-`MODIFY`.
 
 ## 13. v0.83 → v0.91: the changes a consumer has to act on
 
@@ -297,8 +300,10 @@ dependency. `std.builtin.*` spellings throughout the library were migrated to
 | **MySQL: a `SELECT` through the prepared `exec` path reports its row count** (v0.86.0). The prepared path used to answer `rows_affected_known = false` where the unprepared one answered a count (a divergence documented since v0.63.0) | Nothing, unless you branched on `rows_affected_known` for a SELECT sent to `exec` — prefer `query()` for reads |
 | **`ShardSet` borrows its `ShardRouter`** (v0.85.0). `ShardSet.deinit` no longer releases the router, and the old module-header example double-freed. A router **copied by value** into the set must not be mutated afterwards (the tenant map is shared; growing through one copy strands the other) | Callers must `deinit` the router they created. In-repo `helpers.ShardedEnv` already does |
 | **OOM propagates on four assembly paths** (v0.89.0): `scope.forTable`, `client.queryTargetsImpl`, the eager `loadEdgePath` and `BulkDeleteBuilder.init`. They used to build through `Builder.init`, which swallows a failed preallocation and degrades silently | Nothing, unless a caller assumed those calls cannot return `error.OutOfMemory` (it was already in their error sets) |
-| **`error.JoinWithGroupBy`** (v0.88.0) — raised by whichever of `joinEdge`/`GroupBy` comes second; **`error.MissingLastInsertId`** is now reachable (v0.84.0) | A `switch` over `QueryError`/`SaveError` needs its `else =>` arm, as always |
+| **`error.JoinWithGroupBy`** (v0.88.0; unreleased: now a `QueryError` member) — was config-time on `joinEdge`/`GroupBy`; now only for `joinEdge`+`GroupBy` without `Aggregate` on `Scan`/entity readers. `joinEdge`+`GroupBy`+`Aggregate`+`Scan` is allowed. **`error.MissingLastInsertId`** is reachable (v0.84.0) | Exhaustive `switch` over `QueryError` needs the member (or `else =>`) |
 | **`sql.MultiInsert`'s length assertion was removed** (v0.90.0) — it asserted the flat buffer's total size, the one thing a row-shape mistake leaves intact | Nothing; the row-shape check (`error.InconsistentRowFields`) is unchanged |
+| **SQLite `strict_numeric_text` defaults to on** (unreleased). `open` / `openWithOptions(.{…})` parse a TEXT-affinity column instead of letting `sqlite3_column_int64` truncate `"12.34"` → `12`. Matches PG/MySQL | If a consumer relied on the silent coercion, pass `.{ .strict_numeric_text = false }`. Prefer fixing the DTO mapping (do not point an integer field at a `Decimal`/TEXT column) |
+| **MySQL `VARCHAR` width is a drift** (unreleased). `checkSchema` reports `.column_size` when the declared width disagrees with `CHARACTER_MAXIMUM_LENGTH` (`breaksReads` false). Type comparison still strips lengths | Review / resize with the §12 recipe; `migrateSchema` does **not** auto-`MODIFY` yet |
 
 ### 13.3 DDL changes that need a rebuild on an existing database
 
@@ -322,7 +327,8 @@ exception is opt-in, below).
 | `client.<entity>.AllOwned(allocator)` | v0.86.0 | The one-call page release for a consumer holding a client without a live builder (same `OwnedRows` as the builder's `AllOwned`) |
 | `QueryBuilder.joinEdge(edge, .inner\|.left, .{ where, select, alias })` | v0.88.0 | A controlled single-round-trip JOIN for m2o lookups, with the target's full read contract and its columns projected into the eager edge field. Requires the entity to *declare* the edge — see §13.5 |
 | `InsertBuilder`/`UpdateBuilder`/`DeleteBuilder`/`BulkUpdateBuilder`'s `initCapacity` | v0.90.0 | Fallible twins of the constructors whose `init` swallows an allocation failure |
-| `SQLiteDriver.openWithOptions(…, .{ .strict_numeric_text = true })` | v0.90.0 | SQLite parses text numerics instead of coercing, so an integer field over a `Decimal`(TEXT) column fails loudly as it already did on PG/MySQL. Off by default |
+| `client.<entity>.TryBulkUpdate()` | unreleased | Fallible twin of `BulkUpdate()` (codegen `initCapacity`); prefer in new / OOM-sensitive code. `BulkUpdate()` stays non-`try` |
+| `SQLiteDriver.openWithOptions(…, .{ .strict_numeric_text = false })` | v0.90.0 opt-in; **unreleased default on** | Opt out of strict TEXT-numeric parsing if you need the historical SQLite coercion |
 | `MigrateOptions.add_missing_foreign_keys` | v0.91.0 | Adds declared-but-absent foreign keys to **existing** tables (MySQL one statement; PostgreSQL `NOT VALID` + `VALIDATE`). Off by default; a violating row fails the migration loudly. SQLite is a documented no-op (it has no `ADD CONSTRAINT`) |
 
 ### 13.5 PostgreSQL types: two fixes and the new declarations (v0.92.0)
@@ -428,25 +434,51 @@ edges at all**, and every edge-based API (`joinEdge`, `WithEdge`,
 `WithEdgeOptions`) needs one. Declaring the m2o edges is the highest-yield step
 for that codebase, ahead of any new feature.
 
-Report aggregation (`JOIN` + `GROUP BY` + aggregates) that should keep the
-**root** entity's privacy / interceptor / soft-delete now goes through
-`Query().Modify(…).Scan(Row)` (ent's Modify middle layer) — see
-`BEST_PRACTICES` §5e. Builder-level `joinEdge` still refuses `GroupBy`
-(`JoinWithGroupBy`); the report shape joins inside the Modify callback.
-Self-joins with several aliases and `UPDATE … FROM` stay raw + `zent.scope`.
+Report aggregation that should keep the **root** entity's privacy /
+interceptor / soft-delete: same-table → `GroupBy`+`Aggregate`+`Scan`;
+admissible m2o join → `joinEdge`+`GroupBy`+`Aggregate`+`Scan`; arbitrary
+JOIN → `Query().Modify(…).Scan(Row)` — see `BEST_PRACTICES` §5e.
+`AggExpr.sum`/`avg`/… now dialect-quote at apply (`SUM(\`col\`)` on MySQL,
+`SUM("col")` elsewhere); a raw `AggExpr{ .expr = "SUM(\"col\")", … }` on
+MySQL is still a string-literal trap — prefer the helpers.
+Arena-owned report pages use `ScanIn` / `ScanStrictIn` / `ScanOneIn` /
+`ScanOneStrictIn` / `ScanIntIn` (`arena.deinit()` only; `ScanIntIn` is
+session-shape for the `i64` scalar). A Modify-joined neighbour is not
+auto-scoped (ent parity) — opt in with `zent.scope.appendForClient` /
+`appendToSelector`. Self-joins with several aliases stay raw +
+`zent.scope`. Multi-table `UPDATE` uses `Update.Modify` + `as`/`join`
+(MySQL JOIN / PG·SQLite FROM). Extra expression columns on an entity row
+use Modify `appendSelectAs` + `client.<entity>.selectValue(&e, alias)`
+(ent `Value`; a selected SQL NULL is `.null`, not
+`ValueNotSelected`); full DTO projections stay on `Scan`.
 
 ### 13.7a `QueryError` / `Update.Save` gained Modify / Aggregate members (unreleased)
 
-`All` / `First` / `Scan` / `AllOwned` (and the client `AllOwned` pin) answer:
+`QueryError` (shared by `All` / `First` / `Only` / `Iterate` / `Exist` /
+`IDs` / `Scan*` / `ScanInt` / `Count` / … and the client `AllOwned` pin)
+gained:
 
 - `ModifyRemovedPredicates` / `ModifyFailed` — `Modify` callback shrank
-  predicates or failed
-- `AggregateRequiresScan` — `Aggregate(...)` was set but the caller used
-  `All`/`First`/`Only`/`Iterate` instead of `Scan`
+  predicates or failed (reachable from readers that run Modify)
+- `AggregateRequiresScan` — `Aggregate(...)` was set but the caller used an
+  entity reader or a fixed aggregate (`Count`/`Sum`/…) instead of
+  `Scan` / `ScanStrict`
+- `PagedIncompatibleWithModify` — **only `paged` returns this** (`Count`
+  ignores Modify while `All` runs it). Other `QueryError` methods carry the
+  member so exhaustive switches / the `AllOwned` pin stay one set; they do
+  not produce it.
+- `JoinWithGroupBy` — `joinEdge`+`GroupBy` without `Aggregate` on `Scan` /
+  entity readers (config-time refuse lifted for the Aggregate+Scan report)
+
+`Count` / `CountBy` / `AggregateBy` **ignore** `Modify` (fixed SELECT); use
+`ScanInt` / `Scan` when the projection must change. `IDs` runs Modify then
+re-pins the PK column. `Sum`/`Avg`/… and `Explain` do run Modify.
 
 `Update.Save` / `SaveOne` also answer `ModifyRemovedPredicates` /
 `ModifyFailed` when `Update.Modify` shrinks WHERE or fails. BulkUpdate is
-unchanged. Exhaustive switches need the new arms (or an `else`).
+unchanged. An exhaustive `switch` over `QueryError` (or `Update.Save`'s
+set) must add the new arms, or an `else =>` — same compile-break rule as
+§13.8.
 
 ### 13.8 Two new error members, for servers that cannot answer a comparison (unreleased)
 
@@ -504,9 +536,18 @@ DDL as before. Two cases see a difference:
   same `infos` slice (it need not be migrated by the same call to *exist* — the
   DDL only needs its `.table_name` and `.pk`).
 
-`tableFromTypeInfo` (the `pub` helper that takes one table and no graph) keeps
-its historical derived shape — it has no `infos` to resolve against, and it is
-not on the migration path.
+**Opt-in refuse.** When every edge target is expected in the same `infos` slice
+and a silent omit would be a deploy bug, set
+`MigrateOptions.reject_cross_graph_edges = true`. The planner still emits the
+warning (same names), then returns `error.CrossGraphEdge` and executes nothing
+for that entity — dry_run and the real run share the check. Default stays
+`false` so multi-database / chunked migrations keep working. The legacy
+`createAllTables` helper does not take `MigrateOptions` and stays warn-only.
+
+`tableFromTypeInfo` (the `pub` helper that takes one table and no graph) used to
+emit the same short-name/`"id"` guess; **unreleased** it keeps the FK **column**
+and omits the constraint — same safe half as a cross-graph edge. Prefer
+`tableFromTypeInfoCrossRef` (or `migrateSchema`) when you need the real key.
 
 ### 13.10 `error.MigrationStatementRejected`, and the savepoint around each planned statement
 
@@ -542,3 +583,33 @@ opt-in, and a rebuild has to recreate every index and foreign key that the drop
 takes with it — a data-destructive path this layer should not enter silently.
 The refusal is named instead, and the schema can be migrated on a server that
 supports the operation.
+
+### 13.11a `entql.parseOrder` refuses bad names and trailing junk (unreleased)
+
+`parseOrder("age DESC, created_at ASC")` still works. What changed:
+
+- A column outside `[A-Za-z_][A-Za-z0-9_]*` answers `error.InvalidIdentifier`
+  (`sql_ident.validateIdent`, Z28) instead of being handed to `quoteIdent`.
+- Anything after the column that is not a single `ASC` / `DESC` answers
+  `error.UnexpectedToken` — `age DESC drop` used to sort DESC and drop the
+  rest. Callers feeding a user-supplied order string should handle both
+  members (or keep an `else =>`).
+
+### 13.11b `outbox.requeueStale` can answer `error.RowsAffectedUnknown` (unreleased)
+
+An exhaustive switch over `requeueStale`'s error set needs an arm for
+`RowsAffectedUnknown` (or an `else =>`). In-tree drivers always know the
+UPDATE count; the member is for a driver that cannot, so a sweeper does not
+read "reclaimed 0" when the driver made no claim.
+
+### 13.11 SQLite `Tx.rollback` no longer swallows a failed `ROLLBACK` (unreleased)
+
+MySQL and PostgreSQL already propagated a failed `ROLLBACK`. SQLite used to
+`catch {}`, mark `.rolled_back`, and unlock — so a caller that checked the
+error (or relied on `withTx` / `retryTx` / `outbox.claim`'s `errdefer`) could
+believe the transaction was gone while the connection was still inside it.
+`rollback()` now returns the driver error, and savepoint/tx `deinit` warn on a
+failed undo instead of staying silent. A healthy connection almost never hits
+this; the change matters when the handle is already broken mid-transaction.
+Prefer `crud_helpers.withTx` (it already warns) over a hand-rolled
+`errdefer tx.rollback() catch {}`.

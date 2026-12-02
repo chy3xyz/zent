@@ -71,10 +71,7 @@ pub fn main() !void {
         var qm = client.adv_order.Query();
         defer qm.deinit();
         var rows = try qm.All();
-        defer {
-            for (rows.items) |*r| zent.codegen.deinitEntity(infos, infos[0], r, allocator);
-            rows.deinit();
-        }
+        defer client.adv_order.deinitRows(&rows);
         const masked = try zent.codegen.toMaskedJson(allocator, infos, infos[0], &rows.items[0]);
         defer allocator.free(masked);
         std.debug.print("masked: {s}\n", .{masked});

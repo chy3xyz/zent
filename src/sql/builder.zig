@@ -1273,6 +1273,55 @@ pub const Join = struct {
     }
 };
 
+fn joinHasOn(j: Join) bool {
+    return j.on_columns != null or j.on != null or j.on_qualified.len > 0;
+}
+
+fn writeUpdateSetColumn(b: *Builder, column: []const u8) !void {
+    // MySQL multi-table UPDATE allows `SET o.status = …`. PostgreSQL rejects
+    // a qualified SET target (`SET target columns cannot be qualified with
+    // the relation name`); SQLite's UPDATE…FROM rejects it too (`near "."`).
+    // Strip the qualifier on those two; bare names stay unchanged.
+    switch (b.dialect.kind()) {
+        .sqlite, .postgres => {
+            if (std.mem.lastIndexOfScalar(u8, column, '.')) |dot| {
+                try b.ident(column[dot + 1 ..]);
+                return;
+            }
+        },
+        else => {},
+    }
+    try b.qualifiedIdent(column);
+}
+
+/// Emit a JOIN's ON clause body (no `ON` keyword) for folding into UPDATE…FROM
+/// WHERE on PostgreSQL/SQLite.
+fn appendJoinOn(b: *Builder, j: Join) !void {
+    var first = true;
+    if (j.on_columns) |pair| {
+        if (pair.left_qualifier) |q| {
+            try writeQualifiedColumn(b, q, pair.left);
+        } else {
+            try b.qualifiedIdent(pair.left);
+        }
+        try b.writeString(" = ");
+        if (pair.right_qualifier) |q| {
+            try writeQualifiedColumn(b, q, pair.right);
+        } else {
+            try b.qualifiedIdent(pair.right);
+        }
+        first = false;
+    } else if (j.on) |pred| {
+        try pred.appendTo(b);
+        first = false;
+    }
+    for (j.on_qualified) |qp| {
+        if (!first) try b.writeString(" AND ");
+        first = false;
+        try appendQualifiedPred(b, qp.pred, qp.qualifier);
+    }
+}
+
 // ------------------------------------------------------------------
 // SELECT
 // ------------------------------------------------------------------
@@ -1396,6 +1445,13 @@ pub const Selector = struct {
     pub fn addColumn(s: *Selector, col: ColumnRef) !*Selector {
         try s.columns.append(col);
         return s;
+    }
+
+    /// Append a raw expression under `alias` (ent `AppendSelectAs`). Prefer
+    /// this inside `Query.Modify` when the extra column should land in the
+    /// entity's `select_values` bag and be read with `selectValue(&e, alias)`.
+    pub fn appendSelectAs(s: *Selector, expr: []const u8, alias: []const u8) !*Selector {
+        return s.addColumn(SelectExpr(expr, alias));
     }
 
     /// Replace the SELECT list (ent `Selector.Select(...)`). Used by
@@ -1573,7 +1629,9 @@ pub const Selector = struct {
             try s.b.writeString(" GROUP BY ");
             for (s.group_cols.items, 0..) |col, i| {
                 if (i > 0) try s.b.writeString(", ");
-                try s.b.ident(col);
+                // Dotted names from Modify (`customer.id`) must split into
+                // `"customer"."id"`, not one identifier `"customer.id"`.
+                try s.b.qualifiedIdent(col);
             }
         }
         if (s.having_pred) |pred| {
@@ -1905,8 +1963,18 @@ pub fn appendSetValue(b: *Builder, sv: UpdateSetValue) !void {
 pub const UpdateBuilder = struct {
     b: Builder,
     table: []const u8,
+    /// Optional alias for the target table (`UPDATE t AS "o" …`). Needed when
+    /// a multi-table UPDATE qualifies SET/WHERE columns against the target.
+    alias: ?[]const u8 = null,
+    /// Extra tables for a multi-table UPDATE. MySQL renders them as
+    /// `UPDATE t JOIN … SET …`; PostgreSQL/SQLite render `UPDATE t SET … FROM …`
+    /// and fold each JOIN's ON into WHERE (SQL-standard UPDATE…FROM).
+    joins: std.array_list.Managed(Join),
     sets: std.array_list.Managed(UpdateSet),
     wheres: std.array_list.Managed(Predicate),
+    /// Predicates qualified at render time — multi-table UPDATE twin of
+    /// `Selector.qualified_preds` (joined-neighbour soft-delete / tenant).
+    qualified_wheres: std.array_list.Managed(QualPred),
 
     /// Cannot fail: a failed preallocation is swallowed by `Builder.init`
     /// (see there). Use `initCapacity` when the failure must reach the
@@ -1915,8 +1983,10 @@ pub const UpdateBuilder = struct {
         return .{
             .b = Builder.init(allocator, dialect),
             .table = table,
+            .joins = std.array_list.Managed(Join).init(allocator),
             .sets = std.array_list.Managed(UpdateSet).init(allocator),
             .wheres = std.array_list.Managed(Predicate).init(allocator),
+            .qualified_wheres = std.array_list.Managed(QualPred).init(allocator),
         };
     }
 
@@ -1928,8 +1998,10 @@ pub const UpdateBuilder = struct {
         return .{
             .b = try Builder.initCapacity(allocator, 256, 8, dialect),
             .table = table,
+            .joins = std.array_list.Managed(Join).init(allocator),
             .sets = std.array_list.Managed(UpdateSet).init(allocator),
             .wheres = std.array_list.Managed(Predicate).init(allocator),
+            .qualified_wheres = std.array_list.Managed(QualPred).init(allocator),
         };
     }
 
@@ -1945,8 +2017,25 @@ pub const UpdateBuilder = struct {
             }
         }
         u.b.deinit();
+        u.joins.deinit();
         u.sets.deinit();
         u.wheres.deinit();
+        u.qualified_wheres.deinit();
+    }
+
+    /// Alias the target table (`UPDATE "order" AS "o"`). No-op on the SQL when
+    /// left unset; required for multi-table UPDATEs that qualify columns.
+    pub fn as(u: *UpdateBuilder, alias: []const u8) *UpdateBuilder {
+        u.alias = alias;
+        return u;
+    }
+
+    /// Add a joined table for a multi-table UPDATE. Prefer calling from
+    /// `Update.Modify` after the fluent SET/WHERE are assembled. See
+    /// `writeStatement` for the MySQL JOIN vs PostgreSQL/SQLite FROM split.
+    pub fn join(u: *UpdateBuilder, j: Join) !*UpdateBuilder {
+        try u.joins.append(j);
+        return u;
     }
 
     pub fn set(u: *UpdateBuilder, column: []const u8, value: Value) !*UpdateBuilder {
@@ -1999,23 +2088,86 @@ pub const UpdateBuilder = struct {
         return u;
     }
 
+    /// WHERE predicate whose bare columns qualify at render time — the
+    /// multi-table UPDATE counterpart of `Selector.whereQualified`. Used by
+    /// `zent.scope.appendToUpdate` for a joined neighbour's soft-delete /
+    /// privacy / interceptor contract.
+    pub fn whereQualified(u: *UpdateBuilder, pred: Predicate, qualifier: ?[]const u8) !*UpdateBuilder {
+        try u.qualified_wheres.append(.{ .pred = pred, .qualifier = qualifier });
+        return u;
+    }
+
     /// Shared body of `query` / `takeQuery` — see `Selector.writeStatement`.
+    ///
+    /// Multi-table shape (when `joins` is non-empty):
+    /// - **MySQL**: `UPDATE t [AS a] JOIN … ON … SET … WHERE …`
+    /// - **PostgreSQL / SQLite**: `UPDATE t [AS a] SET … FROM other [AS o], …
+    ///   WHERE <join ONs> AND <wheres>` (SQLite needs 3.33+)
     fn writeStatement(u: *UpdateBuilder) !void {
+        const mysql_join = u.b.dialect.kind() == .mysql;
+
         try u.b.writeString("UPDATE ");
         try u.b.ident(u.table);
+        if (u.alias) |a| {
+            // SQLite rejects `UPDATE t "a"` (near alias); `AS` is required there
+            // and accepted on PostgreSQL/MySQL, so emit it on every dialect.
+            try u.b.writeString(" AS ");
+            try u.b.ident(a);
+        }
+
+        if (mysql_join) {
+            for (u.joins.items) |j| {
+                try u.b.writeByte(' ');
+                try j.appendTo(&u.b);
+            }
+        }
+
         try u.b.writeString(" SET ");
         for (u.sets.items, 0..) |s, i| {
             if (i > 0) try u.b.writeString(", ");
-            try u.b.ident(s.column);
+            // Dotted names (`o.status`): MySQL keeps the qualifier; PG/SQLite
+            // strip it (see `writeUpdateSetColumn`).
+            try writeUpdateSetColumn(&u.b, s.column);
             try u.b.writeString(" = ");
             try appendSetValue(&u.b, s.set_value);
         }
-        if (u.wheres.items.len > 0) {
-            try u.b.writeString(" WHERE ");
-            for (u.wheres.items, 0..) |pred, i| {
-                if (i > 0) try u.b.writeString(" AND ");
-                try pred.appendTo(&u.b);
+
+        if (!mysql_join and u.joins.items.len > 0) {
+            try u.b.writeString(" FROM ");
+            for (u.joins.items, 0..) |j, i| {
+                if (i > 0) try u.b.writeString(", ");
+                try j.table.appendTo(&u.b);
             }
+        }
+
+        const fold_ons = !mysql_join and u.joins.items.len > 0;
+        var on_count: usize = 0;
+        if (fold_ons) {
+            for (u.joins.items) |j| {
+                if (joinHasOn(j)) on_count += 1;
+            }
+        }
+        if (u.wheres.items.len == 0 and u.qualified_wheres.items.len == 0 and on_count == 0) return;
+
+        try u.b.writeString(" WHERE ");
+        var first = true;
+        if (fold_ons) {
+            for (u.joins.items) |j| {
+                if (!joinHasOn(j)) continue;
+                if (!first) try u.b.writeString(" AND ");
+                first = false;
+                try appendJoinOn(&u.b, j);
+            }
+        }
+        for (u.wheres.items) |pred| {
+            if (!first) try u.b.writeString(" AND ");
+            first = false;
+            try pred.appendTo(&u.b);
+        }
+        for (u.qualified_wheres.items) |qp| {
+            if (!first) try u.b.writeString(" AND ");
+            first = false;
+            try appendQualifiedPred(&u.b, qp.pred, qp.qualifier);
         }
     }
 
@@ -2462,6 +2614,23 @@ test "Selector.setColumns replaces the SELECT list" {
     defer q.deinit();
     try std.testing.expectEqualStrings(
         "SELECT \"status\", COUNT(*) AS \"n\" FROM \"users\" GROUP BY \"status\"",
+        q.sql,
+    );
+}
+
+test "Selector.groupBy splits dotted qualifiers" {
+    const allocator = std.testing.allocator;
+    var s = try Select(allocator, .sqlite, &.{
+        .{ .table = "customer", .name = "id" },
+        SelectExpr("COUNT(o.id)", "n"),
+    });
+    defer s.deinit();
+    _ = s.from(Table("customer"));
+    _ = try s.groupBy(&.{"customer.id"});
+    const q = try s.takeQuery();
+    defer q.deinit();
+    try std.testing.expectEqualStrings(
+        "SELECT \"customer\".\"id\", COUNT(o.id) AS \"n\" FROM \"customer\" GROUP BY \"customer\".\"id\"",
         q.sql,
     );
 }
@@ -3284,4 +3453,89 @@ test "qualified WHERE predicates render with their qualifier" {
         pgq.sql,
     );
     try std.testing.expectEqual(@as(usize, 1), pgq.args.len);
+}
+
+test "UpdateBuilder.join renders UPDATE…FROM on SQLite/PostgreSQL and JOIN on MySQL" {
+    const allocator = std.testing.allocator;
+    const join_spec = Join{
+        .kind = .inner,
+        .table = .{ .name = "customer", .alias = "c" },
+        .on_columns = .{
+            .left = "buyer_id",
+            .left_qualifier = "o",
+            .right = "id",
+            .right_qualifier = "c",
+        },
+    };
+
+    {
+        var u = Update(allocator, Dialect.sqlite, "orders");
+        defer u.deinit();
+        _ = u.as("o");
+        _ = try u.join(join_spec);
+        _ = try u.set("o.status", .{ .string = "done" });
+        _ = try u.where(EQ("c.name", .{ .string = "alice" }));
+        const q = try u.query();
+        try std.testing.expectEqualStrings(
+            "UPDATE \"orders\" AS \"o\" SET \"status\" = ? FROM \"customer\" \"c\" WHERE \"o\".\"buyer_id\" = \"c\".\"id\" AND \"c\".\"name\" = ?",
+            q.sql,
+        );
+        try std.testing.expectEqual(@as(usize, 2), q.args.len);
+    }
+
+    {
+        var u = Update(allocator, Dialect.postgres, "orders");
+        defer u.deinit();
+        _ = u.as("o");
+        _ = try u.join(join_spec);
+        _ = try u.set("o.status", .{ .string = "done" });
+        _ = try u.where(EQ("c.name", .{ .string = "alice" }));
+        const q = try u.query();
+        try std.testing.expectEqualStrings(
+            "UPDATE \"orders\" AS \"o\" SET \"status\" = $1 FROM \"customer\" \"c\" WHERE \"o\".\"buyer_id\" = \"c\".\"id\" AND \"c\".\"name\" = $2",
+            q.sql,
+        );
+    }
+
+    {
+        var u = Update(allocator, Dialect.mysql, "orders");
+        defer u.deinit();
+        _ = u.as("o");
+        _ = try u.join(join_spec);
+        _ = try u.set("o.status", .{ .string = "done" });
+        _ = try u.where(EQ("c.name", .{ .string = "alice" }));
+        const q = try u.query();
+        try std.testing.expectEqualStrings(
+            "UPDATE `orders` AS `o` INNER JOIN `customer` `c` ON `o`.`buyer_id` = `c`.`id` SET `o`.`status` = ? WHERE `c`.`name` = ?",
+            q.sql,
+        );
+    }
+
+    // Single-table path stays byte-identical (no alias, no joins).
+    {
+        var u = Update(allocator, Dialect.sqlite, "orders");
+        defer u.deinit();
+        _ = try u.set("status", .{ .string = "done" });
+        _ = try u.where(EQ("id", .{ .int = 1 }));
+        const q = try u.query();
+        try std.testing.expectEqualStrings(
+            "UPDATE \"orders\" SET \"status\" = ? WHERE \"id\" = ?",
+            q.sql,
+        );
+    }
+
+    // whereQualified appends after plain wheres / folded ONs.
+    {
+        var u = Update(allocator, Dialect.sqlite, "orders");
+        defer u.deinit();
+        _ = u.as("o");
+        _ = try u.join(join_spec);
+        _ = try u.set("o.status", .{ .string = "done" });
+        _ = try u.whereQualified(IsNull("deleted_at"), "c");
+        const q = try u.query();
+        try std.testing.expectEqualStrings(
+            "UPDATE \"orders\" AS \"o\" SET \"status\" = ? FROM \"customer\" \"c\" WHERE \"o\".\"buyer_id\" = \"c\".\"id\" AND \"c\".\"deleted_at\" IS NULL",
+            q.sql,
+        );
+    }
 }

@@ -23,10 +23,11 @@ pub const SQLiteDriver = struct {
     mutex: RecursiveMutex = .{},
     /// When true, `getInt`/`getFloat` parse a TEXT-affinity column's value
     /// exactly instead of letting the C API coerce it — `"12.34"` answers null
-    /// for `getInt` rather than `12`. Off by default, which is the historical
-    /// behaviour; see `OpenOptions.strict_numeric_text` for the whole contract
-    /// and for how it is used on a decimal column read into an integer DTO.
-    strict_numeric_text: bool = false,
+    /// for `getInt` rather than `12`. **On by default** (matches PG/MySQL);
+    /// opt out with `OpenOptions.strict_numeric_text = false`. See that option
+    /// for the whole contract and for how it is used on a decimal column read
+    /// into an integer DTO.
+    strict_numeric_text: bool = true,
 
     /// How `open` / `openWithOptions` configure the connection they hand back.
     pub const OpenOptions = struct {
@@ -46,21 +47,14 @@ pub const SQLiteDriver = struct {
         /// Parse a TEXT-affinity column's value exactly instead of letting
         /// SQLite's C API coerce it to a number.
         ///
-        /// **Defaults to false: the historical behaviour, unchanged.**
-        /// `sqlite3_column_int64` over the TEXT value `"12.34"` answers `12` with
-        /// no error — in strict and lenient scans alike. PostgreSQL and MySQL
-        /// parse the text and answer null on a non-number, which the scan layer
-        /// turns into `error.TypeMismatch` (strict) or the field's default
-        /// (lenient); SQLite alone truncated. Since `field.Decimal` is TEXT on
-        /// SQLite (and `field.String` is TEXT everywhere), an i64 DTO field over
-        /// a decimal column silently lost the fraction on SQLite only.
-        ///
-        /// With this on, `getInt`/`getFloat` read such a column as text and parse
-        /// it exactly; a value that is not a number in full answers null, and the
-        /// scan layer already knows what to do with a null — the same thing it
-        /// does on the other two dialects. It is opt-in rather than the default
-        /// because an exact parse turns reads that succeed today into errors, and
-        /// that is a decision for the consumer whose data it is.
+        /// **Defaults to true** so SQLite matches PostgreSQL and MySQL: a TEXT
+        /// value `"12.34"` answers null for `getInt` (scan → `TypeMismatch` /
+        /// field default) rather than the truncated `12` `sqlite3_column_int64`
+        /// would return with no error. Since `field.Decimal` is TEXT on SQLite,
+        /// an i64 DTO field over a decimal column no longer silently loses the
+        /// fraction. Opt out with `false` only when a consumer needs the
+        /// historical coercion (and document why — nothing downstream can see
+        /// the difference).
         ///
         /// What decides is the **declared type** having SQLite's TEXT affinity
         /// (`TEXT`, `CLOB`, `VARCHAR`, `CHAR`, case-insensitively — the same rule
@@ -70,11 +64,10 @@ pub const SQLiteDriver = struct {
         /// result column that is an expression (`SELECT amount + 0`) carries no
         /// declared type and keeps the coercing read.
         ///
-        /// Migration path for "DECIMAL column, i64 DTO field": turn this on and
-        /// the read fails loudly on that column instead of truncating, which is
-        /// the signal to give the DTO field the text (or f64) type the column
-        /// actually holds.
-        strict_numeric_text: bool = false,
+        /// Migration path for "DECIMAL column, i64 DTO field": leave the default
+        /// on and the read fails loudly — the signal to give the DTO field the
+        /// text (or f64) type the column actually holds.
+        strict_numeric_text: bool = true,
     };
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !SQLiteDriver {
@@ -562,9 +555,13 @@ pub const SQLiteDriver = struct {
         };
     }
 
-    /// Prepare `sql` (and bind `args`) without ever stepping it: SQLite
-    /// resolves tables and columns in `sqlite3_prepare_v2`, so this is where a
-    /// broken statement is found — and no statement is executed either way.
+    /// Prepare `sql` without ever binding or stepping it: SQLite resolves
+    /// tables and columns in `sqlite3_prepare_v2`, so this is where a broken
+    /// statement is found — and nothing is executed either way. `args` is used
+    /// only for the parameter-count check (same shape as MySQL/`PQprepare`:
+    /// prepare-and-discard, no bind). A previous `bindArgs(…) catch {}` that
+    /// still answered `.ok` on `SqliteBindFailed` is what this deliberately
+    /// does not restore — a silent bind failure made a check look green.
     ///
     /// Not logged, unlike the exec path: a statement that fails to prepare is
     /// the expected outcome of a check, not a fault (the same reason the
@@ -590,13 +587,14 @@ pub const SQLiteDriver = struct {
 
         // SQLite does not insist that every parameter is bound and ignores
         // bindings past the last one, so the count is compared here — where a
-        // mismatch is still attributable to the caller.
+        // mismatch is still attributable to the caller. Binding itself is left
+        // to `exec`/`query` (fail-loud via `bindArgs`); the check only asks
+        // whether the statement prepares and takes `args.len` slots.
         const n_params: usize = @intCast(c.sqlite3_bind_parameter_count(prepared));
         if (n_params != args.len) {
             out.* = .{ .kind = .param_mismatch, .param_count = n_params };
             return;
         }
-        bindArgs(prepared, args) catch {};
         out.* = .{ .kind = .ok, .param_count = n_params };
     }
 
@@ -698,7 +696,10 @@ const SQLiteSavepoint = struct {
     }
 
     fn deinit(self: *SQLiteSavepoint) void {
-        self.rollback() catch {};
+        // Same stance as MySQL/PostgreSQL: a stuck savepoint must not be silent.
+        self.rollback() catch |err| {
+            zent_log.warn("sqlite savepoint deinit: rollback failed ({s})", .{@errorName(err)});
+        };
         self.driver.allocator.free(self.name);
         self.driver.allocator.destroy(self);
     }
@@ -717,8 +718,10 @@ const SQLiteTx = struct {
 
     fn rollback(self: *SQLiteTx) !void {
         if (self.state != .active) return;
-        // Best-effort; ignore failure (driver may have already closed).
-        _ = self.driver.execInner(null, "ROLLBACK", &.{}) catch {};
+        // Propagate like MySQL/PostgreSQL. Marking `.rolled_back` / unlocking
+        // after a swallowed failure left callers thinking the transaction was
+        // gone while the connection was still inside it.
+        _ = try self.driver.execInner(null, "ROLLBACK", &.{});
         self.state = .rolled_back;
         self.driver.mutex.unlock();
     }
@@ -726,7 +729,15 @@ const SQLiteTx = struct {
     fn deinit(self: *SQLiteTx) void {
         if (self.state == .active) {
             zent_log.warn("sqlite tx deinit without commit/rollback; rolling back", .{});
-            _ = self.driver.execInner(null, "ROLLBACK", &.{}) catch {};
+            if (self.driver.execInner(null, "ROLLBACK", &.{})) |_| {
+                self.state = .rolled_back;
+            } else |err| {
+                zent_log.warn("sqlite tx deinit: rollback failed ({s})", .{@errorName(err)});
+            }
+            // Unlock either way: holding the driver mutex across destroy would
+            // deadlock the next borrower. A failed ROLLBACK is the warn above
+            // (MySQL keeps `in_tx` so the pool drops the conn; SQLite has no
+            // equivalent flag, so the warn is the signal).
             self.driver.mutex.unlock();
         }
         self.driver.allocator.destroy(self);
@@ -1304,21 +1315,14 @@ test "SQLite statements that take no parameters still run with no bindings" {
     try std.testing.expectEqual(@as(i64, 1), count.next().?.getInt(0).?);
 }
 
-test "SQLite: a TEXT numeric value coerces silently in getInt — pinned contract" {
+test "SQLite: opt-out keeps the historical TEXT→int coercion" {
     const allocator = std.testing.allocator;
-    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    // Default is strict (null on "12.34"); this pins the opt-out that restores
+    // sqlite3_column_int64's silent truncate — for consumers that still need it.
+    var drv = try SQLiteDriver.openWithOptions(allocator, ":memory:", .{ .strict_numeric_text = false });
     defer drv.close();
     const d = drv.asDriver();
 
-    // `field.Decimal` maps to TEXT on SQLite (it does on PG/MySQL too, but
-    // those parse the text and answer null on a non-integer, which the scan
-    // layer turns into TypeMismatch or a lenient default). SQLite's C API
-    // coerces instead: getInt over the TEXT value "12.34" answers 12 with no
-    // error, in strict *and* lenient scans alike. This is documented
-    // behaviour (BEST_PRACTICES, "Raw driver / DTO scanning"), not a bug to
-    // "fix" casually — changing it to a precise parse would turn currently
-    // succeeding reads into errors across consumers. Pin it so a change is a
-    // deliberate, reviewable decision.
     _ = try d.exec("CREATE TABLE t (amount TEXT)", &.{});
     _ = try d.exec("INSERT INTO t (amount) VALUES ('12.34')", &.{});
     var rows = try d.query("SELECT amount FROM t", &.{});
@@ -1327,14 +1331,12 @@ test "SQLite: a TEXT numeric value coerces silently in getInt — pinned contrac
     try std.testing.expect(rows.next() == null);
 }
 
-test "SQLite: strict_numeric_text parses a TEXT-affinity column instead of coercing it" {
+test "SQLite: default open parses a TEXT-affinity column instead of coercing it" {
     const allocator = std.testing.allocator;
 
-    // The same table on the same value, opened with the switch on. The default
-    // mode's answer (12) is pinned by the test above and must not move; this is
-    // the opt-in that turns the read into the answer the other two dialects
-    // give — null, which the scan layer knows how to handle.
-    var drv = try SQLiteDriver.openWithOptions(allocator, ":memory:", .{ .strict_numeric_text = true });
+    // Default open() is strict: same answer PG/MySQL give — null on a
+    // non-integer text value, which the scan layer already handles.
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
     defer drv.close();
     const d = drv.asDriver();
 
@@ -1689,6 +1691,35 @@ test "SQLite: the statements whose count sqlite3_changes does not report" {
     }) |sql| {
         try std.testing.expect(!SQLiteDriver.writesWithoutReportingChanges(sql));
     }
+}
+
+test "SQLite: prepareCheck prepares and counts, never binds" {
+    // Pins the prepare-and-discard contract against a regression that re-
+    // introduced `bindArgs` (and especially `bindArgs(…) catch {}` answering
+    // `.ok` on a bind failure). MySQL/`PQprepare` likewise prepare without
+    // binding; the count is what `args` is for.
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    _ = try drv.exec("CREATE TABLE chk_prep (id INTEGER PRIMARY KEY, name TEXT)", &.{});
+
+    var ok_report: driver.CheckReport = .{};
+    defer ok_report.deinit(allocator);
+    try drv.prepareCheck(allocator, "SELECT name FROM chk_prep WHERE id = ?", &.{.{ .int = 1 }}, &ok_report);
+    try std.testing.expectEqual(driver.CheckReport.Kind.ok, ok_report.kind);
+    try std.testing.expectEqual(@as(?usize, 1), ok_report.param_count);
+
+    var mismatch: driver.CheckReport = .{};
+    defer mismatch.deinit(allocator);
+    try drv.prepareCheck(allocator, "SELECT name FROM chk_prep WHERE id = ?", &.{}, &mismatch);
+    try std.testing.expectEqual(driver.CheckReport.Kind.param_mismatch, mismatch.kind);
+    try std.testing.expectEqual(@as(?usize, 1), mismatch.param_count);
+
+    var failed: driver.CheckReport = .{};
+    defer failed.deinit(allocator);
+    try drv.prepareCheck(allocator, "SELECT name FROM chk_prep_absent", &.{}, &failed);
+    try std.testing.expectEqual(driver.CheckReport.Kind.prepare_failed, failed.kind);
+    try std.testing.expect(failed.message != null);
 }
 
 test "SQLite: every way of opening a connection enforces foreign keys" {

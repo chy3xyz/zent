@@ -145,6 +145,12 @@ pub const ExistingColumn = struct {
     /// `information_schema.columns.data_type` replaces with `user-defined` /
     /// `array`. See `columnTypesAgree`.
     udt_name: []const u8 = "",
+    /// MySQL's `CHARACTER_MAXIMUM_LENGTH` — the width of a `VARCHAR`/`CHAR`
+    /// column. null on PostgreSQL/SQLite and on MySQL non-string types (and
+    /// when the catalog stub does not answer the trailing column). Used by
+    /// `checkSchema`'s `.column_size` drift; type comparison still strips
+    /// parenthesized lengths from `sql_type`.
+    char_max_length: ?i64 = null,
     not_null: bool,
     pk: bool,
 };
@@ -280,7 +286,10 @@ pub fn getExistingColumns(allocator: std.mem.Allocator, driver_drv: sql_driver.D
     else if (is_postgres)
         try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default, udt_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema()")
     else if (is_mysql)
-        try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()")
+        // `character_maximum_length` is trailing so older three-column stubs
+        // still answer name/type/nullable at 0/1/2; a missing trailing column
+        // reads as null (`char_max_length` stays unset) rather than an error.
+        try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default, character_maximum_length FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()")
     else
         return error.UnsupportedDialect;
     defer allocator.free(sql_text);
@@ -303,6 +312,9 @@ pub fn getExistingColumns(allocator: std.mem.Allocator, driver_drv: sql_driver.D
         else
             std.ascii.eqlIgnoreCase(row.getText(2) orelse "YES", "NO");
         const pk = is_sqlite and (row.getInt(5) orelse 0) != 0;
+        // MySQL only: index 4 is `character_maximum_length` (integer). A stub
+        // or driver that does not answer it leaves the field null.
+        const char_max_length: ?i64 = if (is_mysql) row.getInt(4) else null;
 
         const owned_name = try allocator.dupe(u8, name);
         errdefer allocator.free(owned_name);
@@ -318,6 +330,7 @@ pub fn getExistingColumns(allocator: std.mem.Allocator, driver_drv: sql_driver.D
             .name = owned_name,
             .sql_type = owned_type,
             .udt_name = owned_udt,
+            .char_max_length = char_max_length,
             .not_null = not_null,
             .pk = pk,
         });

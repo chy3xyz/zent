@@ -102,10 +102,10 @@ pub fn scanRowWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row
             errdefer freeScannedFields(T, allocator, &value, scanned);
             var col_idx: usize = 0;
             inline for (s.field_names, s.field_types) |field_name, field_type| {
-                if (comptime std.mem.eql(u8, field_name, "edges")) {
-                    @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), .{});
-                } else if (comptime std.mem.eql(u8, field_name, "json_arena")) {
+                if (comptime std.mem.eql(u8, field_name, "json_arena")) {
                     @field(value, field_name) = json_arena;
+                } else if (comptime isSyntheticField(field_name)) {
+                    @field(value, field_name) = .{};
                 } else {
                     @field(value, field_name) = try scanColumn(field_type, allocator, row, col_idx, json_arena);
                     col_idx += 1;
@@ -140,6 +140,10 @@ pub fn zeroInit(comptime T: type) T {
     inline for (ei.field_names, ei.field_types) |fname, ftype| {
         if (comptime ftype == std.json.Value) {
             @field(value, fname) = .null;
+        } else if (comptime isSyntheticField(fname) and !std.mem.eql(u8, fname, "json_arena")) {
+            // `edges` / `select_values`: empty default. Do not `zeroes` a
+            // slice field — that yields a null pointer with len 0.
+            @field(value, fname) = .{};
         } else {
             @field(value, fname) = std.mem.zeroes(ftype);
         }
@@ -228,10 +232,10 @@ pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, r
             errdefer freeScannedFields(T, allocator, &value, scanned);
             var col_idx: usize = 0;
             inline for (s.field_names, s.field_types) |field_name, field_type| {
-                if (comptime std.mem.eql(u8, field_name, "edges")) {
-                    @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), .{});
-                } else if (comptime std.mem.eql(u8, field_name, "json_arena")) {
+                if (comptime std.mem.eql(u8, field_name, "json_arena")) {
                     @field(value, field_name) = json_arena;
+                } else if (comptime isSyntheticField(field_name)) {
+                    @field(value, field_name) = .{};
                 } else {
                     if (row.isNull(col_idx)) {
                         @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));
@@ -260,22 +264,21 @@ pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, r
 }
 
 /// Number of result-set columns a positional scan of `T` consumes: the struct
-/// fields minus the two synthetic ones (`edges`, `json_arena`).
+/// fields minus the synthetic ones (`edges`, `json_arena`, `select_values`).
 fn dataFieldCount(comptime s: std.lang.Type.Struct) usize {
     var n: usize = 0;
-    for (s.field_names) |fname| {
-        if (std.mem.eql(u8, fname, "edges")) continue;
-        if (std.mem.eql(u8, fname, "json_arena")) continue;
+    inline for (s.field_names) |fname| {
+        if (comptime isSyntheticField(fname)) continue;
         n += 1;
     }
     return n;
 }
 
-/// `edges` and `json_arena` are injected by codegen rather than read from a
-/// column, so they are not part of a positional scan and own nothing that
-/// `freeDtoValue` releases.
-fn isSyntheticField(comptime name: []const u8) bool {
-    return std.mem.eql(u8, name, "edges") or std.mem.eql(u8, name, "json_arena");
+/// `edges`, `json_arena` and `select_values` are injected by codegen rather
+/// than read from a column, so they are not part of a positional scan and own
+/// nothing that `freeDtoValue` releases.
+pub fn isSyntheticField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "edges") or std.mem.eql(u8, name, "json_arena") or std.mem.eql(u8, name, "select_values");
 }
 
 /// Release the fields a scan has already produced when a later one fails.
@@ -452,7 +455,7 @@ fn scanRowNamedImpl(
     const field_count = comptime info.@"struct".field_names.len;
     var col_indices: [field_count]?usize = undefined;
     inline for (info.@"struct".field_names, 0..) |field_name, fi| {
-        if (comptime std.mem.eql(u8, field_name, "edges") or std.mem.eql(u8, field_name, "json_arena")) {
+        if (comptime isSyntheticField(field_name)) {
             col_indices[fi] = null;
         } else {
             const lookup = mappedColumn(columns, field_name) orelse field_name;
@@ -461,10 +464,10 @@ fn scanRowNamedImpl(
     }
 
     inline for (info.@"struct".field_names, info.@"struct".field_types, 0..) |field_name, field_type, fi| {
-        if (comptime std.mem.eql(u8, field_name, "edges")) {
-            @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), .{});
-        } else if (comptime std.mem.eql(u8, field_name, "json_arena")) {
+        if (comptime std.mem.eql(u8, field_name, "json_arena")) {
             @field(value, field_name) = json_arena;
+        } else if (comptime isSyntheticField(field_name)) {
+            @field(value, field_name) = .{};
         } else {
             if (col_indices[fi]) |idx| {
                 if (row.isNull(idx)) {
@@ -577,10 +580,10 @@ fn scanRowInnerNoAlloc(comptime T: type, row: Row, comptime offset: usize) !T {
     var value: T = undefined;
     var col_idx: usize = offset;
     inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, field_type| {
-        if (comptime std.mem.eql(u8, field_name, "edges")) {
-            @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), .{});
-        } else if (comptime std.mem.eql(u8, field_name, "json_arena")) {
+        if (comptime std.mem.eql(u8, field_name, "json_arena")) {
             @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), null);
+        } else if (comptime isSyntheticField(field_name)) {
+            @field(value, field_name) = .{};
         } else {
             @field(value, field_name) = try scanColumnNoAlloc(field_type, row, col_idx);
             col_idx += 1;
@@ -605,10 +608,10 @@ fn scanRowInner(comptime T: type, allocator: std.mem.Allocator, row: Row, compti
             errdefer freeScannedFields(T, allocator, &value, scanned);
             var col_idx: usize = offset;
             inline for (s.field_names, s.field_types) |field_name, field_type| {
-                if (comptime std.mem.eql(u8, field_name, "edges")) {
-                    @field(value, field_name) = @as(@TypeOf(@field(value, field_name)), .{});
-                } else if (comptime std.mem.eql(u8, field_name, "json_arena")) {
+                if (comptime std.mem.eql(u8, field_name, "json_arena")) {
                     @field(value, field_name) = json_arena;
+                } else if (comptime isSyntheticField(field_name)) {
+                    @field(value, field_name) = .{};
                 } else {
                     @field(value, field_name) = try scanColumn(field_type, allocator, row, col_idx, json_arena);
                     col_idx += 1;

@@ -345,10 +345,12 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         }
 
         /// ent `Update.Modify`: mutate the assembled `*sql.UpdateBuilder`
-        /// (extra `setExpr` / `setSubquery`, extra WHERE). Runs after privacy /
-        /// interceptor / audit columns are applied. Shrinking `wheres` →
-        /// `error.ModifyRemovedPredicates`. Multi-table `UPDATE … JOIN/FROM`
-        /// stays raw `driver.exec`.
+        /// (extra `setExpr` / `setSubquery`, extra WHERE, multi-table
+        /// `as`/`join`). Runs after privacy / interceptor / audit columns are
+        /// applied. Shrinking `wheres` → `error.ModifyRemovedPredicates`.
+        /// Multi-table UPDATEs use `b.as(…)` + `b.join(…)` (MySQL JOIN /
+        /// PostgreSQL·SQLite FROM); exotic shapes still go through
+        /// `driver.exec`.
         pub fn Modify(self: *Self, ctx: ?*anyopaque, modify_fn: UpdateModifyFn) *Self {
             self.modify_ctx = ctx;
             self.modify_fn = modify_fn;
@@ -358,13 +360,15 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         fn applyModify(self: *Self, builder: *sql.UpdateBuilder) error{ OutOfMemory, ModifyRemovedPredicates, ModifyFailed }!void {
             const f = self.modify_fn orelse return;
             const where_len = builder.wheres.items.len;
+            const qual_len = builder.qualified_wheres.items.len;
             f(self.modify_ctx, builder) catch |err| {
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.ModifyFailed,
                 };
             };
-            if (builder.wheres.items.len < where_len) return error.ModifyRemovedPredicates;
+            if (builder.wheres.items.len < where_len or builder.qualified_wheres.items.len < qual_len)
+                return error.ModifyRemovedPredicates;
         }
 
         /// Set a per-query timeout in milliseconds. The deadline is computed
@@ -1402,9 +1406,25 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
         pub fn init(allocator: std.mem.Allocator, driver: sql_driver.Driver, hooks: []const Hook, privacy_ctx: ?privacy.PrivacyContext) Self {
             // The swallowing constructor, not its fallible twin: this signature
             // cannot fail — `client.<entity>.BulkUpdate()` calls it without
-            // `try`. `sql.BulkUpdateBuilder.initCapacity` is the shape a
-            // fallible caller (or a sweep) needs.
+            // `try`. Prefer `initCapacity` / `client.<entity>.TryBulkUpdate()`
+            // when the failure must reach the caller (or a sweep).
             var b = sql.BulkUpdateBuilder.init(allocator, driver.dialect(), info.table_name);
+            b.id_column = pkColumn(info);
+            return .{
+                .allocator = allocator,
+                .driver = driver,
+                .hooks = hooks,
+                .privacy_ctx = privacy_ctx,
+                .b = b,
+                .owned_strings = std.array_list.Managed([]const u8).init(allocator),
+            };
+        }
+
+        /// Fallible twin of `init`: reports the builder preallocation failure
+        /// instead of swallowing it. `client.<entity>.TryBulkUpdate()` is the
+        /// generated entry; keep `BulkUpdate()` for callers that cannot `try`.
+        pub fn initCapacity(allocator: std.mem.Allocator, driver: sql_driver.Driver, hooks: []const Hook, privacy_ctx: ?privacy.PrivacyContext) !Self {
+            var b = try sql.BulkUpdateBuilder.initCapacity(allocator, driver.dialect(), info.table_name);
             b.id_column = pkColumn(info);
             return .{
                 .allocator = allocator,
@@ -2010,6 +2030,27 @@ test "BulkUpdate builder basic" {
     try std.testing.expectEqual(@as(i64, 2), u.b.rows.items[1].id);
     try std.testing.expectEqual(@as(usize, 2), u.b.rows.items[0].sets.items.len);
     try std.testing.expectEqual(@as(usize, 1), u.b.rows.items[1].sets.items.len);
+}
+
+test "BulkUpdateBuilder.initCapacity is the fallible twin of init" {
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+
+    const User = schema("BuCapUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const info = comptime fromSchema(User);
+    const BulkUpd = BulkUpdateBuilder(info);
+
+    var driver = try @import("../sql/sqlite.zig").SQLiteDriver.open(std.testing.allocator, ":memory:");
+    defer driver.close();
+    var u = try BulkUpd.initCapacity(std.testing.allocator, driver.asDriver(), &.{}, null);
+    defer u.deinit();
+    _ = try u.Row(9);
+    _ = try u.setFieldValue("age", @as(i64, 40));
+    try std.testing.expectEqual(@as(usize, 1), u.b.rows.items.len);
+    try std.testing.expectEqual(@as(i64, 9), u.b.rows.items[0].id);
 }
 
 test "BulkDelete builder basic" {
@@ -3853,4 +3894,236 @@ test "Update.Modify setExpr UPPER and refuses shrinking wheres" {
         }
     }.strip);
     try std.testing.expectError(error.ModifyRemovedPredicates, u_strip.Save());
+}
+
+test "Update.Modify join UPDATE…FROM sets status from neighbour" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const deinitEntity = @import("entity.zig").deinitEntity;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Customer = Schema("UpdJoinCustomer", .{ .fields = &.{field.String("name")} });
+    const Order = Schema("UpdJoinOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.String("status") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    const customer_info = comptime fromSchema(Customer);
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var alice_b = try root.upd_join_customer.Create();
+    defer alice_b.deinit();
+    _ = try alice_b.setFieldValue("name", "alice");
+    var alice = try alice_b.Save();
+    defer deinitEntity(infos, customer_info, &alice, allocator);
+
+    var bob_b = try root.upd_join_customer.Create();
+    defer bob_b.deinit();
+    _ = try bob_b.setFieldValue("name", "bob");
+    var bob = try bob_b.Save();
+    defer deinitEntity(infos, customer_info, &bob, allocator);
+
+    var alice_oid: i64 = 0;
+    var bob_oid: i64 = 0;
+    {
+        var b = try root.upd_join_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", alice.id);
+        _ = try b.setFieldValue("status", "open");
+        var row = try b.Save();
+        alice_oid = row.id;
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+    {
+        var b = try root.upd_join_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", bob.id);
+        _ = try b.setFieldValue("status", "open");
+        var row = try b.Save();
+        bob_oid = row.id;
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+
+    // Mark alice's orders done via UPDATE…FROM neighbour filter (SQLite).
+    var u = root.upd_join_order.Update();
+    defer u.deinit();
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+            _ = b.as("o");
+            _ = try b.join(.{
+                .kind = .inner,
+                .table = .{ .name = "upd_join_customer", .alias = "c" },
+                .on_columns = .{
+                    .left = "buyer_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+            });
+            _ = try b.set("o.status", .{ .string = "done" });
+            _ = try b.where(sql.EQ("c.name", .{ .string = "alice" }));
+        }
+    }.modify);
+    try std.testing.expectEqual(@as(usize, 1), try u.Save());
+
+    {
+        var q = root.upd_join_order.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("id", .{ .int = alice_oid })});
+        var row = try q.Only();
+        defer deinitEntity(infos, order_info, &row, allocator);
+        try std.testing.expectEqualStrings("done", row.status);
+    }
+    {
+        var q = root.upd_join_order.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("id", .{ .int = bob_oid })});
+        var row = try q.Only();
+        defer deinitEntity(infos, order_info, &row, allocator);
+        try std.testing.expectEqualStrings("open", row.status);
+    }
+}
+
+test "Update.Modify join + scope.appendUpdateForClient skips soft-deleted neighbour" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const deinitEntity = @import("entity.zig").deinitEntity;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const scope_mod = @import("scope.zig");
+
+    const Customer = Schema("UpdScopeCustomer", .{
+        .fields = &.{field.String("name")},
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const Order = Schema("UpdScopeOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.String("status") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    const customer_info = comptime fromSchema(Customer);
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var cust_b = try root.upd_scope_customer.Create();
+    defer cust_b.deinit();
+    _ = try cust_b.setFieldValue("name", "alice");
+    var cust = try cust_b.Save();
+    defer deinitEntity(infos, customer_info, &cust, allocator);
+
+    var oid: i64 = 0;
+    {
+        var b = try root.upd_scope_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("status", "open");
+        var row = try b.Save();
+        oid = row.id;
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+    {
+        var d = root.upd_scope_customer.Delete();
+        defer d.deinit();
+        _ = try d.Where(sql.EQ("id", .{ .int = cust.id }));
+        _ = try d.Exec();
+    }
+
+    // Without neighbour scope the soft-deleted customer still joins.
+    {
+        var u = root.upd_scope_order.Update();
+        defer u.deinit();
+        _ = u.Modify(null, struct {
+            fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                _ = b.as("o");
+                _ = try b.join(.{
+                    .kind = .inner,
+                    .table = .{ .name = "upd_scope_customer", .alias = "c" },
+                    .on_columns = .{
+                        .left = "buyer_id",
+                        .left_qualifier = "o",
+                        .right = "id",
+                        .right_qualifier = "c",
+                    },
+                });
+                _ = try b.set("o.status", .{ .string = "leaked" });
+            }
+        }.modify);
+        try std.testing.expectEqual(@as(usize, 1), try u.Save());
+    }
+    {
+        var q = root.upd_scope_order.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("id", .{ .int = oid })});
+        var row = try q.Only();
+        defer deinitEntity(infos, order_info, &row, allocator);
+        try std.testing.expectEqualStrings("leaked", row.status);
+        // Reset for the scoped half.
+        var u = root.upd_scope_order.Update();
+        defer u.deinit();
+        _ = try u.setFieldValue("status", "open");
+        _ = try u.Where(.{sql.EQ("id", .{ .int = oid })});
+        _ = try u.Save();
+    }
+
+    // Opt-in scope on the joined customer drops the soft-deleted row.
+    {
+        const Ctx = struct { client: @TypeOf(root.upd_scope_customer) };
+        var ctx = Ctx{ .client = root.upd_scope_customer };
+        var u = root.upd_scope_order.Update();
+        defer u.deinit();
+        _ = u.Modify(&ctx, struct {
+            fn modify(ptr: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                const mod_ctx: *Ctx = @ptrCast(@alignCast(ptr.?));
+                _ = b.as("o");
+                _ = try b.join(.{
+                    .kind = .inner,
+                    .table = .{ .name = "upd_scope_customer", .alias = "c" },
+                    .on_columns = .{
+                        .left = "buyer_id",
+                        .left_qualifier = "o",
+                        .right = "id",
+                        .right_qualifier = "c",
+                    },
+                });
+                try scope_mod.appendUpdateForClient(infos, "upd_scope_customer", &mod_ctx.client, b, .{
+                    .alias = "c",
+                    .op = .update,
+                });
+                _ = try b.set("o.status", .{ .string = "done" });
+            }
+        }.modify);
+        try std.testing.expectEqual(@as(usize, 0), try u.Save());
+    }
+    {
+        var q = root.upd_scope_order.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("id", .{ .int = oid })});
+        var row = try q.Only();
+        defer deinitEntity(infos, order_info, &row, allocator);
+        try std.testing.expectEqualStrings("open", row.status);
+    }
 }

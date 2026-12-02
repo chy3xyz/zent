@@ -19,6 +19,9 @@ pub const version = @import("version.zig").version;
 /// Read-contract fragments for raw SQL: `zent.scope.forTable` /
 /// `forClient` render the same soft-delete → privacy → interceptor scope the
 /// fluent builders apply, for a statement you write yourself.
+/// `appendToSelector` / `appendForClient` are the opt-in twin for a table
+/// joined inside `Query.Modify`; `appendToUpdate` / `appendUpdateForClient`
+/// cover `Update.Modify` joins (default Modify stays unscoped, same as ent).
 pub const scope = @import("codegen/scope.zig");
 pub const sql_sqlite = @import("sql/sqlite.zig");
 pub const sql_postgres = @import("sql/postgres.zig");
@@ -62,6 +65,11 @@ pub const codegen = struct {
     pub const graph = @import("codegen/graph.zig");
     pub const entity = @import("codegen/entity.zig").Entity;
     pub const deinitEntity = @import("codegen/entity.zig").deinitEntity;
+    pub const SelectValues = @import("codegen/entity.zig").SelectValues;
+    /// ent `entity.Value(alias)` — read a dynamically selected column from
+    /// the entity's `select_values` bag (filled by All/First after Modify
+    /// `appendSelectAs`).
+    pub const selectValue = @import("codegen/entity.zig").selectValue;
     pub const ManagedEntity = @import("codegen/entity.zig").ManagedEntity;
     pub const managedEntity = @import("codegen/entity.zig").managedEntity;
     pub const dupeEntityTo = @import("codegen/entity.zig").dupeEntityTo;

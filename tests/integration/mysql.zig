@@ -4,6 +4,9 @@
 //! without a password (common Homebrew MariaDB default).
 //! Set MYSQL_DSN parts to override:
 //!   MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB
+//!   MYSQL_SSL_MODE — `disabled` | `preferred` (default) | `required` | `verify_ca`
+//!   (Homebrew `mariadb-connector-c` against a plain compose MariaDB often needs
+//!   `disabled`; CI's Ubuntu connector is fine with the default `preferred`.)
 
 const std = @import("std");
 const zent = @import("zent");
@@ -46,9 +49,18 @@ fn dsn() !Dsn {
     };
 }
 
+fn sslModeFromEnv() MySQLDriver.SslMode {
+    const raw = std.process.Environ.getPosix(std.testing.environ, "MYSQL_SSL_MODE") orelse return .preferred;
+    if (std.ascii.eqlIgnoreCase(raw, "disabled")) return .disabled;
+    if (std.ascii.eqlIgnoreCase(raw, "preferred")) return .preferred;
+    if (std.ascii.eqlIgnoreCase(raw, "required")) return .required;
+    if (std.ascii.eqlIgnoreCase(raw, "verify_ca")) return .verify_ca;
+    return .preferred;
+}
+
 fn connect(allocator: std.mem.Allocator) !MySQLDriver {
     const d = try dsn();
-    return MySQLDriver.connect(allocator, d.host, d.port, d.user, d.pass, d.db);
+    return MySQLDriver.connectOpts(allocator, d.host, d.port, d.user, d.pass, d.db, sslModeFromEnv());
 }
 
 fn connectSsl(allocator: std.mem.Allocator, cfg: MySQLDriver.SslConfig) !MySQLDriver {
@@ -464,14 +476,17 @@ test "MySQL: prepared statement cache" {
     var drv = connect(allocator) catch |err| return skipIfNoServer(err);
     defer drv.close();
 
-    // Enable prepared-statement cache.
-    drv.cache = zent.sql_cache.PreparedCache(16, *c_mysql.MYSQL_STMT){};
-
+    // Setup without a cache: `exec` with `?` also prepares through the cache
+    // when one is attached, so enabling it before INSERT left `misses == 2`
+    // after the first SELECT (INSERT miss + SELECT miss) and the assertions
+    // below, which pin the SELECT-only hit path, failed.
     _ = try drv.exec("DROP TABLE IF EXISTS zent_cache_test", &.{});
     _ = try drv.exec("CREATE TABLE zent_cache_test (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(255))", &.{});
     defer _ = drv.exec("DROP TABLE IF EXISTS zent_cache_test", &.{}) catch {};
 
     _ = try drv.exec("INSERT INTO zent_cache_test (val) VALUES (?)", &.{.{ .string = "hello_cache" }});
+
+    drv.cache = zent.sql_cache.PreparedCache(16, *c_mysql.MYSQL_STMT){};
 
     // First query — populates cache (must finish before the second take, or
     // the statement stays checked out and the second call prepares a twin).
@@ -3457,6 +3472,7 @@ test "MySQL: StorageKey maps field names to distinct column names" {
             if (std.mem.eql(u8, col, "login_count")) found_mapped = true;
             try testing.expect(!std.mem.eql(u8, col, "loginCount"));
         }
+        if (rows.nextError()) |err| return err;
         try testing.expect(found_mapped);
     }
 
@@ -4508,6 +4524,51 @@ test "MySQL: checkSchema reports a present M2M junction table whose shape is wro
     }
 }
 
+test "MySQL: checkSchema reports a VARCHAR width disagreement as column_size" {
+    // Type comparison strips lengths, so a VarChar(120) schema over an existing
+    // VARCHAR(255) used to stay green. `.column_size` is the report; it does
+    // not break reads, and migrateSchema does not auto-MODIFY.
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    _ = try drv.exec("DROP TABLE IF EXISTS zent_colsize_probe", &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS zent_colsize_probe", &.{}) catch {};
+    // INTEGER (not BIGINT): the schema's default `id` is `.int` → MySQL
+    // `INTEGER`, and a hand-built BIGINT would also report `.type_mismatch`.
+    _ = try drv.exec(
+        "CREATE TABLE zent_colsize_probe (id INTEGER NOT NULL PRIMARY KEY AUTO_INCREMENT, bio VARCHAR(255) NOT NULL)",
+        &.{},
+    );
+
+    const ZentColSizeProbe = schema("ZentColSizeProbe", .{
+        .table_name = "zent_colsize_probe",
+        .fields = &.{field.String("bio").VarChar(120)},
+    });
+    const infos = comptime buildGraph(&.{ZentColSizeProbe}).types;
+
+    const drifts = try migrate.checkSchema(allocator, drv.asDriver(), infos);
+    defer migrate.freeSchemaDrift(allocator, drifts);
+    try testing.expectEqual(@as(usize, 1), drifts.len);
+    try testing.expectEqual(migrate.SchemaDrift.Kind.column_size, drifts[0].kind);
+    try testing.expectEqualStrings("bio", drifts[0].column);
+    try testing.expectEqual(@as(i64, 120), drifts[0].schema_size);
+    try testing.expectEqual(@as(i64, 255), drifts[0].db_size);
+    try testing.expect(!drifts[0].breaksReads());
+    try migrate.assertSchema(allocator, drv.asDriver(), infos, .read_breaking_only);
+    try testing.expectError(error.SchemaDrift, migrate.assertSchema(allocator, drv.asDriver(), infos, .any));
+
+    // Matching widths stay silent.
+    _ = try drv.exec("DROP TABLE zent_colsize_probe", &.{});
+    _ = try drv.exec(
+        "CREATE TABLE zent_colsize_probe (id INTEGER NOT NULL PRIMARY KEY AUTO_INCREMENT, bio VARCHAR(120) NOT NULL)",
+        &.{},
+    );
+    const agreeing = try migrate.checkSchema(allocator, drv.asDriver(), infos);
+    defer migrate.freeSchemaDrift(allocator, agreeing);
+    try testing.expectEqual(@as(usize, 0), agreeing.len);
+}
+
 test "MySQL: getExistingIndexes reads the key columns in order" {
     const allocator = testing.allocator;
     var drv = connect(allocator) catch |err| return skipIfNoServer(err);
@@ -4920,4 +4981,157 @@ test "MySQL: an eager-loaded target is projected in field order, not table order
         try testing.expectEqual(@as(i64, 5), t.qty);
         try testing.expectEqual(@as(i64, 1), t.app_id);
     }
+}
+
+test "MySQL: Modify GroupBy Aggregate ScanStrict report DTO" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const Order = schema("MyModOrder", .{
+        .fields = &.{ field.String("status"), field.Int("amount") },
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    defer _ = drv.exec("DROP TABLE IF EXISTS my_mod_order", &.{}) catch {};
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    inline for (.{ .{ "paid", @as(i64, 10) }, .{ "paid", @as(i64, 5) }, .{ "open", @as(i64, 100) } }) |spec| {
+        var b = try client.my_mod_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("amount", spec[1]);
+        var row = try b.Save();
+        defer client.my_mod_order.deinitRow(&row);
+    }
+
+    const Report = struct {
+        status: []const u8 = "",
+        total: i64 = 0,
+    };
+    var q = client.my_mod_order.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{zent.codegen.AggExpr.sum("amount", "total")});
+    var rows = try q.ScanStrict(Report);
+    defer client.my_mod_order.deinitScanRows(Report, &rows);
+    try testing.expectEqual(@as(usize, 2), rows.items.len);
+    var paid: ?i64 = null;
+    var open: ?i64 = null;
+    for (rows.items) |r| {
+        if (std.mem.eql(u8, r.status, "paid")) paid = r.total;
+        if (std.mem.eql(u8, r.status, "open")) open = r.total;
+    }
+    try testing.expectEqual(@as(i64, 15), paid.?);
+    try testing.expectEqual(@as(i64, 100), open.?);
+}
+
+test "MySQL: Modify appendSelectAs + selectValue" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const User = schema("MyValUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    defer _ = drv.exec("DROP TABLE IF EXISTS my_val_user", &.{}) catch {};
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    {
+        var b = try client.my_val_user.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        _ = try b.setFieldValue("age", @as(i64, 30));
+        var row = try b.Save();
+        defer client.my_val_user.deinitRow(&row);
+    }
+
+    var q = client.my_val_user.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *zent.sql.Selector) anyerror!void {
+            _ = try s.appendSelectAs("LENGTH(name)", "name_length");
+        }
+    }.modify);
+    const maybe = try q.First();
+    try testing.expect(maybe != null);
+    var row = maybe.?;
+    defer client.my_val_user.deinitRow(&row);
+    const v = try client.my_val_user.selectValue(&row, "name_length");
+    try testing.expectEqual(@as(i64, 5), v.int);
+    try testing.expectError(error.ValueNotSelected, client.my_val_user.selectValue(&row, "missing"));
+}
+
+test "MySQL: Update.Modify as+join multi-table SET" {
+    // Pins the MySQL-only JOIN…SET shape (PG/SQLite use FROM). Same callback
+    // surface as the other dialects; the renderer keeps `o.status` qualified.
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const Customer = schema("MyUpdCustomer", .{
+        .fields = &.{field.String("name")},
+    });
+    const Order = schema("MyUpdOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.String("status"), field.Int("amount") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    defer {
+        _ = drv.exec("DROP TABLE IF EXISTS my_upd_order", &.{}) catch {};
+        _ = drv.exec("DROP TABLE IF EXISTS my_upd_customer", &.{}) catch {};
+    }
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+
+    var cust = blk: {
+        var b = try client.my_upd_customer.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "acme");
+        break :blk try b.Save();
+    };
+    defer client.my_upd_customer.deinitRow(&cust);
+
+    {
+        var b = try client.my_upd_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("status", "open");
+        _ = try b.setFieldValue("amount", @as(i64, 10));
+        var row = try b.Save();
+        defer client.my_upd_order.deinitRow(&row);
+    }
+
+    var u = client.my_upd_order.Update();
+    defer u.deinit();
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *zent.sql.UpdateBuilder) anyerror!void {
+            _ = b.as("o");
+            _ = try b.join(.{
+                .kind = .inner,
+                .table = .{ .name = "my_upd_customer", .alias = "c" },
+                .on_columns = .{
+                    .left = "buyer_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+            });
+            _ = try b.set("o.status", .{ .string = "paid" });
+            _ = try b.where(zent.sql.EQ("c.name", .{ .string = "acme" }));
+        }
+    }.modify);
+    const n = try u.Save();
+    try testing.expectEqual(@as(usize, 1), n);
+
+    var q = client.my_upd_order.Query();
+    defer q.deinit();
+    var row = (try q.First()).?;
+    defer client.my_upd_order.deinitRow(&row);
+    try testing.expectEqualStrings("paid", row.status);
 }

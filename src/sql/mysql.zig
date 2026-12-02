@@ -67,6 +67,81 @@ fn requireOpt(name: []const u8, rc: c_int) !void {
     }
 }
 
+/// Apply `SslConfig` to an initialized (not yet connected) handle.
+///
+/// Pulled out of `connectOptsSslSocket` so the preferred/disabled verify-off
+/// contract can be pinned without a server (Connector/C 3.4's auth plugin
+/// force-SSL when `tls_allow_invalid_server_cert` stays at its calloc 0 —
+/// see the block comment inside).
+fn applySslConfig(conn: *c.MYSQL, cfg: MySQLDriver.SslConfig) !void {
+    // mysql_ssl_set's parameter order is (key, cert, ca, capath, cipher).
+    const key_ptr: ?[*:0]const u8 = if (cfg.key) |v| v.ptr else null;
+    const cert_ptr: ?[*:0]const u8 = if (cfg.cert) |v| v.ptr else null;
+    const ca_ptr: ?[*:0]const u8 = if (cfg.ca) |v| v.ptr else null;
+    const capath_ptr: ?[*:0]const u8 = if (cfg.capath) |v| v.ptr else null;
+    const cipher_ptr: ?[*:0]const u8 = if (cfg.cipher) |v| v.ptr else null;
+    const has_material = cfg.ca != null or cfg.capath != null or
+        cfg.cert != null or cfg.key != null or cfg.cipher != null;
+
+    // SSL mode. Note: this mariadb-connector-c build exposes
+    // MYSQL_OPT_SSL_ENFORCE but not MYSQL_OPT_SSL_MODE; calling
+    // mysql_ssl_set implicitly enforces SSL (that combination broke
+    // plain servers like the CI mariadb container), so PREFERRED does not
+    // touch SSL at all unless the caller explicitly supplied material —
+    // those files would otherwise be silently ignored, and a caller that
+    // names a CA/cert wants TLS regardless of the fallback hint.
+    // Connector/C 3.4's auth plugin (plugins/auth/my_auth.c) does:
+    //
+    //   if (ssl_key|cert|ca|…|use_ssl|tls_fp|…|!tls_allow_invalid_server_cert)
+    //       use_ssl = 1;
+    //
+    // so a fresh handle — `extension` calloc'd with
+    // `tls_allow_invalid_server_cert == 0` — **forces SSL** even when
+    // `MYSQL_OPT_SSL_ENFORCE` was set to 0. Against a server with
+    // `have_ssl=DISABLED` (compose MariaDB, CI's plain image) that then
+    // answers `TLS/SSL error: SSL is required, but the server does not
+    // support it`. `MYSQL_OPT_SSL_VERIFY_SERVER_CERT=0` flips
+    // `tls_allow_invalid_server_cert` to 1 (the option stores the
+    // negation), which both stops the force-on and lets a plaintext
+    // fallback succeed when the server has no SSL. Homebrew 3.4.x hits
+    // this; CI's older Ubuntu `libmariadb` did not surface it the same
+    // way — keep the verify-off on preferred/disabled so both agree.
+    switch (cfg.mode) {
+        .required => {
+            _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
+            const enforce: c_uint = 1;
+            try requireOpt("ssl_enforce(required)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+        },
+        .preferred => {
+            if (has_material) {
+                _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
+            } else {
+                // No material: do not force peer verification (see block
+                // comment above). With material, mysql_ssl_set already
+                // implied TLS; leave verify at the connector default.
+                const verify: c_uint = 0;
+                checkOpt("ssl_verify(preferred)", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
+            }
+            const enforce: c_uint = 0;
+            checkOpt("ssl_enforce(preferred)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+        },
+        .disabled => {
+            // No SSL at all; any TLS material is intentionally ignored.
+            const enforce: c_uint = 0;
+            checkOpt("ssl_enforce(disabled)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+            const verify: c_uint = 0;
+            checkOpt("ssl_verify(disabled)", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
+        },
+        .verify_ca => {
+            _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
+            const enforce: c_uint = 1;
+            try requireOpt("ssl_enforce(verify_ca)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+            const verify: c_uint = 1;
+            try requireOpt("ssl_verify_server_cert", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
+        },
+    }
+}
+
 /// Map a MySQL errno to a driver.Error variant.
 pub fn errnoToError(errno: c_uint) driver.Error {
     return switch (errno) {
@@ -209,46 +284,7 @@ pub const MySQLDriver = struct {
             checkOpt("write_timeout", c.mysql_options(conn, c.MYSQL_OPT_WRITE_TIMEOUT, &default_write_timeout));
         }
 
-        // mysql_ssl_set's parameter order is (key, cert, ca, capath, cipher).
-        const key_ptr: ?[*:0]const u8 = if (cfg.key) |v| v.ptr else null;
-        const cert_ptr: ?[*:0]const u8 = if (cfg.cert) |v| v.ptr else null;
-        const ca_ptr: ?[*:0]const u8 = if (cfg.ca) |v| v.ptr else null;
-        const capath_ptr: ?[*:0]const u8 = if (cfg.capath) |v| v.ptr else null;
-        const cipher_ptr: ?[*:0]const u8 = if (cfg.cipher) |v| v.ptr else null;
-        const has_material = cfg.ca != null or cfg.capath != null or
-            cfg.cert != null or cfg.key != null or cfg.cipher != null;
-
-        // SSL mode. Note: this mariadb-connector-c build exposes
-        // MYSQL_OPT_SSL_ENFORCE but not MYSQL_OPT_SSL_MODE; calling
-        // mysql_ssl_set implicitly enforces SSL (that combination broke
-        // plain servers like the CI mariadb container), so PREFERRED does not
-        // touch SSL at all unless the caller explicitly supplied material —
-        // those files would otherwise be silently ignored, and a caller that
-        // names a CA/cert wants TLS regardless of the fallback hint.
-        switch (cfg.mode) {
-            .required => {
-                _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
-                const enforce: c_uint = 1;
-                try requireOpt("ssl_enforce(required)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
-            },
-            .preferred => {
-                if (has_material) {
-                    _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
-                }
-                const enforce: c_uint = 0;
-                checkOpt("ssl_enforce(preferred)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
-            },
-            .disabled => {
-                // No SSL at all; any TLS material is intentionally ignored.
-            },
-            .verify_ca => {
-                _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
-                const enforce: c_uint = 1;
-                try requireOpt("ssl_enforce(verify_ca)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
-                const verify: c_uint = 1;
-                try requireOpt("ssl_verify_server_cert", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
-            },
-        }
+        try applySslConfig(conn, cfg);
 
         const sock_ptr: ?[*:0]const u8 = if (unix_socket) |s| s.ptr else null;
         const ret = c.mysql_real_connect(conn, host.ptr, user.ptr, passwd.ptr, dbname.ptr, @intCast(port), sock_ptr, 0);
@@ -1020,6 +1056,9 @@ const MySQLTx = struct {
     fn deinit(ptr: *anyopaque) void {
         const self: *MySQLTx = @ptrCast(@alignCast(ptr));
         if (self.state == .active) {
+            // Same stance as SQLite/PostgreSQL: a leaked transaction must be
+            // loud even when the undo itself succeeds.
+            zent_log.warn("mysql tx deinit without commit/rollback; rolling back", .{});
             // Clear the flag only after the ROLLBACK actually succeeded. The
             // pool reads `inTransaction()` to decide whether a returned
             // connection still holds a transaction, so clearing it up front
@@ -1265,7 +1304,7 @@ pub const MySQLRows = struct {
     fn getInt(ptr: *anyopaque, index: usize) ?i64 {
         const self: *MySQLRows = @ptrCast(@alignCast(ptr));
         const text = self.textOf(index) orelse return null;
-        return std.fmt.parseInt(i64, text, 10) catch null;
+        return parseIntText(text);
     }
 
     fn getFloat(ptr: *anyopaque, index: usize) ?f64 {
@@ -1321,9 +1360,61 @@ fn prepareMySQLStmt(drv: *MySQLDriver, sql: []const u8) !*c.MYSQL_STMT {
     return stmt;
 }
 
+/// Parse a MySQL text cell as `i64`. Accepts plain integers and
+/// integer-valued DECIMAL text (`15.0000`) — `SUM`/`AVG` over INT often
+/// round-trips that way through the string bind path.
+fn parseIntText(text: []const u8) ?i64 {
+    if (std.fmt.parseInt(i64, text, 10)) |v| return v else |_| {}
+    const f = std.fmt.parseFloat(f64, text) catch return null;
+    if (f != @trunc(f)) return null;
+    if (f < @as(f64, @floatFromInt(std.math.minInt(i64))) or
+        f > @as(f64, @floatFromInt(std.math.maxInt(i64)))) return null;
+    return @intFromFloat(f);
+}
+
 // ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
+
+test "MySQL preferred/disabled SSL options clear enforce and peer-verify (no server)" {
+    // Pins the Connector/C 3.4 force-SSL fix without needing a live MariaDB:
+    // preferred (no material) and disabled must leave use_ssl/enforce at 0
+    // *and* peer-verify at 0 (so `tls_allow_invalid_server_cert` is 1 and the
+    // auth plugin does not force SSL back on). A fresh handle starts with
+    // verify effectively "on" (calloc 0 → `!allow_invalid`).
+    const conn = c.mysql_init(null) orelse return error.MySQLInitFailed;
+    defer c.mysql_close(conn);
+
+    // Baseline: before apply, enforce reads as unset/false; after preferred
+    // it must stay 0 and verify must be readable as 0.
+    try applySslConfig(conn, .{ .mode = .preferred });
+    var enforce: c.my_bool = 99;
+    var verify: c.my_bool = 99;
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
+    try std.testing.expectEqual(@as(c.my_bool, 0), enforce);
+    try std.testing.expectEqual(@as(c.my_bool, 0), verify);
+
+    const conn2 = c.mysql_init(null) orelse return error.MySQLInitFailed;
+    defer c.mysql_close(conn2);
+    try applySslConfig(conn2, .{ .mode = .disabled });
+    enforce = 99;
+    verify = 99;
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn2, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn2, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
+    try std.testing.expectEqual(@as(c.my_bool, 0), enforce);
+    try std.testing.expectEqual(@as(c.my_bool, 0), verify);
+}
+
+test "MySQL parseIntText accepts integer-valued DECIMAL text" {
+    try std.testing.expectEqual(@as(?i64, 15), parseIntText("15"));
+    try std.testing.expectEqual(@as(?i64, 15), parseIntText("15.0000"));
+    try std.testing.expectEqual(@as(?i64, -3), parseIntText("-3.0"));
+    try std.testing.expectEqual(@as(?i64, 0), parseIntText("0.000"));
+    try std.testing.expect(parseIntText("15.5") == null);
+    try std.testing.expect(parseIntText("abc") == null);
+    try std.testing.expect(parseIntText("") == null);
+}
 
 test "MySQL placeholder style" {
     var buf: [16]u8 = undefined;

@@ -321,6 +321,28 @@ pub const ColumnDef = struct {
     auto_increment: bool = false,
 };
 
+/// The character length a MySQL `VARCHAR(n)` / `CHAR(n)` column declares, or
+/// null when this dialect / type carries no comparable length (`TEXT`,
+/// integers, PostgreSQL/SQLite). Used by `checkSchema`'s `.column_size` drift;
+/// type comparison still strips parenthesized lengths via `normalizeSqlType`.
+pub fn declaredCharLength(column: ColumnDef, dialect: Dialect) ?i64 {
+    if (dialect.kind() != .mysql) return null;
+    return parseCharLength(columnSQLType(column, dialect));
+}
+
+/// Extract `n` from a `VARCHAR(n)` / `CHAR(n)` / `CHARACTER VARYING(n)`
+/// spelling. Returns null when there is no parenthesized integer length
+/// (`TEXT`, bare `varchar`, `DECIMAL(10,2)`).
+pub fn parseCharLength(sql_type: []const u8) ?i64 {
+    const open = std.mem.indexOfScalar(u8, sql_type, '(') orelse return null;
+    const close_rel = std.mem.indexOfScalar(u8, sql_type[open + 1 ..], ')') orelse return null;
+    const digits = std.mem.trim(u8, sql_type[open + 1 ..][0..close_rel], " \t");
+    // Precision,scale (`DECIMAL(10,2)`) is not a character length.
+    if (std.mem.indexOfScalar(u8, digits, ',') != null) return null;
+    if (digits.len == 0) return null;
+    return std.fmt.parseInt(i64, digits, 10) catch null;
+}
+
 pub fn columnSQLType(column: ColumnDef, dialect: Dialect) []const u8 {
     // A declared `.SqlType(s)` / `field.Other(name, s)` names the column's type
     // outright, so it is resolved first — ahead of the kind's mapping and ahead

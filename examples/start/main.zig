@@ -441,12 +441,54 @@ pub fn main() !void {
     var qh = client.user.Query();
     defer qh.deinit();
     _ = try qh.GroupBy(&.{"status"});
-    _ = qh.Having(sql.GTE("COUNT(*)", .{ .int = 2 }));
+    // Aggregate expressions in HAVING need Raw (GTE quotes the column name).
+    _ = qh.Having(sql.Raw("COUNT(*) >= 2"));
     var having = try qh.All();
     defer qh.deinitRows(&having);
     std.debug.print("Statuses with >= 2 users: {d}\n", .{having.items.len});
     for (having.items) |u| {
         std.debug.print("  status={s}\n", .{u.status});
+    }
+
+    // GroupBy + Aggregate + ScanStrict (report DTO)
+    std.debug.print("\n-- GROUP BY status Aggregate ScanStrict --\n", .{});
+    {
+        const Report = struct {
+            status: []const u8 = "",
+            n: i64 = 0,
+            ids: i64 = 0,
+        };
+        var qa = client.user.Query();
+        defer qa.deinit();
+        _ = try qa.GroupBy(&.{"status"});
+        _ = try qa.Aggregate(&.{
+            zent.codegen.AggExpr.count("n"),
+            zent.codegen.AggExpr.countDistinct("id", "ids"),
+        });
+        var rows = try qa.ScanStrict(Report);
+        defer client.user.deinitScanRows(Report, &rows);
+        for (rows.items) |r| {
+            std.debug.print("  status={s} n={d} distinct_ids={d}\n", .{ r.status, r.n, r.ids });
+        }
+    }
+
+    // Modify appendSelectAs + selectValue (ent entity.Value)
+    std.debug.print("\n-- Modify appendSelectAs selectValue --\n", .{});
+    {
+        var qv = client.user.Query();
+        defer qv.deinit();
+        _ = try qv.Where(.{sql.EQ("name", .{ .string = "Alice" })});
+        _ = qv.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                _ = try s.appendSelectAs("LENGTH(name)", "name_length");
+            }
+        }.modify);
+        var maybe = try qv.First();
+        if (maybe) |*u| {
+            defer client.user.deinitRow(u);
+            const n = try client.user.selectValue(u, "name_length");
+            std.debug.print("  Alice name_length={d}\n", .{n.int});
+        }
     }
 
     // ORDER BY EDGE COUNT

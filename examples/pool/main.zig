@@ -66,12 +66,14 @@ pub fn main() !void {
     defer b.deinit();
     _ = try b.setFieldValue("name", "Alice");
     _ = try b.setFieldValue("age", 30);
-    const alice = try b.Save();
+    var alice = try b.Save();
+    defer client.user.deinitRow(&alice);
     std.debug.print("Created user: id={d}, name={s}, age={d}\n", .{ alice.id, alice.name, alice.age });
 
     var q = client.user.Query();
     defer q.deinit();
-    const found = try q.Only();
+    var found = try q.Only();
+    defer client.user.deinitRow(&found);
     std.debug.print("Queried user: id={d}, name={s}, age={d}\n", .{ found.id, found.name, found.age });
 
     // `stats()` rather than the internal lists: it takes the mutex, and the

@@ -16,30 +16,40 @@ const sql_scan = @import("../sql/scan.zig");
 pub const ModifyFn = *const fn (?*anyopaque, *sql.Selector) anyerror!void;
 
 /// One aggregate expression for `QueryBuilder.Aggregate` (ent
-/// `Aggregate(ent.Sum(...))`). `expr` is emitted verbatim; `as` is the
-/// result alias and the `Scan` DTO field name. Never interpolate user input
-/// into `expr`.
+/// `Aggregate(ent.Sum(...))`). `as` is the result alias and the `Scan` DTO
+/// field name. Never interpolate user input into `expr`.
+///
+/// Helpers set `column` + `fn_name` (`"SUM"`, `"COUNT_DISTINCT"`, …).
+/// `applyAggregateProjection` dialect-quotes the column and concatenates
+/// so MySQL gets `` SUM(`amount`) `` and PG/SQLite get `SUM("amount")` —
+/// hardcoded `"col"` would be a string literal on MySQL (unless
+/// `ANSI_QUOTES`). Raw `AggExpr{ .expr, .as }` leave `column` null and
+/// emit `expr` verbatim. `Sum`/`Avg`/… also quote via `Dialect.quoteIdent`.
 pub const AggExpr = struct {
-    expr: []const u8,
+    expr: []const u8 = "",
     as: []const u8,
+    /// When non-null with `fn_name`, rendered as `FN(quoted_col)` at apply.
+    column: ?[]const u8 = null,
+    /// `"SUM"` / `"AVG"` / `"MIN"` / `"MAX"` / `"COUNT_DISTINCT"`.
+    fn_name: ?[]const u8 = null,
 
     pub fn count(comptime as: []const u8) AggExpr {
         return .{ .expr = "COUNT(*)", .as = as };
     }
-    /// Column is quoted like `Sum()` (`SUM("amount")`) so reserved words /
-    /// mixed-case names survive on PostgreSQL; pass a raw expression via
-    /// `AggExpr{ .expr, .as }` when you need something else.
+    pub fn countDistinct(comptime column: []const u8, comptime as: []const u8) AggExpr {
+        return .{ .as = as, .column = column, .fn_name = "COUNT_DISTINCT" };
+    }
     pub fn sum(comptime column: []const u8, comptime as: []const u8) AggExpr {
-        return .{ .expr = "SUM(\"" ++ column ++ "\")", .as = as };
+        return .{ .as = as, .column = column, .fn_name = "SUM" };
     }
     pub fn avg(comptime column: []const u8, comptime as: []const u8) AggExpr {
-        return .{ .expr = "AVG(\"" ++ column ++ "\")", .as = as };
+        return .{ .as = as, .column = column, .fn_name = "AVG" };
     }
     pub fn min(comptime column: []const u8, comptime as: []const u8) AggExpr {
-        return .{ .expr = "MIN(\"" ++ column ++ "\")", .as = as };
+        return .{ .as = as, .column = column, .fn_name = "MIN" };
     }
     pub fn max(comptime column: []const u8, comptime as: []const u8) AggExpr {
-        return .{ .expr = "MAX(\"" ++ column ++ "\")", .as = as };
+        return .{ .as = as, .column = column, .fn_name = "MAX" };
     }
 };
 
@@ -88,12 +98,89 @@ fn scanEntity(comptime info: TypeInfo, comptime T: type, allocator: std.mem.Allo
 /// cause in a schema-over-legacy-DB setup is a NULL in a column the schema
 /// declares non-optional, which is reported as exactly that rather than as a
 /// bare type mismatch.
+/// Capture result columns that are neither schema fields nor `joinEdge`
+/// projections into `entity.select_values` (ent `selectValues` / `Value`).
+fn fillSelectValues(
+    comptime info: TypeInfo,
+    alloc: std.mem.Allocator,
+    row: sql_driver.Row,
+    entity: anytype,
+    join_edges: []const JoinEdgeEntry,
+) !void {
+    if (comptime !@hasField(@TypeOf(entity.*), "select_values")) return;
+
+    var list: std.ArrayListUnmanaged(SelectValues.Entry) = .empty;
+    errdefer {
+        for (list.items) |*e| {
+            alloc.free(e.name);
+            switch (e.value) {
+                .string => |s| alloc.free(s),
+                .bytes => |b| alloc.free(b),
+                else => {},
+            }
+        }
+        list.deinit(alloc);
+    }
+
+    const n = row.columnCount();
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const name = row.columnName(i);
+        if (isSchemaResultColumn(info, name)) continue;
+        if (isJoinResultAlias(join_edges, name)) continue;
+        const name_copy = try alloc.dupe(u8, name);
+        errdefer alloc.free(name_copy);
+        const value = try readDynamicColumn(row, i, alloc);
+        errdefer switch (value) {
+            .string => |s| alloc.free(s),
+            .bytes => |b| alloc.free(b),
+            else => {},
+        };
+        try list.append(alloc, .{ .name = name_copy, .value = value });
+    }
+    if (list.items.len == 0) {
+        list.deinit(alloc);
+        return;
+    }
+    entity.select_values.entries = try list.toOwnedSlice(alloc);
+}
+
+fn isSchemaResultColumn(comptime info: TypeInfo, name: []const u8) bool {
+    inline for (info.fields) |f| {
+        if (std.mem.eql(u8, f.column_name, name)) return true;
+        if (std.mem.eql(u8, f.name, name)) return true;
+    }
+    return false;
+}
+
+fn isJoinResultAlias(join_edges: []const JoinEdgeEntry, name: []const u8) bool {
+    for (join_edges) |je| {
+        if (std.mem.eql(u8, je.pk_result_alias, name)) return true;
+        for (je.scan_map) |m| {
+            if (std.mem.eql(u8, m.column, name)) return true;
+        }
+    }
+    return false;
+}
+
+fn readDynamicColumn(row: sql_driver.Row, col: usize, allocator: std.mem.Allocator) !sql.Value {
+    // Same order as `readAggValue`: int before bool. SQLite stores booleans
+    // as 0/1 integers, so a leading `getBool` would swallow every integer
+    // column into `.bool`.
+    if (row.isNull(col)) return .null;
+    if (row.getInt(col)) |v| return .{ .int = v };
+    if (row.getFloat(col)) |v| return .{ .float = v };
+    if (try row.textDup(allocator, col)) |v| return .{ .string = v };
+    if (try row.blobDup(allocator, col)) |v| return .{ .bytes = v };
+    return error.TypeMismatch;
+}
+
 fn explainScanFailure(comptime info: TypeInfo, comptime T: type, row: sql_driver.Row) void {
     const field_names = @typeInfo(T).@"struct".field_names;
     const field_types = @typeInfo(T).@"struct".field_types;
     var col: usize = 0;
     inline for (field_names, field_types) |fname, ftype| {
-        if (comptime std.mem.eql(u8, fname, "edges") or std.mem.eql(u8, fname, "json_arena")) continue;
+        if (comptime sql_scan.isSyntheticField(fname)) continue;
         const idx = col;
         col += 1;
         if (idx >= row.columnCount()) {
@@ -120,7 +207,7 @@ fn explainScanFailure(comptime info: TypeInfo, comptime T: type, row: sql_driver
     _ = &Scratch;
     var idx2: usize = 0;
     inline for (field_names, field_types) |fname, ftype| {
-        if (comptime std.mem.eql(u8, fname, "edges") or std.mem.eql(u8, fname, "json_arena")) continue;
+        if (comptime sql_scan.isSyntheticField(fname)) continue;
         const col2 = idx2;
         idx2 += 1;
         _ = sql_scan.scanColumn(ftype, arena.allocator(), row, col2, null) catch {
@@ -178,6 +265,7 @@ const LogContext = @import("../sql/logger.zig").LogContext;
 const nowUs = @import("../sql/logger.zig").nowUs;
 const deinitEntity = @import("entity.zig").deinitEntity;
 const deinitEntityList = @import("entity.zig").deinitEntityList;
+const SelectValues = @import("entity.zig").SelectValues;
 const deinitEagerTarget = @import("entity.zig").deinitEagerTarget;
 const EntityGen = @import("entity.zig").Entity;
 const graph_step = @import("../base/step.zig");
@@ -1026,17 +1114,15 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         ///    Unknown names, like unknown `where` columns, answer
         ///    `error.UnknownField`.
         ///  - The alias defaults to the edge name (self-join-safe).
-        ///  - `GroupBy` on a joined query answers
-        ///    `error.JoinWithGroupBy` — at **configuration time**, from this
-        ///    call or from `GroupBy`, whichever creates the conflicting
-        ///    combination. The member therefore lives in these builders'
-        ///    inferred error sets, not in `QueryError`, and the read methods'
-        ///    declared sets are unchanged. It is a deliberate refusal (v1
-        ///    does no aggregation over joined columns); a later version that
-        ///    lifts it will widen `QueryError` instead.
-        ///  - `Count`/`IDs`/aggregates never assemble joins (their selectors
-        ///    are independent), so they silently ignore `joinEdge` the way
-        ///    they ignore `WithEdge`.
+        ///  - `GroupBy` / `Aggregate` may combine with `joinEdge` for a
+        ///    `Scan` report (JOIN filters/scopes the neighbour; Aggregate
+        ///    replaces the SELECT list). Entity readers refuse
+        ///    `joinEdge`+`GroupBy` without `Aggregate` with
+        ///    `error.JoinWithGroupBy` (in `QueryError`); `Aggregate` alone
+        ///    still forces `Scan` via `AggregateRequiresScan`.
+        ///  - `Count`/`IDs`/fixed aggregates never assemble joins (their
+        ///    selectors are independent), so they silently ignore `joinEdge`
+        ///    the way they ignore `WithEdge`.
         ///  - `ForUpdate` on PostgreSQL automatically scopes the lock with
         ///    `FOR UPDATE OF <source table>` (R5); SQLite/MySQL are
         ///    unchanged.
@@ -1062,12 +1148,6 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             }
             const target_info = comptime edgeTargetInfo(infos, info, edge);
             const step = comptime buildEdgeStep(edge, info, target_info);
-
-            // R8: the join and a GROUP BY never coexist in v1 — the conflict
-            // is refused where it is *created*, so it can only come from this
-            // call or from `GroupBy` (see the doc block above for why this
-            // stays out of `QueryError`).
-            if (self.group_cols.items.len > 0) return error.JoinWithGroupBy;
 
             if (opts.select) |sel| {
                 for (sel) |name| {
@@ -1179,13 +1259,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return self;
         }
 
-        /// GROUP BY the given columns. Refused with `error.JoinWithGroupBy`
-        /// while the builder carries a `joinEdge` JOIN — aggregation over a
-        /// joined statement is deliberately out of scope for v1 (R8), and the
-        /// conflict is refused where it is created: by this call, or by
-        /// `joinEdge` if the grouping came first. See `joinEdge`'s doc block.
+        /// GROUP BY the given columns. Combines with `joinEdge` for a `Scan`
+        /// report when `Aggregate` is also set; entity readers and `Scan`
+        /// without `Aggregate` refuse that shape with `JoinWithGroupBy`.
         pub fn GroupBy(self: *Self, columns: []const []const u8) !*Self {
-            if (self.join_edges.items.len > 0) return error.JoinWithGroupBy;
             for (columns) |c| {
                 try self.group_cols.append(self.allocator, columnName(info, c));
             }
@@ -1197,12 +1274,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// `GroupBy`, the SELECT list becomes the group columns plus these
         /// expressions; without, a single aggregate row. A later `Modify`
         /// that calls `setColumns` replaces this projection again.
-        /// Refused with `error.JoinWithGroupBy` while a `joinEdge` is
-        /// registered — use `Modify` for join+aggregate reports. Read with
-        /// `Scan`/`ScanStrict`, not `All` (`error.AggregateRequiresScan`).
-        /// Prefer `AggExpr.sum`/`count`/… (quoted columns) over raw strings.
+        /// Combines with `joinEdge` (JOIN + aggregate report via `Scan`).
+        /// Entity readers answer `error.AggregateRequiresScan`. Prefer
+        /// `AggExpr.sum`/`count`/… (helpers dialect-quote at apply) over raw strings.
         pub fn Aggregate(self: *Self, comptime specs: []const AggExpr) !*Self {
-            if (self.join_edges.items.len > 0) return error.JoinWithGroupBy;
             try self.aggregate_exprs.appendSlice(self.allocator, specs);
             return self;
         }
@@ -1260,9 +1335,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             }
         }
 
-        const QueryError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan };
+        const QueryError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan, PagedIncompatibleWithModify, JoinWithGroupBy };
         const BuildError = error{ OutOfMemory, BuildFailed, ModifyRemovedPredicates, ModifyFailed };
-        const ExplainError = QueryError || error{ UnsupportedDialect, JoinWithGroupBy };
+        const ExplainError = QueryError || error{UnsupportedDialect};
         /// `Sum` / `Avg` / `Max` / `Min`: the four methods that answer from a
         /// single aggregate value. A separate set rather than a member of
         /// `QueryError`, which every reader shares: adding to that one would
@@ -1294,6 +1369,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             rows: sql_driver.Rows,
             allocator: std.mem.Allocator,
             select_cols: ?[]const []const u8 = null,
+            /// Borrowed from the parent builder for `fillSelectValues`
+            /// (joinEdge projection denylist). Valid while the builder lives.
+            join_edges: []const JoinEdgeEntry = &.{},
             current: ?Entity = null,
 
             const IterSelf = @This();
@@ -1311,10 +1389,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     if (self.rows.nextError()) |e| return e;
                     return null;
                 };
-                const entity = if (self.select_cols != null)
+                var entity = if (self.select_cols != null)
                     try scanEntityNamed(info, Entity, self.allocator, row)
                 else
                     try scanEntity(info, Entity, self.allocator, row);
+                errdefer deinitEntity(infos, info, &entity, self.allocator);
+                try fillSelectValues(info, self.allocator, row, &entity, self.join_edges);
                 self.current = entity;
                 return entity;
             }
@@ -1327,7 +1407,14 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     deinitEntity(infos, info, e, self.allocator);
                     self.current = null;
                 }
+                // Drain so the driver's statement is finished before `deinit`.
+                // A mid-drain driver break is discarded here on purpose: this
+                // is a release path, not a reader — `next()` already surfaced
+                // `nextError` to the caller that stopped early, and there is
+                // no `!void` to report into. Clearing the sticky error keeps
+                // a reused handle from seeing a stale failure.
                 while (self.rows.next()) |_| {}
+                _ = self.rows.nextError();
                 self.rows.deinit();
             }
         };
@@ -1487,17 +1574,64 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// `StorageKey` differs. Does **not** materialise `joinEdge` /
         /// `WithEdge`. Owned strings: `deinitScanRows`.
         pub fn Scan(self: *Self, comptime Row: type) QueryError!std.array_list.Managed(Row) {
-            return self.scanRows(Row, false);
+            var result = std.array_list.Managed(Row).init(self.allocator);
+            errdefer deinitScanRows(Row, &result);
+            try self.scanIntoList(Row, false, &result);
+            return result;
         }
 
         /// Like `Scan`, but every DTO field must resolve to a result column —
         /// a missing alias answers `error.MissingColumn` instead of a silent
         /// default. Use for `Aggregate` / `Modify` report pages.
         pub fn ScanStrict(self: *Self, comptime Row: type) QueryError!std.array_list.Managed(Row) {
-            return self.scanRows(Row, true);
+            var result = std.array_list.Managed(Row).init(self.allocator);
+            errdefer deinitScanRows(Row, &result);
+            try self.scanIntoList(Row, true, &result);
+            return result;
         }
 
-        fn scanRows(self: *Self, comptime Row: type, comptime require_columns: bool) QueryError!std.array_list.Managed(Row) {
+        /// Arena-owned twin of `Scan`: DTO strings and the result slice live
+        /// in `arena`. Release with `arena.deinit()` only — never
+        /// `deinitScanRows` / `freeDto` (double free). Same contract as
+        /// `AllIn` / `OnlyIn`.
+        pub fn ScanIn(self: *Self, comptime Row: type, arena: *std.heap.ArenaAllocator) QueryError![]Row {
+            return self.scanSlice(Row, false, arena.allocator());
+        }
+
+        /// Arena-owned twin of `ScanStrict`.
+        pub fn ScanStrictIn(self: *Self, comptime Row: type, arena: *std.heap.ArenaAllocator) QueryError![]Row {
+            return self.scanSlice(Row, true, arena.allocator());
+        }
+
+        fn scanSlice(self: *Self, comptime Row: type, comptime require_columns: bool, alloc: std.mem.Allocator) QueryError![]Row {
+            var result = std.array_list.Managed(Row).init(alloc);
+            errdefer {
+                for (result.items) |*r| sql_scan.freeDto(Row, alloc, r);
+                result.deinit();
+            }
+            try self.scanIntoList(Row, require_columns, &result);
+            return try result.toOwnedSlice();
+        }
+
+        /// `joinEdge` + `GroupBy` without `Aggregate` has no defined projection
+        /// (entity columns + joined targets cannot GROUP BY). `Scan` with
+        /// `Aggregate` is the report path; entity readers use
+        /// `refuseAggregateOrJoinGroup`.
+        fn refuseJoinGroupWithoutAggregate(self: *const Self) QueryError!void {
+            if (self.join_edges.items.len > 0 and self.group_cols.items.len > 0 and self.aggregate_exprs.items.len == 0)
+                return error.JoinWithGroupBy;
+        }
+
+        /// Entity readers: `Aggregate` → `Scan`; `joinEdge`+`GroupBy` without
+        /// `Aggregate` → undefined SELECT/GROUP BY shape.
+        fn refuseAggregateOrJoinGroup(self: *const Self) QueryError!void {
+            if (self.aggregate_exprs.items.len > 0) return error.AggregateRequiresScan;
+            try self.refuseJoinGroupWithoutAggregate();
+        }
+
+        fn scanIntoList(self: *Self, comptime Row: type, comptime require_columns: bool, result: *std.array_list.Managed(Row)) QueryError!void {
+            try self.refuseJoinGroupWithoutAggregate();
+            const alloc = result.allocator;
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1508,16 +1642,13 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
             defer rows.deinit();
 
-            var result = std.array_list.Managed(Row).init(self.allocator);
-            errdefer deinitScanRows(Row, &result);
-
             while (rows.next()) |row| {
                 const item = if (comptime require_columns)
-                    try sql_scan.scanRowNamedRequire(Row, self.allocator, row)
+                    try sql_scan.scanRowNamedRequire(Row, alloc, row)
                 else
-                    try sql_scan.scanRowNamedLenient(Row, self.allocator, row);
+                    try sql_scan.scanRowNamedLenient(Row, alloc, row);
                 {
-                    errdefer sql_scan.freeDto(Row, self.allocator, &item);
+                    errdefer sql_scan.freeDto(Row, alloc, &item);
                     try result.append(item);
                 }
             }
@@ -1533,13 +1664,15 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     .table_name = info.table_name,
                 });
             }
-            return result;
         }
 
         /// Exactly one `Scan` row (ent `Only` semantics for DTOs): empty →
-        /// `NotFound`, two or more → `NotSingular`. Caller owns string fields
-        /// (`freeDto` / pair with a single-element `deinitScanRows` if preferred).
+        /// `NotFound`, two or more → `NotSingular`. Caps the fetch at 2 rows
+        /// (same as `Only`) so a multi-row match fails without materialising
+        /// the whole page. Caller owns string fields (`freeDto` / pair with a
+        /// single-element `deinitScanRows` if preferred).
         pub fn ScanOne(self: *Self, comptime Row: type) QueryError!Row {
+            self.limit_val = 2;
             var rows = try self.Scan(Row);
             errdefer deinitScanRows(Row, &rows);
             if (rows.items.len == 0) return error.NotFound;
@@ -1549,8 +1682,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return item;
         }
 
-        /// Exactly one `ScanStrict` row.
+        /// Exactly one `ScanStrict` row — same `Limit(2)` / `NotSingular`
+        /// contract as `ScanOne`.
         pub fn ScanOneStrict(self: *Self, comptime Row: type) QueryError!Row {
+            self.limit_val = 2;
             var rows = try self.ScanStrict(Row);
             errdefer deinitScanRows(Row, &rows);
             if (rows.items.len == 0) return error.NotFound;
@@ -1560,10 +1695,36 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return item;
         }
 
+        /// Arena-owned twin of `ScanOne` (`OnlyIn` for report DTOs). Strings
+        /// live in `arena`; release with `arena.deinit()` only — never
+        /// `freeDto` / `deinitScanRows`. Empty → `NotFound`; two or more →
+        /// `NotSingular` (the arena still owns the scanned rows either way).
+        pub fn ScanOneIn(self: *Self, comptime Row: type, arena: *std.heap.ArenaAllocator) QueryError!Row {
+            self.limit_val = 2;
+            const rows = try self.ScanIn(Row, arena);
+            if (rows.len == 0) return error.NotFound;
+            if (rows.len > 1) return error.NotSingular;
+            return rows[0];
+        }
+
+        /// Arena-owned twin of `ScanOneStrict`.
+        pub fn ScanOneStrictIn(self: *Self, comptime Row: type, arena: *std.heap.ArenaAllocator) QueryError!Row {
+            self.limit_val = 2;
+            const rows = try self.ScanStrictIn(Row, arena);
+            if (rows.len == 0) return error.NotFound;
+            if (rows.len > 1) return error.NotSingular;
+            return rows[0];
+        }
+
         /// First column of the first result row as `i64` (ent `Modify(…).Int()` /
         /// single-value aggregate). Empty → `NotFound`; a second row →
-        /// `NotSingular`. Honors `Aggregate` projection and `Modify`.
+        /// `NotSingular`. Caps the fetch at 2 rows (same as `Only` /
+        /// `ScanOne`) so a multi-row match fails without streaming the rest.
+        /// Honors `Aggregate` projection and `Modify`. Same `JoinWithGroupBy`
+        /// refuse as `Scan` when `joinEdge`+`GroupBy` has no `Aggregate`.
         pub fn ScanInt(self: *Self) QueryError!i64 {
+            try self.refuseJoinGroupWithoutAggregate();
+            self.limit_val = 2;
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1580,6 +1741,15 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (rows.next()) |_| return error.NotSingular;
             if (rows.nextError()) |e| return e;
             return v;
+        }
+
+        /// Arena-session twin of `ScanInt`. The scalar itself needs no owner;
+        /// `arena` is accepted so request handlers can keep one shape
+        /// (`AllIn` / `ScanIn` / `ScanIntIn`) without a second code path.
+        /// Same errors and `JoinWithGroupBy` refuse as `ScanInt`.
+        pub fn ScanIntIn(self: *Self, arena: *std.heap.ArenaAllocator) QueryError!i64 {
+            _ = arena;
+            return self.ScanInt();
         }
 
         /// `All`, with every byte the page owns coming from `arena`: the row
@@ -1602,7 +1772,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// `self.allocator`, which still owns the SQL text and the argument
         /// list released by `q.deinit()` below.
         fn readAll(self: *Self, alloc: std.mem.Allocator) QueryError![]Entity {
-            if (self.aggregate_exprs.items.len > 0) return error.AggregateRequiresScan;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1628,6 +1798,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 // Joined targets ride the same row; a failure here frees the
                 // entity (and any targets scanned before it) via the errdefer.
                 try self.loadJoinedEdges(alloc, row, &entity);
+                try fillSelectValues(info, alloc, row, &entity, self.join_edges.items);
                 try result.append(entity);
             }
             if (rows.nextError()) |e| return e;
@@ -1662,7 +1833,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// but the streamed scan never materialises the joined targets —
         /// they ride the row unread. Use All() for joined reads.
         pub fn Iterate(self: *Self) QueryError!QueryIterator {
-            if (self.aggregate_exprs.items.len > 0) return error.AggregateRequiresScan;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1691,6 +1862,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 .rows = rows,
                 .allocator = self.allocator,
                 .select_cols = self.select_cols,
+                .join_edges = self.join_edges.items,
             };
         }
 
@@ -1711,7 +1883,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// Shared implementation of `First` / `FirstIn`; `alloc` owns the
         /// returned entity (see `readAll`).
         fn readFirst(self: *Self, alloc: std.mem.Allocator) QueryError!?Entity {
-            if (self.aggregate_exprs.items.len > 0) return error.AggregateRequiresScan;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1733,6 +1905,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 try scanEntity(info, Entity, alloc, row);
             errdefer deinitEntity(infos, info, &entity, alloc);
             try self.loadJoinedEdges(alloc, row, &entity);
+            try fillSelectValues(info, alloc, row, &entity, self.join_edges.items);
 
             const duration_us: u64 = nowUs() - start;
             if (self.logger.onQuery) |log| {
@@ -1767,7 +1940,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// Shared implementation of `Only` / `OnlyIn`; `alloc` owns the
         /// returned entity (see `readAll`).
         fn readOnly(self: *Self, alloc: std.mem.Allocator) QueryError!Entity {
-            if (self.aggregate_exprs.items.len > 0) return error.AggregateRequiresScan;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1797,6 +1970,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // would silently drop the eager edge. First/All load joins
             // immediately for the same reason.
             try self.loadJoinedEdges(alloc, row, &entity);
+            try fillSelectValues(info, alloc, row, &entity, self.join_edges.items);
             if (rows.next()) |_| return error.NotSingular;
             if (rows.nextError()) |e| return e;
 
@@ -1826,6 +2000,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (comptime @FieldType(Entity, info.pk_field) != i64) {
                 @compileError("IDs() requires an i64 primary key; a textual key has no id to return");
             }
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1851,6 +2026,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         }
 
         pub fn Count(self: *Self) QueryError!i64 {
+            // Fixed `COUNT(*)` SELECT — does not run `Aggregate(...)` or Modify.
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1893,8 +2070,16 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// INNER scope filters rows, `total` counts the unjoined row set —
         /// build the page without a join, or count separately, when that
         /// distinction matters.
+        ///
+        /// Refuses `Modify`: `Count` ignores Modify while `All` runs it, so a
+        /// callback that adds WHERE/LIMIT would make `total` and `items`
+        /// disagree. Use `Count` + `All`/`Scan` yourself when Modify is set.
         pub fn paged(self: *Self, page: usize, page_size: usize) (QueryError || error{InvalidPageSize})!PagedResult {
             if (page_size == 0) return error.InvalidPageSize;
+            // Refuse before Count: Aggregate does not widen Count, but All
+            // would then fail mid-call with AggregateRequiresScan.
+            try self.refuseAggregateOrJoinGroup();
+            if (self.modify_fn != null) return error.PagedIncompatibleWithModify;
             const total = try self.Count();
             if (total == 0) {
                 return .{ .items = std.array_list.Managed(Entity).init(self.allocator), .total = 0 };
@@ -1937,6 +2122,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         }
 
         pub fn CountBy(self: *Self, comptime field_name: []const u8) QueryError!std.array_list.Managed(GroupCount) {
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -1982,6 +2168,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         }
 
         pub fn Exist(self: *Self) QueryError!bool {
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -2013,11 +2200,16 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// first group alone. `AggregateBy` is the grouped form.
         pub fn Sum(self: *Self, comptime field_name: []const u8) AggregateError!f64 {
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
             const col = comptime columnName(info, field_name);
-            var q = try self.buildAggregateQuery("SUM(\"" ++ col ++ "\")");
+            var qbuf: [128]u8 = undefined;
+            const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
+            var expr_buf: [160]u8 = undefined;
+            const expr = std.fmt.bufPrint(&expr_buf, "SUM({s})", .{quoted}) catch return error.BuildFailed;
+            var q = try self.buildAggregateQuery(expr);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2039,11 +2231,16 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// `error.GroupByNotSupported` on a grouped query, as `Sum`.
         pub fn Avg(self: *Self, comptime field_name: []const u8) AggregateError!f64 {
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
             const col = comptime columnName(info, field_name);
-            var q = try self.buildAggregateQuery("AVG(\"" ++ col ++ "\")");
+            var qbuf: [128]u8 = undefined;
+            const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
+            var expr_buf: [160]u8 = undefined;
+            const expr = std.fmt.bufPrint(&expr_buf, "AVG({s})", .{quoted}) catch return error.BuildFailed;
+            var q = try self.buildAggregateQuery(expr);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2064,11 +2261,16 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// MAX per group, one value returned.
         pub fn Max(self: *Self, comptime field_name: []const u8) AggregateError!sql.Value {
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
             const col = comptime columnName(info, field_name);
-            var q = try self.buildAggregateQuery("MAX(\"" ++ col ++ "\")");
+            var qbuf: [128]u8 = undefined;
+            const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
+            var expr_buf: [160]u8 = undefined;
+            const expr = std.fmt.bufPrint(&expr_buf, "MAX({s})", .{quoted}) catch return error.BuildFailed;
+            var q = try self.buildAggregateQuery(expr);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2093,11 +2295,16 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// on an empty set and `error.GroupByNotSupported` on a grouped query.
         pub fn Min(self: *Self, comptime field_name: []const u8) AggregateError!sql.Value {
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
             const col = comptime columnName(info, field_name);
-            var q = try self.buildAggregateQuery("MIN(\"" ++ col ++ "\")");
+            var qbuf: [128]u8 = undefined;
+            const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
+            var expr_buf: [160]u8 = undefined;
+            const expr = std.fmt.bufPrint(&expr_buf, "MIN({s})", .{quoted}) catch return error.BuildFailed;
+            var q = try self.buildAggregateQuery(expr);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2123,11 +2330,16 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // query, where there is one aggregate per group. `AggregateBy` is
             // the API for that.
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
             const col = comptime columnName(info, field_name);
-            var q = try self.buildAggregateQuery("COALESCE(SUM(\"" ++ col ++ "\"), 0)");
+            var qbuf: [128]u8 = undefined;
+            const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
+            var expr_buf: [180]u8 = undefined;
+            const expr = std.fmt.bufPrint(&expr_buf, "COALESCE(SUM({s}), 0)", .{quoted}) catch return error.BuildFailed;
+            var q = try self.buildAggregateQuery(expr);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2148,6 +2360,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // query, where there is one aggregate per group. `AggregateBy` is
             // the API for that.
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -2171,6 +2384,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // query, where there is one aggregate per group. `AggregateBy` is
             // the API for that.
             if (self.group_cols.items.len > 0) return error.GroupByNotSupported;
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -2195,6 +2409,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// verbatim — never interpolate user input.
         /// Caller frees the result with `freeGroupMetrics`.
         pub fn AggregateBy(self: *Self, comptime agg_expr: []const u8, comptime group_field: []const u8) QueryError!std.array_list.Managed(GroupMetric) {
+            try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             try self.injectPrivacyFilters(pol);
             try self.runInterceptors(.query);
@@ -2328,12 +2543,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// non-null `first_col` also disables join assembly: an IDs page has
         /// no place to put a joined target.
         fn buildQueryWithFirst(self: *Self, comptime column_count: usize, comptime first_col: ?[]const u8) !sql.OwnedQuery {
-            // Join assembly serves whole-entity reads only. (A joined query
-            // with a GROUP BY cannot reach this point: `joinEdge` and `GroupBy`
-            // refuse the combination when it is created — `error.JoinWithGroupBy`
-            // lives in their inferred sets, not in the read methods' `QueryError`.)
+            // Join assembly for entity reads and for Aggregate+Scan reports.
+            // When Aggregate replaces the SELECT, target columns are not
+            // projected (project_join_cols); the JOINs still run for filter/scope.
             const with_joins = comptime first_col == null;
             const joins_active = with_joins and self.join_edges.items.len > 0;
+            const project_join_cols = joins_active and self.aggregate_exprs.items.len == 0;
             const t = sql.Table(info.table_name);
             var all_cols: [column_count][]const u8 = undefined;
             inline for (info.fields[0..column_count], 0..) |f, i| all_cols[i] = f.column_name;
@@ -2401,12 +2616,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     break :blk try sql.Select(self.allocator, self.driver.dialect(), columns[0..cols.len]);
                 }
                 // R4: with a join present, outer projections carry the source
-                // table qualifier, and each joined target projects its
-                // (select-filtered) columns under `<alias>__<column>` result
-                // names — never `*`, so an ALTER TABLE that appended a column
-                // cannot shift the positional scan (Z35 / Step.to_columns).
+                // table qualifier. Target columns project under `<alias>__<column>`
+                // for entity reads; Aggregate+Scan skips them (replaced next).
                 var count: usize = cols.len;
-                for (self.join_edges.items) |je| count += je.target_columns.len;
+                if (project_join_cols) {
+                    for (self.join_edges.items) |je| count += je.target_columns.len;
+                }
                 const columns = try self.allocator.alloc(sql.ColumnRef, count);
                 joined_columns = columns;
                 var n: usize = 0;
@@ -2414,10 +2629,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     columns[n] = .{ .table = info.table_name, .name = columnName(info, cname) };
                     n += 1;
                 }
-                for (self.join_edges.items) |je| {
-                    for (je.target_columns, je.scan_map) |col, m| {
-                        columns[n] = .{ .table = je.alias, .name = col, .alias = m.column };
-                        n += 1;
+                if (project_join_cols) {
+                    for (self.join_edges.items) |je| {
+                        for (je.target_columns, je.scan_map) |col, m| {
+                            columns[n] = .{ .table = je.alias, .name = col, .alias = m.column };
+                            n += 1;
+                        }
                     }
                 }
                 break :blk try sql.Select(self.allocator, self.driver.dialect(), columns[0..n]);
@@ -2480,7 +2697,25 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 _ = try selector.where(sql.IsNull(if (joins_active) sd_col_joined else "deleted_at"));
             }
             if (self.group_cols.items.len > 0) {
-                _ = try selector.groupBy(self.group_cols.items);
+                if (joins_active) {
+                    // Unquoted `table.col` — `Selector.groupBy` runs
+                    // `qualifiedIdent` at render time (same as soft-delete's
+                    // `table.deleted_at`). Do not pass outerQualified output:
+                    // that is already quoted and would double-quote.
+                    const gcols = try self.allocator.alloc([]const u8, self.group_cols.items.len);
+                    defer self.allocator.free(gcols);
+                    const sb = &(scratch.?);
+                    for (self.group_cols.items, 0..) |gc, i| {
+                        const start = sb.buffer.items.len;
+                        try sb.writeString(info.table_name);
+                        try sb.writeByte('.');
+                        try sb.writeString(gc);
+                        gcols[i] = sb.buffer.items[start..];
+                    }
+                    _ = try selector.groupBy(gcols);
+                } else {
+                    _ = try selector.groupBy(self.group_cols.items);
+                }
             }
             if (self.having_pred) |pred| {
                 _ = selector.having(pred);
@@ -2629,24 +2864,64 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             } else if (self.for_share) {
                 _ = selector.forShare();
             }
-            try self.applyAggregateProjection(&selector);
+            // Dialect-quoted AggExpr helpers allocate into `owned_aggs`; free
+            // only after `takeQuery` has copied the SQL (ColumnRef borrows).
+            var owned_aggs: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned_aggs.items) |s| self.allocator.free(s);
+                owned_aggs.deinit(self.allocator);
+            }
+            try self.applyAggregateProjection(&selector, &owned_aggs);
             try self.applyModify(&selector);
+            // `IDs()` pins the PK projection the same way it ignores
+            // `Select(...)`: Modify may append WHERE / order, but must not
+            // replace the key column (`setColumns` would otherwise hand back
+            // a non-id first column → wrong ints / TypeMismatch).
+            if (comptime first_col) |fc| {
+                _ = selector.setColumns(&.{.{ .table = null, .name = fc, .raw = false }}) catch |err| return mapBuildError(err);
+            }
             return selector.takeQuery() catch |err| return mapBuildError(err);
         }
 
         /// When `Aggregate(...)` was called, replace the entity SELECT list
         /// with `group_cols` + aggregate expressions (ent GroupBy+Aggregate).
         /// Runs before `Modify` so a callback can still tweak the statement.
-        fn applyAggregateProjection(self: *Self, selector: *sql.Selector) BuildError!void {
+        /// Helper `AggExpr`s with `.column` are rendered through
+        /// `Dialect.quoteIdent` into `owned_aggs` (caller frees after SQL build).
+        fn applyAggregateProjection(
+            self: *Self,
+            selector: *sql.Selector,
+            owned_aggs: *std.ArrayListUnmanaged([]u8),
+        ) BuildError!void {
             if (self.aggregate_exprs.items.len == 0) return;
             const n = self.group_cols.items.len + self.aggregate_exprs.items.len;
             var cols = try std.array_list.Managed(sql.ColumnRef).initCapacity(self.allocator, n);
             defer cols.deinit();
+            const qualify = self.join_edges.items.len > 0;
             for (self.group_cols.items) |gc| {
-                cols.appendAssumeCapacity(.{ .table = null, .name = gc, .raw = false });
+                cols.appendAssumeCapacity(.{
+                    .table = if (qualify) info.table_name else null,
+                    .name = gc,
+                    .raw = false,
+                });
             }
             for (self.aggregate_exprs.items) |ae| {
-                cols.appendAssumeCapacity(sql.SelectExpr(ae.expr, ae.as));
+                if (ae.column) |col| {
+                    const fn_name = ae.fn_name orelse return error.BuildFailed;
+                    var qbuf: [128]u8 = undefined;
+                    const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
+                    const rendered = if (std.mem.eql(u8, fn_name, "COUNT_DISTINCT"))
+                        self.allocator.print("COUNT(DISTINCT {s})", .{quoted}) catch |err| return mapBuildError(err)
+                    else
+                        self.allocator.print("{s}({s})", .{ fn_name, quoted }) catch |err| return mapBuildError(err);
+                    {
+                        errdefer self.allocator.free(rendered);
+                        try owned_aggs.append(self.allocator, rendered);
+                    }
+                    cols.appendAssumeCapacity(sql.SelectExpr(rendered, ae.as));
+                } else {
+                    cols.appendAssumeCapacity(sql.SelectExpr(ae.expr, ae.as));
+                }
             }
             _ = selector.setColumns(cols.items) catch |err| return mapBuildError(err);
         }
@@ -2698,7 +2973,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             };
         }
 
-        fn buildAggregateQuery(self: *Self, comptime agg_expr: []const u8) !sql.OwnedQuery {
+        fn buildAggregateQuery(self: *Self, agg_expr: []const u8) !sql.OwnedQuery {
             const t = sql.Table(info.table_name);
             const agg_col = sql.ColumnRef{ .table = null, .name = agg_expr, .raw = true };
             var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{agg_col});
@@ -3025,9 +3300,11 @@ test "Query builder GroupBy and Having" {
     var q = UserQuery.init(std.testing.allocator, undefined, null);
     defer q.deinit();
 
-    _ = (try q.GroupBy(&.{"age"})).Having(sql.GT("COUNT(*)", .{ .int = 1 }));
+    // Aggregate expressions in HAVING must be Raw — GT quotes the column.
+    _ = (try q.GroupBy(&.{"age"})).Having(sql.Raw("COUNT(*) > 1"));
     try std.testing.expectEqual(@as(usize, 1), q.group_cols.items.len);
     try std.testing.expectEqualStrings("age", q.group_cols.items[0]);
+    try std.testing.expect(q.having_pred != null);
 }
 
 test "Count() on a grouped query answers the group count, not one group's rows" {
@@ -3099,15 +3376,59 @@ test "Query builder execution methods expose explicit driver error union" {
     const infos = &[_]TypeInfo{info};
     const UserEntity = comptime EntityGenerator(infos, info);
     const UserQuery = QueryBuilder(infos, info, UserEntity);
-    const QueryError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan };
+    const QueryError = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, InvalidCursor, BuildFailed, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan, PagedIncompatibleWithModify, JoinWithGroupBy };
 
     comptime {
-        const method_names = .{ "All", "Iterate", "First", "Only", "IDs", "Count", "Exist" };
+        const method_names = .{ "All", "Iterate", "First", "Only", "IDs", "Count", "Exist", "ScanInt" };
         for (method_names) |method_name| {
             const return_type = @typeInfo(@TypeOf(@field(UserQuery, method_name))).@"fn".return_type.?;
             if (@typeInfo(return_type).error_union.error_set != QueryError) {
                 @compileError("QueryBuilder." ++ method_name ++ " error set is not explicit");
             }
+        }
+        // Generic Scan* — pin by monomorphising with a stand-in DTO.
+        {
+            const Row = struct { n: i64 = 0 };
+            const Pin = struct {
+                fn scan(q: *UserQuery) QueryError!std.array_list.Managed(Row) {
+                    return q.Scan(Row);
+                }
+                fn scanStrict(q: *UserQuery) QueryError!std.array_list.Managed(Row) {
+                    return q.ScanStrict(Row);
+                }
+                fn scanOne(q: *UserQuery) QueryError!Row {
+                    return q.ScanOne(Row);
+                }
+                fn scanOneStrict(q: *UserQuery) QueryError!Row {
+                    return q.ScanOneStrict(Row);
+                }
+                fn scanIn(q: *UserQuery, arena: *std.heap.ArenaAllocator) QueryError![]Row {
+                    return q.ScanIn(Row, arena);
+                }
+                fn scanStrictIn(q: *UserQuery, arena: *std.heap.ArenaAllocator) QueryError![]Row {
+                    return q.ScanStrictIn(Row, arena);
+                }
+                fn scanOneIn(q: *UserQuery, arena: *std.heap.ArenaAllocator) QueryError!Row {
+                    return q.ScanOneIn(Row, arena);
+                }
+                fn scanOneStrictIn(q: *UserQuery, arena: *std.heap.ArenaAllocator) QueryError!Row {
+                    return q.ScanOneStrictIn(Row, arena);
+                }
+                fn scanIntIn(q: *UserQuery, arena: *std.heap.ArenaAllocator) QueryError!i64 {
+                    return q.ScanIntIn(arena);
+                }
+            };
+            for (.{ "scan", "scanStrict", "scanOne", "scanOneStrict", "scanIn", "scanStrictIn", "scanOneIn", "scanOneStrictIn", "scanIntIn" }) |name| {
+                const ret = @typeInfo(@TypeOf(@field(Pin, name))).@"fn".return_type.?;
+                if (@typeInfo(ret).error_union.error_set != QueryError)
+                    @compileError("QueryBuilder." ++ name ++ " error set is not QueryError");
+            }
+        }
+        {
+            const paged_ret = @typeInfo(@TypeOf(UserQuery.paged)).@"fn".return_type.?;
+            const PagedErr = QueryError || error{InvalidPageSize};
+            if (@typeInfo(paged_ret).error_union.error_set != PagedErr)
+                @compileError("QueryBuilder.paged error set is not QueryError || InvalidPageSize");
         }
     }
 
@@ -3189,7 +3510,7 @@ test "query contract tests" {
     const infos = &[_]TypeInfo{info};
     const UserEntity = comptime EntityGenerator(infos, info);
     const QB = QueryBuilder(infos, info, UserEntity);
-    const QE = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, BuildFailed, InvalidCursor, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan };
+    const QE = sql_driver.Error || error{ PrivacyDenied, NotFound, NotSingular, TypeMismatch, ColumnCountMismatch, MissingColumn, InvalidEdge, BuildFailed, InvalidCursor, UuidEdgesUnsupported, InterceptFailed, ModifyRemovedPredicates, ModifyFailed, AggregateRequiresScan, PagedIncompatibleWithModify, JoinWithGroupBy };
 
     comptime {
         // Verify all public query method error sets are explicit
@@ -3200,6 +3521,33 @@ test "query contract tests" {
         if (@typeInfo(@typeInfo(@TypeOf(QB.IDs)).@"fn".return_type.?).error_union.error_set != QE) @compileError("Query.IDs error set");
         if (@typeInfo(@typeInfo(@TypeOf(QB.Count)).@"fn".return_type.?).error_union.error_set != QE) @compileError("Query.Count error set");
         if (@typeInfo(@typeInfo(@TypeOf(QB.Exist)).@"fn".return_type.?).error_union.error_set != QE) @compileError("Query.Exist error set");
+        if (@typeInfo(@typeInfo(@TypeOf(QB.ScanInt)).@"fn".return_type.?).error_union.error_set != QE) @compileError("Query.ScanInt error set");
+        {
+            const Row = struct { n: i64 = 0 };
+            const Pin = struct {
+                fn scanIn(q: *QB, arena: *std.heap.ArenaAllocator) QE![]Row {
+                    return q.ScanIn(Row, arena);
+                }
+                fn scanStrictIn(q: *QB, arena: *std.heap.ArenaAllocator) QE![]Row {
+                    return q.ScanStrictIn(Row, arena);
+                }
+                fn scanOneIn(q: *QB, arena: *std.heap.ArenaAllocator) QE!Row {
+                    return q.ScanOneIn(Row, arena);
+                }
+                fn scanOneStrictIn(q: *QB, arena: *std.heap.ArenaAllocator) QE!Row {
+                    return q.ScanOneStrictIn(Row, arena);
+                }
+                fn scanIntIn(q: *QB, arena: *std.heap.ArenaAllocator) QE!i64 {
+                    return q.ScanIntIn(arena);
+                }
+            };
+            for (.{ "scanIn", "scanStrictIn", "scanOneIn", "scanOneStrictIn", "scanIntIn" }) |name| {
+                const ret = @typeInfo(@TypeOf(@field(Pin, name))).@"fn".return_type.?;
+                if (@typeInfo(ret).error_union.error_set != QE) @compileError("Query." ++ name ++ " error set");
+            }
+        }
+        const PagedErr = QE || error{InvalidPageSize};
+        if (@typeInfo(@typeInfo(@TypeOf(QB.paged)).@"fn".return_type.?).error_union.error_set != PagedErr) @compileError("Query.paged error set");
     }
 }
 
@@ -4681,7 +5029,7 @@ test "joinEdge SQL: select subset, custom alias, caller where and interceptor al
     try std.testing.expectEqual(@as(usize, 0), pbuilt.args.len);
 }
 
-test "joinEdge refuses to combine with GroupBy (JoinWithGroupBy), in either order" {
+test "joinEdge + Aggregate + GroupBy configures; Scan without Aggregate refuses JoinWithGroupBy" {
     const allocator = std.testing.allocator;
     const field = @import("../core/field.zig");
     const edge = @import("../core/edge.zig");
@@ -4689,8 +5037,8 @@ test "joinEdge refuses to combine with GroupBy (JoinWithGroupBy), in either orde
     const buildGraph = @import("graph.zig").buildGraph;
     const EntityGenerator = @import("entity.zig").Entity;
 
-    const PinCustomer = schema("JoinGroupCustomer", .{ .fields = &.{field.String("name")} });
-    const PinOrder = schema("JoinGroupOrder", .{
+    const PinCustomer = schema("JoinAggCustomer", .{ .fields = &.{field.String("name")} });
+    const PinOrder = schema("JoinAggOrder", .{
         .fields = &.{ field.Int("buyer_id"), field.Int("amount") },
         .edges = &.{edge.From("buyer", PinCustomer).Field("buyer_id")},
     });
@@ -4701,25 +5049,32 @@ test "joinEdge refuses to combine with GroupBy (JoinWithGroupBy), in either orde
     const OrderEntity = comptime EntityGenerator(infos, order_info);
     const OrderQuery = QueryBuilder(infos, order_info, OrderEntity);
 
-    // join first, then GroupBy: the conflict is refused where it is created,
-    // so this fires at configuration time and the builder never assembles a
-    // joined GROUP BY statement. (The read methods' QueryError is unchanged —
-    // the member lives in the two config-time methods' inferred sets.)
+    // Config-time: joinEdge ↔ Aggregate / GroupBy is allowed (Scan report path).
     {
         var q = OrderQuery.init(allocator, undefined, null);
         defer q.deinit();
         _ = try q.joinEdge("buyer", .inner, .{});
-        try std.testing.expectError(error.JoinWithGroupBy, q.GroupBy(&.{"amount"}));
-        // The refusal is clean: no grouping half-landed.
-        try std.testing.expectEqual(@as(usize, 0), q.group_cols.items.len);
+        _ = try q.Aggregate(&.{AggExpr.count("n")});
+        try std.testing.expectEqual(@as(usize, 1), q.aggregate_exprs.items.len);
+        try std.testing.expectEqual(@as(usize, 1), q.join_edges.items.len);
     }
-    // GroupBy first, then join.
     {
         var q = OrderQuery.init(allocator, undefined, null);
         defer q.deinit();
+        _ = try q.Aggregate(&.{AggExpr.count("n")});
+        _ = try q.joinEdge("buyer", .inner, .{});
+        try std.testing.expectEqual(@as(usize, 1), q.join_edges.items.len);
+    }
+    {
+        var q = OrderQuery.init(allocator, undefined, null);
+        defer q.deinit();
+        _ = try q.joinEdge("buyer", .inner, .{});
         _ = try q.GroupBy(&.{"amount"});
-        try std.testing.expectError(error.JoinWithGroupBy, q.joinEdge("buyer", .inner, .{}));
-        try std.testing.expectEqual(@as(usize, 0), q.join_edges.items.len);
+        try std.testing.expectEqual(@as(usize, 1), q.group_cols.items.len);
+        // Scan / ScanInt / entity readers refuse — no defined projection.
+        try std.testing.expectError(error.JoinWithGroupBy, q.Scan(struct { amount: i64 = 0 }));
+        try std.testing.expectError(error.JoinWithGroupBy, q.ScanInt());
+        try std.testing.expectError(error.JoinWithGroupBy, q.All());
     }
     // joinEdge on an unknown select field answers UnknownField (validated
     // against the target schema, like the generated With-predicates).
@@ -4731,6 +5086,103 @@ test "joinEdge refuses to combine with GroupBy (JoinWithGroupBy), in either orde
         // Raw fragments are exempt from the column walk, by contract.
         _ = try q.joinEdge("buyer", .inner, .{ .where = &.{sql.Raw("1 = 1")} });
     }
+}
+
+test "joinEdge GroupBy Aggregate Scan counts per status with scoped neighbour" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Customer = Schema("JoinGbCustomer", .{
+        .fields = &.{field.String("name")},
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const Order = Schema("JoinGbOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.String("status"), field.Int("amount") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    const customer_info = comptime fromSchema(Customer);
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var c = try root.join_gb_customer.Create();
+    defer c.deinit();
+    _ = try c.setFieldValue("name", "alice");
+    var cust = try c.Save();
+    defer deinitEntity(infos, customer_info, &cust, allocator);
+
+    inline for (.{ .{ "paid", 10 }, .{ "paid", 5 }, .{ "open", 7 } }) |spec| {
+        var b = try root.join_gb_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("amount", spec[1]);
+        var row = try b.Save();
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+
+    const Row = struct {
+        status: []const u8 = "",
+        n: i64 = 0,
+        total: i64 = 0,
+    };
+
+    var q = root.join_gb_order.Query();
+    defer q.deinit();
+    _ = try q.joinEdge("buyer", .inner, .{});
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{
+        AggExpr.count("n"),
+        AggExpr.sum("amount", "total"),
+    });
+    var rows = try q.ScanStrict(Row);
+    defer deinitScanRows(Row, &rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    var paid_n: ?i64 = null;
+    var paid_total: ?i64 = null;
+    var open_n: ?i64 = null;
+    for (rows.items) |r| {
+        if (std.mem.eql(u8, r.status, "paid")) {
+            paid_n = r.n;
+            paid_total = r.total;
+        } else if (std.mem.eql(u8, r.status, "open")) {
+            open_n = r.n;
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 2), paid_n.?);
+    try std.testing.expectEqual(@as(i64, 15), paid_total.?);
+    try std.testing.expectEqual(@as(i64, 1), open_n.?);
+
+    // Soft-deleted buyer drops every order from the inner join.
+    {
+        var d = root.join_gb_customer.Delete();
+        defer d.deinit();
+        _ = try d.Where(sql.EQ("id", .{ .int = cust.id }));
+        _ = try d.Exec();
+    }
+    var q2 = root.join_gb_order.Query();
+    defer q2.deinit();
+    _ = try q2.joinEdge("buyer", .inner, .{});
+    _ = try q2.GroupBy(&.{"status"});
+    _ = try q2.Aggregate(&.{AggExpr.count("n")});
+    const Row2 = struct { status: []const u8 = "", n: i64 = 0 };
+    var rows2 = try q2.ScanStrict(Row2);
+    defer deinitScanRows(Row2, &rows2);
+    try std.testing.expectEqual(@as(usize, 0), rows2.items.len);
 }
 
 test "joinEdge round trip fills the eager edge, releases cleanly and skips re-loading" {
@@ -5034,6 +5486,97 @@ test "joinEdge assembly unwinds cleanly when any single allocation fails" {
     }.run, .{});
 }
 
+test "First+appendSelectAs unwinds cleanly when select_values allocation fails" {
+    // `fillSelectValues` dupes alias names and string/bytes payloads into the
+    // query allocator after the entity scan. A failure mid-bag must leave the
+    // entity (and any partial bag) releasable via `deinitEntity`.
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const selectValue = @import("entity.zig").selectValue;
+
+    const User = Schema("CaafValUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    const user_info = comptime fromSchema(User);
+
+    // Driver / DDL / seed stay on the outer allocator — only the query path
+    // is swept (entity scan strings + select_values bag).
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    {
+        const seed = client_mod.makeClient(infos, allocator, driver.asDriver());
+        var b = try seed.caaf_val_user.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        _ = try b.setFieldValue("age", @as(i64, 30));
+        var row = try b.Save();
+        defer deinitEntity(infos, user_info, &row, allocator);
+    }
+
+    const NoRemap = struct {
+        inner: std.mem.Allocator,
+        fn asAllocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        const vtable = std.mem.Allocator.VTable{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawResize(memory, alignment, new_len, ra);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            _ = ctx;
+            _ = memory;
+            _ = alignment;
+            _ = new_len;
+            _ = ra;
+            return null;
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(memory, alignment, ra);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(a: std.mem.Allocator, drv: sql_driver.Driver) !void {
+            var no_remap = NoRemap{ .inner = a };
+            const swept = no_remap.asAllocator();
+            const root = client_mod.makeClient(infos, swept, drv);
+            var q = root.caaf_val_user.Query();
+            defer q.deinit();
+            _ = q.Modify(null, struct {
+                fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                    _ = try s.appendSelectAs("LENGTH(name)", "name_length");
+                }
+            }.modify);
+            const maybe = try q.First();
+            try std.testing.expect(maybe != null);
+            var row = maybe.?;
+            defer deinitEntity(infos, user_info, &row, swept);
+            const v = try selectValue(&row, "name_length");
+            try std.testing.expectEqual(@as(i64, 5), v.int);
+        }
+    }.run, .{driver.asDriver()});
+}
+
 test "Modify replaces SELECT and keeps soft-delete; Scan reads DTO" {
     const allocator = std.testing.allocator;
     const field = @import("../core/field.zig");
@@ -5123,6 +5666,177 @@ test "Modify replaces SELECT and keeps soft-delete; Scan reads DTO" {
     try std.testing.expectEqual(@as(i64, 100), open_total.?);
 }
 
+test "Modify appendSelectAs fills select_values; selectValue reads alias" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const selectValue = @import("entity.zig").selectValue;
+
+    const User = Schema("ValAliasUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    const user_info = comptime fromSchema(User);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    {
+        var b = try root.val_alias_user.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        _ = try b.setFieldValue("age", @as(i64, 30));
+        var row = try b.Save();
+        defer deinitEntity(infos, user_info, &row, allocator);
+    }
+
+    var q = root.val_alias_user.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            // Keep entity columns; append an aliased expression (ent AppendSelectAs).
+            _ = try s.appendSelectAs("LENGTH(name)", "name_length");
+        }
+    }.modify);
+
+    const maybe = try q.First();
+    try std.testing.expect(maybe != null);
+    var row = maybe.?;
+    defer deinitEntity(infos, user_info, &row, allocator);
+
+    try std.testing.expectEqualStrings("alice", row.name);
+    const len_v = try selectValue(&row, "name_length");
+    try std.testing.expectEqual(@as(i64, 5), len_v.int);
+    try std.testing.expectError(error.ValueNotSelected, selectValue(&row, "missing"));
+    // EntityClient.selectValue is the same lookup.
+    const via_client = try root.val_alias_user.selectValue(&row, "name_length");
+    try std.testing.expectEqual(@as(i64, 5), via_client.int);
+}
+
+test "selectValue returns .null for a selected SQL NULL (not ValueNotSelected)" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const selectValue = @import("entity.zig").selectValue;
+
+    const User = Schema("ValNullUser", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    const user_info = comptime fromSchema(User);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    {
+        var b = try root.val_null_user.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "x");
+        var row = try b.Save();
+        defer deinitEntity(infos, user_info, &row, allocator);
+    }
+
+    var q = root.val_null_user.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = try s.appendSelectAs("CAST(NULL AS INTEGER)", "nully");
+        }
+    }.modify);
+    const maybe = try q.First();
+    try std.testing.expect(maybe != null);
+    var row = maybe.?;
+    defer deinitEntity(infos, user_info, &row, allocator);
+
+    const v = try selectValue(&row, "nully");
+    try std.testing.expect(v == .null);
+}
+
+test "joinEdge projections stay out of select_values; appendSelectAs still lands" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const edge = @import("../core/edge.zig");
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const selectValue = @import("entity.zig").selectValue;
+
+    const Customer = Schema("ValJoinCustomer", .{
+        .fields = &.{field.String("name")},
+    });
+    const Order = Schema("ValJoinOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.Int("amount") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var cust = blk: {
+        var b = try root.val_join_customer.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "acme");
+        break :blk try b.Save();
+    };
+    defer deinitEntity(infos, comptime fromSchema(Customer), &cust, allocator);
+
+    {
+        var b = try root.val_join_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("amount", @as(i64, 10));
+        var row = try b.Save();
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+
+    var q = root.val_join_order.Query();
+    defer q.deinit();
+    _ = try q.joinEdge("buyer", .inner, .{});
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = try s.appendSelectAs("amount * 2", "double_amount");
+        }
+    }.modify);
+
+    const maybe = try q.First();
+    try std.testing.expect(maybe != null);
+    var row = maybe.?;
+    defer deinitEntity(infos, order_info, &row, allocator);
+
+    // Eager join target is materialised; its `<alias>__*` columns must not
+    // pollute the dynamic bag (otherwise Value would leak join internals).
+    try std.testing.expect(row.edges.buyer != null);
+    try std.testing.expectEqual(@as(usize, 1), row.select_values.entries.len);
+    const doubled = try selectValue(&row, "double_amount");
+    try std.testing.expectEqual(@as(i64, 20), doubled.int);
+    try std.testing.expectError(error.ValueNotSelected, selectValue(&row, "buyer__id"));
+    try std.testing.expectError(error.ValueNotSelected, selectValue(&row, "buyer__name"));
+}
+
 test "Modify cannot shrink interceptor predicates" {
     const allocator = std.testing.allocator;
     const field = @import("../core/field.zig");
@@ -5160,7 +5874,7 @@ test "Modify cannot shrink interceptor predicates" {
     try std.testing.expectError(error.ModifyRemovedPredicates, q.buildQuery(info.fields.len));
 }
 
-test "Modify LeftJoin AppendSelect keeps root WHERE and Scan DTO" {
+test "Modify LeftJoin setColumns keeps root WHERE and Scan DTO" {
     const allocator = std.testing.allocator;
     const field = @import("../core/field.zig");
     const edge = @import("../core/edge.zig");
@@ -5192,6 +5906,12 @@ test "Modify LeftJoin AppendSelect keeps root WHERE and Scan DTO" {
     var cust = try c.Save();
     defer deinitEntity(infos, customer_info, &cust, allocator);
 
+    var c2 = try root.mod_join_customer.Create();
+    defer c2.deinit();
+    _ = try c2.setFieldValue("name", "bob");
+    var cust2 = try c2.Save();
+    defer deinitEntity(infos, customer_info, &cust2, allocator);
+
     {
         var b = try root.mod_join_order.Create();
         defer b.deinit();
@@ -5205,6 +5925,14 @@ test "Modify LeftJoin AppendSelect keeps root WHERE and Scan DTO" {
         defer b.deinit();
         _ = try b.setFieldValue("buyer_id", cust.id);
         _ = try b.setFieldValue("amount", 4);
+        var row = try b.Save();
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+    {
+        var b = try root.mod_join_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust2.id);
+        _ = try b.setFieldValue("amount", 1);
         var row = try b.Save();
         defer deinitEntity(infos, order_info, &row, allocator);
     }
@@ -5239,9 +5967,146 @@ test "Modify LeftJoin AppendSelect keeps root WHERE and Scan DTO" {
 
     var rows = try q.Scan(Row);
     defer deinitScanRows(Row, &rows);
-    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
-    try std.testing.expectEqual(cust.id, rows.items[0].id);
-    try std.testing.expectEqual(@as(i64, 2), rows.items[0].order_count);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    var alice_n: ?i64 = null;
+    var bob_n: ?i64 = null;
+    for (rows.items) |r| {
+        if (r.id == cust.id) alice_n = r.order_count;
+        if (r.id == cust2.id) bob_n = r.order_count;
+    }
+    try std.testing.expectEqual(@as(i64, 2), alice_n.?);
+    try std.testing.expectEqual(@as(i64, 1), bob_n.?);
+}
+
+test "Modify join + scope.appendForClient excludes soft-deleted neighbours" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const scope_mod = @import("scope.zig");
+
+    const Customer = Schema("ModScopeCustomer", .{ .fields = &.{field.String("name")} });
+    const Order = Schema("ModScopeOrder", .{
+        .fields = &.{ field.Int("buyer_id"), field.Int("amount") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{ Customer, Order });
+    const infos = graph.types;
+    const customer_info = comptime fromSchema(Customer);
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var cust_b = try root.mod_scope_customer.Create();
+    defer cust_b.deinit();
+    _ = try cust_b.setFieldValue("name", "alice");
+    var cust = try cust_b.Save();
+    defer deinitEntity(infos, customer_info, &cust, allocator);
+
+    var trash_id: i64 = 0;
+    {
+        var b = try root.mod_scope_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("amount", 3);
+        var row = try b.Save();
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+    {
+        var b = try root.mod_scope_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("buyer_id", cust.id);
+        _ = try b.setFieldValue("amount", 4);
+        var row = try b.Save();
+        trash_id = row.id;
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+    {
+        var d = root.mod_scope_order.Delete();
+        defer d.deinit();
+        _ = try d.Where(sql.EQ("id", .{ .int = trash_id }));
+        _ = try d.Exec();
+    }
+
+    const Row = struct {
+        id: i64 = 0,
+        order_count: i64 = 0,
+    };
+
+    // Without appendForClient the LEFT JOIN still sees the soft-deleted row.
+    {
+        var q = root.mod_scope_customer.Query();
+        defer q.deinit();
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                const t = sql.TableBuilder{ .name = "mod_scope_order", .alias = "o" };
+                _ = try s.join(.{
+                    .kind = .left,
+                    .table = t,
+                    .on_columns = .{
+                        .left = "id",
+                        .left_qualifier = "mod_scope_customer",
+                        .right = "buyer_id",
+                        .right_qualifier = "o",
+                    },
+                });
+                _ = try s.setColumns(&.{
+                    .{ .table = "mod_scope_customer", .name = "id", .raw = false },
+                    sql.SelectExpr("COUNT(o.id)", "order_count"),
+                });
+                _ = try s.groupBy(&.{"mod_scope_customer.id"});
+            }
+        }.modify);
+        var rows = try q.Scan(Row);
+        defer deinitScanRows(Row, &rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqual(@as(i64, 2), rows.items[0].order_count);
+    }
+
+    // Opt-in scope on the joined table drops the soft-deleted neighbour.
+    {
+        const Ctx = struct { client: @TypeOf(root.mod_scope_order) };
+        var ctx = Ctx{ .client = root.mod_scope_order };
+        var q = root.mod_scope_customer.Query();
+        defer q.deinit();
+        _ = q.Modify(&ctx, struct {
+            fn modify(ptr: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                const mod_ctx: *Ctx = @ptrCast(@alignCast(ptr.?));
+                const t = sql.TableBuilder{ .name = "mod_scope_order", .alias = "o" };
+                _ = try s.join(.{
+                    .kind = .left,
+                    .table = t,
+                    .on_columns = .{
+                        .left = "id",
+                        .left_qualifier = "mod_scope_customer",
+                        .right = "buyer_id",
+                        .right_qualifier = "o",
+                    },
+                });
+                try scope_mod.appendForClient(infos, "mod_scope_order", &mod_ctx.client, s, .{ .alias = "o" });
+                _ = try s.setColumns(&.{
+                    .{ .table = "mod_scope_customer", .name = "id", .raw = false },
+                    sql.SelectExpr("COUNT(o.id)", "order_count"),
+                });
+                _ = try s.groupBy(&.{"mod_scope_customer.id"});
+            }
+        }.modify);
+        var rows = try q.Scan(Row);
+        defer deinitScanRows(Row, &rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqual(@as(i64, 1), rows.items[0].order_count);
+    }
 }
 
 test "GroupBy Aggregate Scan multi-metric DTO" {
@@ -5343,6 +6208,12 @@ test "ScanInt after Modify COUNT and ScanOne NotSingular" {
         }
     }.modify);
     try std.testing.expectEqual(@as(i64, 2), try q.ScanInt());
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        // Session-shape twin: scalar needs no owner; same answer as ScanInt.
+        try std.testing.expectEqual(@as(i64, 2), try q.ScanIntIn(&arena));
+    }
 
     // Aggregate without GroupBy → one row; ScanOne of a multi-row entity query.
     var q2 = root.scan_int_item.Query();
@@ -5354,6 +6225,12 @@ test "ScanInt after Modify COUNT and ScanOne NotSingular" {
     var q3 = root.scan_int_item.Query();
     defer q3.deinit();
     try std.testing.expectError(error.NotSingular, q3.ScanOne(struct { id: i64 = 0, name: []const u8 = "" }));
+
+    // Multi-row entity projection → NotSingular; Limit(2) keeps the probe cheap.
+    var q4 = root.scan_int_item.Query();
+    defer q4.deinit();
+    try std.testing.expectError(error.NotSingular, q4.ScanInt());
+    try std.testing.expectEqual(@as(?usize, 2), q4.limit_val);
 }
 
 test "GroupBy Having Raw Scan picks max age per role" {
@@ -5419,16 +6296,340 @@ test "GroupBy Having Raw Scan picks max age per role" {
     try std.testing.expectEqual(@as(i64, 25), user_age.?);
 }
 
-test "AggExpr helpers count and sum quote columns" {
+test "AggExpr helpers carry fn_name + column for apply-time quoting" {
     const c = AggExpr.count("n");
     try std.testing.expectEqualStrings("COUNT(*)", c.expr);
     try std.testing.expectEqualStrings("n", c.as);
+    try std.testing.expect(c.column == null);
+    try std.testing.expect(c.fn_name == null);
+    const cd = AggExpr.countDistinct("status", "n");
+    try std.testing.expectEqualStrings("COUNT_DISTINCT", cd.fn_name.?);
+    try std.testing.expectEqualStrings("status", cd.column.?);
     const s = AggExpr.sum("amount", "total");
-    try std.testing.expectEqualStrings("SUM(\"amount\")", s.expr);
+    try std.testing.expectEqualStrings("SUM", s.fn_name.?);
+    try std.testing.expectEqualStrings("amount", s.column.?);
     try std.testing.expectEqualStrings("total", s.as);
-    try std.testing.expectEqualStrings("AVG(\"price\")", AggExpr.avg("price", "a").expr);
-    try std.testing.expectEqualStrings("MIN(\"age\")", AggExpr.min("age", "m").expr);
-    try std.testing.expectEqualStrings("MAX(\"age\")", AggExpr.max("age", "M").expr);
+    try std.testing.expectEqualStrings("AVG", AggExpr.avg("price", "a").fn_name.?);
+    try std.testing.expectEqualStrings("MIN", AggExpr.min("age", "m").fn_name.?);
+    try std.testing.expectEqualStrings("MAX", AggExpr.max("age", "M").fn_name.?);
+}
+
+test "AggExpr.sum apply-time quoteIdent is dialect-correct" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const EntityGenerator = @import("entity.zig").Entity;
+
+    const Item = schema("AggQuoteItem", .{
+        .fields = &.{ field.String("status"), field.Int("amount") },
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = infos[0];
+    const ItemEntity = comptime EntityGenerator(infos, item_info);
+    const ItemQuery = QueryBuilder(infos, item_info, ItemEntity);
+
+    inline for (.{
+        .{ .dialect = Dialect.sqlite, .needle = "SUM(\"amount\")" },
+        .{ .dialect = Dialect.postgres, .needle = "SUM(\"amount\")" },
+        .{ .dialect = Dialect.mysql, .needle = "SUM(`amount`)" },
+    }) |spec| {
+        var mock = JoinMockDriver{ .dialect_value = spec.dialect }; // Dialect consts
+        var q = ItemQuery.init(allocator, mock.asDriver(), null);
+        defer q.deinit();
+        _ = try q.GroupBy(&.{"status"});
+        _ = try q.Aggregate(&.{AggExpr.sum("amount", "total")});
+        const built = try q.buildQuery(item_info.fields.len);
+        defer built.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, spec.needle) != null);
+    }
+}
+
+test "Aggregate helper assembly unwinds cleanly when any single allocation fails" {
+    // `applyAggregateProjection` allocates one rendered `SUM(`col`)` /
+    // `COUNT(DISTINCT …)` string per helper into `owned_aggs`, then the
+    // Selector / takeQuery path grows its own buffers. Each failure in turn
+    // must free every earlier owned render (and the rest of the builder).
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const EntityGenerator = @import("entity.zig").Entity;
+
+    const Item = schema("AggOomItem", .{
+        .fields = &.{ field.String("status"), field.Int("amount"), field.Int("buyer_id") },
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = infos[0];
+    const ItemEntity = comptime EntityGenerator(infos, item_info);
+    const ItemQuery = QueryBuilder(infos, item_info, ItemEntity);
+
+    const NoRemap = struct {
+        inner: std.mem.Allocator,
+        fn asAllocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        const vtable = std.mem.Allocator.VTable{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawResize(memory, alignment, new_len, ra);
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(memory, alignment, ra);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = a };
+            const run_alloc = no_remap.asAllocator();
+            var mock = JoinMockDriver{};
+            var q = ItemQuery.init(run_alloc, mock.asDriver(), null);
+            defer q.deinit();
+            _ = try q.GroupBy(&.{"status"});
+            _ = try q.Aggregate(&.{
+                AggExpr.count("n"),
+                AggExpr.countDistinct("buyer_id", "buyers"),
+                AggExpr.sum("amount", "total"),
+                AggExpr.avg("amount", "avg_amt"),
+            });
+            const built = try q.buildQuery(item_info.fields.len);
+            built.deinit();
+        }
+    }.run, .{});
+}
+
+test "AggExpr.countDistinct Aggregate ScanStrict e2e" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Order = Schema("CdScanOrder", .{
+        .fields = &.{ field.String("status"), field.Int("buyer_id") },
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    inline for (.{ .{ "paid", 1 }, .{ "paid", 1 }, .{ "paid", 2 }, .{ "open", 3 } }) |spec| {
+        var b = try root.cd_scan_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("buyer_id", spec[1]);
+        var row = try b.Save();
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+
+    const Report = struct {
+        status: []const u8 = "",
+        buyers: i64 = 0,
+    };
+    var q = root.cd_scan_order.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{AggExpr.countDistinct("buyer_id", "buyers")});
+    var rows = try q.ScanStrict(Report);
+    defer deinitScanRows(Report, &rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    var paid_buyers: ?i64 = null;
+    for (rows.items) |r| {
+        if (std.mem.eql(u8, r.status, "paid")) paid_buyers = r.buyers;
+    }
+    try std.testing.expectEqual(@as(i64, 2), paid_buyers.?);
+}
+
+test "Modify s.limit after ScanInt Limit(2) disables NotSingular" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("LimModItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = comptime fromSchema(Item);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    inline for (.{ "a", "b", "c" }) |name| {
+        var b = try root.lim_mod_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", name);
+        var row = try b.Save();
+        defer deinitEntity(infos, item_info, &row, allocator);
+    }
+
+    // Without Modify: multi-row → NotSingular (Limit(2) probe).
+    var q = root.lim_mod_item.Query();
+    defer q.deinit();
+    try std.testing.expectError(error.NotSingular, q.ScanInt());
+
+    // Modify.limit(1) runs after Limit(2) and replaces it — singularity probe off.
+    var q2 = root.lim_mod_item.Query();
+    defer q2.deinit();
+    _ = q2.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = s.limit(1);
+        }
+    }.modify);
+    _ = try q2.ScanInt();
+}
+
+test "ScanIn / ScanStrictIn arena page" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Order = Schema("ScanInOrder", .{
+        .fields = &.{ field.String("status"), field.Int("amount") },
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    inline for (.{ .{ "paid", 10 }, .{ "paid", 5 } }) |spec| {
+        var b = try root.scan_in_order.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("status", spec[0]);
+        _ = try b.setFieldValue("amount", spec[1]);
+        var row = try b.Save();
+        defer deinitEntity(infos, order_info, &row, allocator);
+    }
+
+    const Report = struct {
+        status: []const u8 = "",
+        total: i64 = 0,
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var q = root.scan_in_order.Query();
+    defer q.deinit();
+    _ = try q.GroupBy(&.{"status"});
+    _ = try q.Aggregate(&.{AggExpr.sum("amount", "total")});
+    const rows = try q.ScanStrictIn(Report, &arena);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("paid", rows[0].status);
+    try std.testing.expectEqual(@as(i64, 15), rows[0].total);
+    // arena.deinit only — no deinitScanRows
+}
+
+test "ScanOneIn / ScanOneStrictIn arena only-row" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("ScanOneInItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = comptime fromSchema(Item);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    inline for (.{ "a", "b" }) |name| {
+        var b = try root.scan_one_in_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", name);
+        var row = try b.Save();
+        defer deinitEntity(infos, item_info, &row, allocator);
+    }
+
+    const Row = struct { n: i64 = 0 };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Multi-row COUNT without limit → NotSingular (Limit(2) probe).
+    {
+        var q = root.scan_one_in_item.Query();
+        defer q.deinit();
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                _ = try s.setColumns(&.{sql.SelectExpr("COUNT(*)", "n")});
+            }
+        }.modify);
+        // COUNT(*) is one row — ScanOneIn succeeds.
+        const one = try q.ScanOneStrictIn(Row, &arena);
+        try std.testing.expectEqual(@as(i64, 2), one.n);
+    }
+
+    // Two entity rows → NotSingular.
+    {
+        var q = root.scan_one_in_item.Query();
+        defer q.deinit();
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                _ = try s.setColumns(&.{sql.SelectExpr("id", "n")});
+            }
+        }.modify);
+        try std.testing.expectError(error.NotSingular, q.ScanOneIn(Row, &arena));
+    }
+
+    // Empty → NotFound.
+    {
+        var q = root.scan_one_in_item.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("name", .{ .string = "zzz" })});
+        _ = q.Modify(null, struct {
+            fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+                _ = try s.setColumns(&.{sql.SelectExpr("id", "n")});
+            }
+        }.modify);
+        try std.testing.expectError(error.NotFound, q.ScanOneStrictIn(Row, &arena));
+    }
 }
 
 test "ScanStrict MissingColumn on mistyped AggExpr alias" {
@@ -5499,6 +6700,273 @@ test "ScanStrict MissingColumn on mistyped AggExpr alias" {
         try std.testing.expectEqual(@as(usize, 1), rows.items.len);
         try std.testing.expectEqual(@as(i64, 10), rows.items[0].total);
     }
+}
+
+test "Aggregate requires Scan for Exist IDs and paged" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("AggRefuseItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var q = root.agg_refuse_item.Query();
+    defer q.deinit();
+    _ = try q.Aggregate(&.{AggExpr.count("n")});
+    try std.testing.expectError(error.AggregateRequiresScan, q.Exist());
+    try std.testing.expectError(error.AggregateRequiresScan, q.IDs());
+    try std.testing.expectError(error.AggregateRequiresScan, q.paged(1, 10));
+    try std.testing.expectError(error.AggregateRequiresScan, q.Count());
+    try std.testing.expectError(error.AggregateRequiresScan, q.CountBy("name"));
+    try std.testing.expectError(error.AggregateRequiresScan, q.Sum("id"));
+    try std.testing.expectError(error.AggregateRequiresScan, q.AggregateBy("COUNT(*)", "name"));
+}
+
+test "IDs re-pins PK after Modify setColumns" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("IdsModItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = comptime fromSchema(Item);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var created = try root.ids_mod_item.Create();
+    defer created.deinit();
+    _ = try created.setFieldValue("name", "a");
+    var row = try created.Save();
+    defer deinitEntity(infos, item_info, &row, allocator);
+
+    var q = root.ids_mod_item.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            // Would make column 0 a non-id if IDs did not re-pin.
+            _ = try s.setColumns(&.{sql.SelectExpr("LENGTH(name)", "n")});
+        }
+    }.modify);
+    var ids = try q.IDs();
+    defer ids.deinit();
+    try std.testing.expectEqual(@as(usize, 1), ids.items.len);
+    try std.testing.expectEqual(row.id, ids.items[0]);
+}
+
+test "paged refuses Modify" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("PagedModItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var q = root.paged_mod_item.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = try s.where(sql.EQ("name", .{ .string = "x" }));
+        }
+    }.modify);
+    try std.testing.expectError(error.PagedIncompatibleWithModify, q.paged(1, 10));
+}
+
+test "Count ignores Modify; ScanInt sees it" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("CountIgnoreModItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = comptime fromSchema(Item);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    inline for (.{ "a", "b", "c" }) |name| {
+        var b = try root.count_ignore_mod_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", name);
+        var row = try b.Save();
+        defer deinitEntity(infos, item_info, &row, allocator);
+    }
+
+    var q = root.count_ignore_mod_item.Query();
+    defer q.deinit();
+    _ = q.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            // Would make ScanInt answer 1 if Count ran Modify — it must not.
+            _ = try s.setColumns(&.{sql.SelectExpr("1", "n")});
+            _ = s.limit(1);
+        }
+    }.modify);
+    try std.testing.expectEqual(@as(i64, 3), try q.Count());
+
+    var q2 = root.count_ignore_mod_item.Query();
+    defer q2.deinit();
+    _ = q2.Modify(null, struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = try s.setColumns(&.{sql.SelectExpr("COUNT(*)", "n")});
+        }
+    }.modify);
+    try std.testing.expectEqual(@as(i64, 3), try q2.ScanInt());
+}
+
+test "CountBy and AggregateBy ignore Modify" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Item = Schema("ByIgnoreModItem", .{
+        .fields = &.{ field.String("name"), field.Int("bucket") },
+    });
+    const graph = comptime buildGraph(&.{Item});
+    const infos = graph.types;
+    const item_info = comptime fromSchema(Item);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    inline for (.{ .{ "a", 1 }, .{ "b", 1 }, .{ "c", 2 } }) |spec| {
+        var b = try root.by_ignore_mod_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", spec[0]);
+        _ = try b.setFieldValue("bucket", spec[1]);
+        var row = try b.Save();
+        defer deinitEntity(infos, item_info, &row, allocator);
+    }
+
+    const sabotage = struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = try s.setColumns(&.{sql.SelectExpr("1", "n")});
+            _ = s.limit(1);
+        }
+    }.modify;
+
+    {
+        var q = root.by_ignore_mod_item.Query();
+        defer q.deinit();
+        _ = q.Modify(null, sabotage);
+        var groups = try q.CountBy("bucket");
+        defer groups.deinit();
+        try std.testing.expectEqual(@as(usize, 2), groups.items.len);
+        var n1: ?i64 = null;
+        var n2: ?i64 = null;
+        for (groups.items) |g| {
+            if (g.key == 1) n1 = g.count;
+            if (g.key == 2) n2 = g.count;
+        }
+        try std.testing.expectEqual(@as(i64, 2), n1.?);
+        try std.testing.expectEqual(@as(i64, 1), n2.?);
+    }
+    {
+        var q = root.by_ignore_mod_item.Query();
+        defer q.deinit();
+        _ = q.Modify(null, sabotage);
+        var metrics = try q.AggregateBy("COUNT(*)", "bucket");
+        defer @TypeOf(q).freeGroupMetrics(&metrics);
+        try std.testing.expectEqual(@as(usize, 2), metrics.items.len);
+    }
+}
+
+test "Aggregate ScanStrict respects soft-delete" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Doc = Schema("AggSoftDoc", .{
+        .fields = &.{field.String("name")},
+        .mixins = &.{@import("../core/mixin.zig").SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{Doc});
+    const infos = graph.types;
+    const doc_info = comptime fromSchema(Doc);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var kept_id: i64 = 0;
+    inline for (.{ "a", "b" }) |name| {
+        var b = try root.agg_soft_doc.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", name);
+        var row = try b.Save();
+        defer deinitEntity(infos, doc_info, &row, allocator);
+        kept_id = row.id;
+    }
+    {
+        var d = root.agg_soft_doc.Delete();
+        defer d.deinit();
+        _ = try d.Where(.{sql.EQ("id", .{ .int = kept_id })});
+        _ = try d.Exec();
+    }
+
+    const Report = struct { n: i64 = 0 };
+    var q = root.agg_soft_doc.Query();
+    defer q.deinit();
+    _ = try q.Aggregate(&.{AggExpr.count("n")});
+    const one = try q.ScanOneStrict(Report);
+    try std.testing.expectEqual(@as(i64, 1), one.n);
 }
 
 test "GroupBy Aggregate Having Scan filters groups" {
