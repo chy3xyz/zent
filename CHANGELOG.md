@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.97.5] - 2026-12-02
+
 ### Added
 
 - **`QueryBuilder.Modify` + `Scan` / `ScanStrict`** — ent-style SQL modifier
