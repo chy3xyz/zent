@@ -1,5 +1,6 @@
 const std = @import("std");
 const field_mod = @import("../core/field.zig");
+const budget = @import("../base/budget.zig");
 const driver_mod = @import("driver.zig");
 const Row = driver_mod.Row;
 const Rows = driver_mod.Rows;
@@ -43,6 +44,10 @@ pub fn scanRow(comptime T: type, allocator: std.mem.Allocator, row: Row) !T {
 /// A result set narrower than the struct's data fields fails with
 /// `error.ColumnCountMismatch` instead of reading past the end of the row.
 pub fn scanRowWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, json_arena: ?*std.heap.ArenaAllocator) !T {
+    // Per-field `inline for` + `scanColumn` type switches; a wide entity /
+    // Scan DTO exceeds the default 1000 without this (innermost quota wins —
+    // a caller's `@setEvalBranchQuota` cannot rescue a helper that sets none).
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
         .int => |int| {
@@ -135,6 +140,7 @@ pub fn scanRowNamed(comptime T: type, allocator: std.mem.Allocator, row: Row) !T
 /// fields default to `.null` while everything else is zeroed. Used by entity
 /// scans and the create path.
 pub fn zeroInit(comptime T: type) T {
+    @setEvalBranchQuota(budget.flat);
     var value: T = undefined;
     const ei = @typeInfo(T).@"struct";
     inline for (ei.field_names, ei.field_types) |fname, ftype| {
@@ -159,6 +165,7 @@ pub fn zeroInit(comptime T: type) T {
 /// `std.json.Value` has no zeroable representation, so it still defaults to
 /// `.null`.
 fn defaultInit(comptime T: type) T {
+    @setEvalBranchQuota(budget.flat);
     var value: T = undefined;
     const ei = @typeInfo(T).@"struct";
     inline for (ei.field_names, ei.field_types, ei.field_attrs) |fname, ftype, attrs| {
@@ -217,6 +224,7 @@ pub fn scanRowLenient(comptime T: type, allocator: std.mem.Allocator, row: Row) 
 /// column mapping. Use the strict scanners for entity reads, where a mismatch
 /// means the schema and the database disagree.
 pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row, json_arena: ?*std.heap.ArenaAllocator) !T {
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
         .@"struct" => |s| {
@@ -266,6 +274,7 @@ pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, r
 /// Number of result-set columns a positional scan of `T` consumes: the struct
 /// fields minus the synthetic ones (`edges`, `json_arena`, `select_values`).
 fn dataFieldCount(comptime s: std.lang.Type.Struct) usize {
+    @setEvalBranchQuota(budget.flat);
     var n: usize = 0;
     inline for (s.field_names) |fname| {
         if (comptime isSyntheticField(fname)) continue;
@@ -278,6 +287,10 @@ fn dataFieldCount(comptime s: std.lang.Type.Struct) usize {
 /// than read from a column, so they are not part of a positional scan and own
 /// nothing that `freeDtoValue` releases.
 pub fn isSyntheticField(comptime name: []const u8) bool {
+    // Called once per field from every scan/free walk; without a quota the
+    // monomorphised caller hits the default 1000 mid-`eql` (see the wide-struct
+    // regression below).
+    @setEvalBranchQuota(budget.flat);
     return std.mem.eql(u8, name, "edges") or std.mem.eql(u8, name, "json_arena") or std.mem.eql(u8, name, "select_values");
 }
 
@@ -301,6 +314,7 @@ pub fn isSyntheticField(comptime name: []const u8) bool {
 /// `errdefer`s would be dropped at the end of each iteration and would not
 /// cover a failure in a later one.
 fn freeScannedFields(comptime T: type, allocator: std.mem.Allocator, value: *const T, scanned: usize) void {
+    @setEvalBranchQuota(budget.flat);
     const s = @typeInfo(T).@"struct";
     var done: usize = 0;
     inline for (s.field_names, s.field_types) |field_name, field_type| {
@@ -330,6 +344,7 @@ inline fn requireColumns(row: Row, index: usize, need: usize) error{ColumnCountM
 /// did not: `freeDtoValue` would have released a caller's literal while
 /// `ownDefault` had handed it back unchanged.
 fn ownDefault(comptime T: type, allocator: std.mem.Allocator, value: T) error{OutOfMemory}!T {
+    @setEvalBranchQuota(budget.flat);
     switch (@typeInfo(T)) {
         .pointer => |ptr| {
             if (ptr.size == .slice and value.len > 0) {
@@ -438,6 +453,9 @@ fn scanRowNamedImpl(
     comptime lenient: bool,
     comptime require_columns: bool,
 ) !T {
+    // Two per-field `inline for`s (index resolve + scan) plus `scanColumn`
+    // switches — the path that blew the default quota on a 120-field DTO.
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     if (info != .@"struct") @compileError("scanRowNamed supports structs only");
     var value: T = if (lenient) defaultInit(T) else zeroInit(T);
@@ -576,6 +594,7 @@ fn scanColumnNoAlloc(comptime T: type, row: Row, index: usize) !T {
 }
 
 fn scanRowInnerNoAlloc(comptime T: type, row: Row, comptime offset: usize) !T {
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     var value: T = undefined;
     var col_idx: usize = offset;
@@ -593,6 +612,7 @@ fn scanRowInnerNoAlloc(comptime T: type, row: Row, comptime offset: usize) !T {
 }
 
 fn scanRowInner(comptime T: type, allocator: std.mem.Allocator, row: Row, comptime offset: usize, json_arena: ?*std.heap.ArenaAllocator) !T {
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
         .int, .float, .bool, .pointer, .optional, .@"enum" => {
@@ -635,6 +655,7 @@ pub fn findColumnIndex(row: Row, name: []const u8) ?usize {
 }
 
 pub fn scanColumn(comptime T: type, allocator: std.mem.Allocator, row: Row, index: usize, json_arena: ?*std.heap.ArenaAllocator) !T {
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
         .int => |int| {
@@ -891,6 +912,7 @@ fn queryOneImpl(
 /// slices, which free as no-ops. JSON-struct / `std.json.Value` fields are
 /// skipped — those are parsed leaky; use an arena for such DTOs.
 pub fn freeDto(comptime T: type, allocator: std.mem.Allocator, dto: *const T) void {
+    @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |field_name, field_type| {
         freeDtoValue(field_type, allocator, @field(dto, field_name));
@@ -1625,4 +1647,146 @@ test "queryAll frees scanned items when a later row fails" {
     };
     var drv = ListDriver{ .rows_data = rows_data };
     try std.testing.expectError(error.TypeMismatch, queryAll(Item, allocator, drv.asDriver(), "SELECT ...", &.{}));
+}
+
+test "named scan specializes a wide struct without blowing the comptime quota" {
+    // Regression: scanRowNamedImpl / zeroInit / freeScannedFields walk every
+    // field with inline fors and never set @setEvalBranchQuota — a consumer
+    // entity (or Scan DTO) with tens of fields fails compile with
+    // "evaluation exceeded N backwards branches" pointing at sql/scan.zig.
+    // The quota is a ceiling; small structs are unaffected.
+    const allocator = std.testing.allocator;
+    const Wide = struct {
+        f0: i64,
+        f1: i64,
+        f2: i64,
+        f3: i64,
+        f4: i64,
+        f5: i64,
+        f6: i64,
+        f7: i64,
+        f8: i64,
+        f9: i64,
+        f10: i64,
+        f11: i64,
+        f12: i64,
+        f13: i64,
+        f14: i64,
+        f15: i64,
+        f16: i64,
+        f17: i64,
+        f18: i64,
+        f19: i64,
+        f20: i64,
+        f21: i64,
+        f22: i64,
+        f23: i64,
+        f24: i64,
+        f25: i64,
+        f26: i64,
+        f27: i64,
+        f28: i64,
+        f29: i64,
+        f30: i64,
+        f31: i64,
+        f32: i64,
+        f33: i64,
+        f34: i64,
+        f35: i64,
+        f36: i64,
+        f37: i64,
+        f38: i64,
+        f39: i64,
+        f40: i64,
+        f41: i64,
+        f42: i64,
+        f43: i64,
+        f44: i64,
+        f45: i64,
+        f46: i64,
+        f47: i64,
+        f48: i64,
+        f49: i64,
+        f50: i64,
+        f51: i64,
+        f52: i64,
+        f53: i64,
+        f54: i64,
+        f55: i64,
+        f56: i64,
+        f57: i64,
+        f58: i64,
+        f59: i64,
+        f60: i64,
+        f61: i64,
+        f62: i64,
+        f63: i64,
+        f64: i64,
+        f65: i64,
+        f66: i64,
+        f67: i64,
+        f68: i64,
+        f69: i64,
+        f70: i64,
+        f71: i64,
+        f72: i64,
+        f73: i64,
+        f74: i64,
+        f75: i64,
+        f76: i64,
+        f77: i64,
+        f78: i64,
+        f79: i64,
+        f80: i64,
+        f81: i64,
+        f82: i64,
+        f83: i64,
+        f84: i64,
+        f85: i64,
+        f86: i64,
+        f87: i64,
+        f88: i64,
+        f89: i64,
+        f90: i64,
+        f91: i64,
+        f92: i64,
+        f93: i64,
+        f94: i64,
+        f95: i64,
+        f96: i64,
+        f97: i64,
+        f98: i64,
+        f99: i64,
+        f100: i64,
+        f101: i64,
+        f102: i64,
+        f103: i64,
+        f104: i64,
+        f105: i64,
+        f106: i64,
+        f107: i64,
+        f108: i64,
+        f109: i64,
+        f110: i64,
+        f111: i64,
+        f112: i64,
+        f113: i64,
+        f114: i64,
+        f115: i64,
+        f116: i64,
+        f117: i64,
+        f118: i64,
+        f119: i64,
+    };
+    const names = [_][]const u8{ "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "f32", "f33", "f34", "f35", "f36", "f37", "f38", "f39", "f40", "f41", "f42", "f43", "f44", "f45", "f46", "f47", "f48", "f49", "f50", "f51", "f52", "f53", "f54", "f55", "f56", "f57", "f58", "f59", "f60", "f61", "f62", "f63", "f64", "f65", "f66", "f67", "f68", "f69", "f70", "f71", "f72", "f73", "f74", "f75", "f76", "f77", "f78", "f79", "f80", "f81", "f82", "f83", "f84", "f85", "f86", "f87", "f88", "f89", "f90", "f91", "f92", "f93", "f94", "f95", "f96", "f97", "f98", "f99", "f100", "f101", "f102", "f103", "f104", "f105", "f106", "f107", "f108", "f109", "f110", "f111", "f112", "f113", "f114", "f115", "f116", "f117", "f118", "f119" };
+    const data = NamedRowData{
+        .names = &names,
+        .ints = &[_]?i64{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+        .texts = &[_]?[]const u8{ null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null },
+        .nulls = &[_]bool{ false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false },
+    };
+    const row = Row{ .ptr = @ptrCast(@constCast(&data)), .vtable = &named_row_vtable };
+    const v = try scanRowNamedLenient(Wide, allocator, row);
+    try std.testing.expectEqual(@as(i64, 1), v.f0);
+    try std.testing.expectEqual(@as(i64, 1), v.f119);
 }

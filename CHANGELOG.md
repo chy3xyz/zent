@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`sql/scan.zig` no longer blows the comptime branch quota on wide
+  structs.** Row scanners (`scanRow*`, `scanRowNamedImpl`, `zeroInit` /
+  `defaultInit`, `freeScannedFields` / `freeDto`, `scanColumn`,
+  `isSyntheticField`, …) set `@setEvalBranchQuota(budget.flat)` the way
+  codegen/graph already did. A 120-field `Scan` DTO failed compile with
+  `evaluation exceeded 1000 backwards branches` pointing at
+  `isSyntheticField` — the innermost helper sets none, so a caller's own
+  quota could not rescue it. Regression test pins the wide-struct path.
+
 ## [0.97.5] - 2026-12-02
 
 ### Added
