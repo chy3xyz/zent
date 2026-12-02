@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.97.6] - 2026-12-02
+
 ### Fixed
 
 - **`sql/scan.zig` no longer blows the comptime branch quota on wide
