@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.1] - 2026-12-10
+
 ### Added
 
 - **Consumer pool env interop + `Options.with` (#8).** `BEST_PRACTICES` §5f
