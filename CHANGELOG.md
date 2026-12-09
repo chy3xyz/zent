@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`ReadWritePool` replica circuit + `PoolSet` shard circuit (#7).**
+  `Options.on_replica_error` (`.fallback_primary` / `.fail` /
+  `.retry_other_replica`) with per-replica failure streak + cooldown;
+  `noteReplicaFailure` / `noteReplicaSuccess` / `probeReplicas`;
+  `read()` / `readIndex()` now fallible (`error.ReplicaUnavailable`).
+  `PoolSet` mirrors the circuit without cross-shard fallback
+  (`error.ShardUnavailable`, `poolForTenantChecked` / `driverForTenant`).
+  `Bridge.writePrometheusLabeled` + `Labels{ pool, role, replica, shard }`.
+  Compose: `postgres` (host **5434**, off `:5432` like MariaDB/3307) +
+  streaming `postgres-replica` (**5433**);
+  `tests/integration/read_write_pool.zig` (skip without standby;
+  `PG_REPLICA_DOWN=1` stops the replica and asserts probe + fallback).
+  Docs: `BEST_PRACTICES` §5f.
+
+### Fixed
+
+- **`scripts/bench-compare.sh` no longer divides by zero on diagnostic lines.**
+  Only table rows with a slash-name and positive integer `ns/op` enter the
+  baseline/compare path (v0.98.0 canary tripped on `#6 wait 30x12: …`).
+
 ## [0.98.0] - 2026-12-09
 
 ### Added

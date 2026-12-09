@@ -24,6 +24,11 @@ fi
 # Run benchmarks and emit "name ns_per_op" pairs from the table.
 # Note: the benchmark binary prints its table with std.debug.print (stderr),
 # so we capture stderr while discarding zig build's stdout.
+#
+# Only keep rows that look like the result table (`name  iterations  ns/op`).
+# Diagnostic lines from individual benches (`#6 wait 30x12: …`, `warning: …`)
+# used to land in the baseline as `$1,$3` garbage; a non-numeric / zero base
+# then made awk die with `division by zero` on the compare step (v0.98.0 CI).
 run_bench() {
     # Warmup run: the first process after build pays cold-start cost
     # (allocator/mmap/CPU frequency ramp) that skews ns/op upward.
@@ -33,7 +38,14 @@ run_bench() {
         echo "benchmark: zig build benchmark failed" >&2
         return 1
     }
-    printf '%s\n' "$out" | awk 'NR>2 { print $1, $3 }'
+    printf '%s\n' "$out" | awk '
+        # Table rows are right-aligned: name, iterations, ns/op — all three
+        # fields present, name contains a slash (builder/…, pool/…, …), and
+        # ns/op is a positive integer.
+        $1 ~ /^[A-Za-z0-9_.\/-]+\/[A-Za-z0-9_.\/-]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[1-9][0-9]*$/ {
+            print $1, $3
+        }
+    '
 }
 
 if [ "${1:-}" = "--save" ]; then
@@ -54,15 +66,20 @@ run_bench > "$tmp"
 fail=0
 while read -r name ns; do
     [ -n "$name" ] || continue
+    # Guard: current ns must be a positive integer (parser already filters, but
+    # keep the compare step hard against a hand-edited baseline).
+    case "$ns" in
+        ''|*[!0-9]*|0) continue ;;
+    esac
     base="$(awk -v n="$name" '$1==n { print $2; exit }' "$BASELINE")"
     if [ -z "$base" ]; then
         echo "NEW benchmark (no baseline): $name ${ns}ns/op"
         continue
     fi
-    if [ "$base" = "0" ]; then
-        continue
-    fi
-    regress="$(awk -v b="$base" -v c="$ns" 'BEGIN { printf "%.0f", (c-b)/b*100 }')"
+    case "$base" in
+        ''|*[!0-9]*|0) continue ;;
+    esac
+    regress="$(awk -v b="$base" -v c="$ns" 'BEGIN { if (b+0 == 0) { print 0; exit } printf "%.0f", (c-b)/b*100 }')"
     if [ "$regress" -gt "$THRESHOLD_PCT" ]; then
         echo "REGRESSION: $name ${base}ns -> ${ns}ns (+${regress}%)"
         fail=1

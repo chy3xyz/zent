@@ -26,6 +26,29 @@ const std = @import("std");
 /// last cumulative bucket. Matches common RED latency buckets for pool waits.
 pub const wait_bucket_ms = [_]u32{ 5, 10, 25, 50, 100, 250, 500, 1_000, 2_000, 5_000 };
 
+/// Extra Prometheus labels for a pool scrape (issue #7). `pool` is required;
+/// `role` / `replica` / `shard` distinguish primary vs replica-N vs shard-N
+/// when scraping a `ReadWritePool` or `PoolSet`.
+pub const Labels = struct {
+    pool: []const u8,
+    /// `"primary"` / `"replica"` — omit when the pool is neither.
+    role: ?[]const u8 = null,
+    /// Replica index when `role == "replica"`.
+    replica: ?usize = null,
+    /// Shard index when scraping a `PoolSet` member.
+    shard: ?usize = null,
+
+    /// Render `pool="…",role="…",…` into `buf`. Returns the written slice.
+    pub fn render(self: Labels, buf: *[192]u8) ![]const u8 {
+        var fbs = std.Io.Writer.fixed(buf);
+        try fbs.print("pool=\"{s}\"", .{self.pool});
+        if (self.role) |r| try fbs.print(",role=\"{s}\"", .{r});
+        if (self.replica) |i| try fbs.print(",replica=\"{d}\"", .{i});
+        if (self.shard) |i| try fbs.print(",shard=\"{d}\"", .{i});
+        return fbs.buffered();
+    }
+};
+
 /// Spin lock: metrics hooks must not need a pool `Io` (callbacks run outside
 /// the pool mutex, often on the caller's thread).
 const Lock = struct {
@@ -119,6 +142,12 @@ pub const Bridge = struct {
     /// Render OpenMetrics / Prometheus text for one named pool. `stats` is
     /// whatever `ConnPool(D).stats()` returns (duck-typed on the field names).
     pub fn writePrometheus(self: *Bridge, w: *std.Io.Writer, pool_name: []const u8, stats: anytype) !void {
+        return self.writePrometheusLabeled(w, .{ .pool = pool_name }, stats);
+    }
+
+    /// Like `writePrometheus`, with optional `role` / `replica` / `shard` labels
+    /// for a `ReadWritePool` or `PoolSet` member (issue #7).
+    pub fn writePrometheusLabeled(self: *Bridge, w: *std.Io.Writer, labels: Labels, stats: anytype) !void {
         self.mutex.lock();
         const snap = .{
             .borrow_total = self.borrow_total,
@@ -132,46 +161,49 @@ pub const Bridge = struct {
         };
         self.mutex.unlock();
 
+        var lab_buf: [192]u8 = undefined;
+        const lab = try labels.render(&lab_buf);
+
         try w.print("# HELP zent_pool_in_use Connections currently borrowed\n", .{});
         try w.print("# TYPE zent_pool_in_use gauge\n", .{});
-        try w.print("zent_pool_in_use{{pool=\"{s}\"}} {d}\n", .{ pool_name, stats.in_use });
+        try w.print("zent_pool_in_use{{{s}}} {d}\n", .{ lab, stats.in_use });
 
         try w.print("# HELP zent_pool_available Idle connections ready to borrow\n", .{});
         try w.print("# TYPE zent_pool_available gauge\n", .{});
-        try w.print("zent_pool_available{{pool=\"{s}\"}} {d}\n", .{ pool_name, stats.available });
+        try w.print("zent_pool_available{{{s}}} {d}\n", .{ lab, stats.available });
 
         try w.print("# HELP zent_pool_waiters Borrowers blocked on the pool condition\n", .{});
         try w.print("# TYPE zent_pool_waiters gauge\n", .{});
-        try w.print("zent_pool_waiters{{pool=\"{s}\"}} {d}\n", .{ pool_name, stats.waiters });
+        try w.print("zent_pool_waiters{{{s}}} {d}\n", .{ lab, stats.waiters });
 
         try w.print("# HELP zent_pool_oldest_borrow_ms Age of the oldest outstanding borrow\n", .{});
         try w.print("# TYPE zent_pool_oldest_borrow_ms gauge\n", .{});
-        try w.print("zent_pool_oldest_borrow_ms{{pool=\"{s}\"}} {d}\n", .{ pool_name, stats.oldest_borrow_ms });
+        try w.print("zent_pool_oldest_borrow_ms{{{s}}} {d}\n", .{ lab, stats.oldest_borrow_ms });
 
         // Prefer the live pool counter for exhausted (survives bridge reset);
         // also emit the bridge's onError-derived counter for wait-timeout split.
         try w.print("# HELP zent_pool_exhausted_total Borrows that gave up (pool counter)\n", .{});
         try w.print("# TYPE zent_pool_exhausted_total counter\n", .{});
-        try w.print("zent_pool_exhausted_total{{pool=\"{s}\"}} {d}\n", .{ pool_name, stats.exhausted_total });
+        try w.print("zent_pool_exhausted_total{{{s}}} {d}\n", .{ lab, stats.exhausted_total });
 
         try w.print("# HELP zent_pool_borrow_total Successful borrows observed by the bridge\n", .{});
         try w.print("# TYPE zent_pool_borrow_total counter\n", .{});
-        try w.print("zent_pool_borrow_total{{pool=\"{s}\"}} {d}\n", .{ pool_name, snap.borrow_total });
+        try w.print("zent_pool_borrow_total{{{s}}} {d}\n", .{ lab, snap.borrow_total });
 
         try w.print("# HELP zent_pool_release_total Releases observed by the bridge\n", .{});
         try w.print("# TYPE zent_pool_release_total counter\n", .{});
-        try w.print("zent_pool_release_total{{pool=\"{s}\"}} {d}\n", .{ pool_name, snap.release_total });
+        try w.print("zent_pool_release_total{{{s}}} {d}\n", .{ lab, snap.release_total });
 
         try w.print("# HELP zent_pool_wait_total Times a borrower parked (max_wait_ms > 0)\n", .{});
         try w.print("# TYPE zent_pool_wait_total counter\n", .{});
-        try w.print("zent_pool_wait_total{{pool=\"{s}\"}} {d}\n", .{ pool_name, snap.wait_total });
+        try w.print("zent_pool_wait_total{{{s}}} {d}\n", .{ lab, snap.wait_total });
 
         try w.print("# HELP zent_pool_error_total Borrow failures by kind\n", .{});
         try w.print("# TYPE zent_pool_error_total counter\n", .{});
-        try w.print("zent_pool_error_total{{pool=\"{s}\",kind=\"exhausted\"}} {d}\n", .{ pool_name, snap.exhausted_total });
-        try w.print("zent_pool_error_total{{pool=\"{s}\",kind=\"wait_timeout\"}} {d}\n", .{ pool_name, snap.wait_timeout_total });
-        try w.print("zent_pool_error_total{{pool=\"{s}\",kind=\"other\"}} {d}\n", .{
-            pool_name,
+        try w.print("zent_pool_error_total{{{s},kind=\"exhausted\"}} {d}\n", .{ lab, snap.exhausted_total });
+        try w.print("zent_pool_error_total{{{s},kind=\"wait_timeout\"}} {d}\n", .{ lab, snap.wait_timeout_total });
+        try w.print("zent_pool_error_total{{{s},kind=\"other\"}} {d}\n", .{
+            lab,
             snap.error_total -| (snap.exhausted_total + snap.wait_timeout_total),
         });
 
@@ -179,21 +211,21 @@ pub const Bridge = struct {
         try w.print("# TYPE zent_pool_borrow_wait_ms histogram\n", .{});
         inline for (wait_bucket_ms, 0..) |bound, i| {
             try w.print(
-                "zent_pool_borrow_wait_ms_bucket{{pool=\"{s}\",le=\"{d}\"}} {d}\n",
-                .{ pool_name, bound, snap.wait_buckets[i] },
+                "zent_pool_borrow_wait_ms_bucket{{{s},le=\"{d}\"}} {d}\n",
+                .{ lab, bound, snap.wait_buckets[i] },
             );
         }
         try w.print(
-            "zent_pool_borrow_wait_ms_bucket{{pool=\"{s}\",le=\"+Inf\"}} {d}\n",
-            .{ pool_name, snap.wait_buckets[wait_bucket_ms.len] },
+            "zent_pool_borrow_wait_ms_bucket{{{s},le=\"+Inf\"}} {d}\n",
+            .{ lab, snap.wait_buckets[wait_bucket_ms.len] },
         );
         try w.print(
-            "zent_pool_borrow_wait_ms_sum{{pool=\"{s}\"}} {d}\n",
-            .{ pool_name, snap.borrow_wait_ms_sum },
+            "zent_pool_borrow_wait_ms_sum{{{s}}} {d}\n",
+            .{ lab, snap.borrow_wait_ms_sum },
         );
         try w.print(
-            "zent_pool_borrow_wait_ms_count{{pool=\"{s}\"}} {d}\n",
-            .{ pool_name, snap.borrow_total },
+            "zent_pool_borrow_wait_ms_count{{{s}}} {d}\n",
+            .{ lab, snap.borrow_total },
         );
     }
 };
@@ -235,4 +267,15 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
     try testing.expect(std.mem.indexOf(u8, text, "kind=\"exhausted\"} 1") != null);
     try testing.expect(std.mem.indexOf(u8, text, "kind=\"wait_timeout\"} 1") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_wait_ms_count{pool=\"write\"} 3") != null);
+
+    var aw2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw2.deinit();
+    try bridge.writePrometheusLabeled(&aw2.writer, .{
+        .pool = "app",
+        .role = "replica",
+        .replica = 1,
+        .shard = 2,
+    }, FakeStats{});
+    const labeled = aw2.writer.buffered();
+    try testing.expect(std.mem.indexOf(u8, labeled, "pool=\"app\",role=\"replica\",replica=\"1\",shard=\"2\"") != null);
 }

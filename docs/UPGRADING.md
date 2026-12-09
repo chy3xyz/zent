@@ -613,3 +613,19 @@ failed undo instead of staying silent. A healthy connection almost never hits
 this; the change matters when the handle is already broken mid-transaction.
 Prefer `crud_helpers.withTx` (it already warns) over a hand-rolled
 `errdefer tx.rollback() catch {}`.
+
+### 13.12 `ReadWritePool` / `PoolSet` circuit (#7, unreleased)
+
+Shipped in v0.98.0 without a failure policy. Unreleased call-site edits:
+
+| Old (v0.98.0) | New |
+|---|---|
+| `ReadWritePool(D).init(&primary, &reads, opts)` | `try …init(allocator, &primary, &reads, opts)` + `defer rw.deinit()` |
+| `const d = rw.read();` | `const d = try rw.read();` — can answer `error.ReplicaUnavailable` under `.fail` / `.retry_other_replica` |
+| `PoolSet(D).init(a, n, pools)` | `…init(a, n, pools, .{})` (circuit options; defaults match the previous always-route behaviour until you trip a shard) |
+| `poolForKey` / `driverForKey` | same names; can answer `error.ShardUnavailable` when that shard's circuit is open — **no** cross-shard fallback |
+
+`readYourWrites()` / sticky-primary are unchanged (always primary). Wire
+`noteReplicaFailure` / `probeReplicas` (and the shard twins) from your request
+path or a timer; scrape with `writePrometheusLabeled` + `Labels`. PG
+primary/replica docker E2E is still open (`docs/OPEN_ITEMS.md`).

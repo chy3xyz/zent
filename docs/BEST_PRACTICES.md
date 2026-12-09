@@ -1215,7 +1215,9 @@ histograms and error counters via `Options.metrics`, and
 `exhausted_total` / `borrow_wait_ms_*`. Compatible with zmodu
 `PrometheusMetrics` (serve the text, or copy into the registry). Distinguish
 `PoolExhausted` vs `PoolWaitTimeout` vs other via
-`zent_pool_error_total{kind=…}`.
+`zent_pool_error_total{kind=…}`. For a `ReadWritePool` / `PoolSet` member use
+`writePrometheusLabeled` with `Labels{ .pool, .role, .replica, .shard }` so
+slow replicas and shards show up as separate series.
 
 ```zig
 var pool = try ConnPool(SQLiteDriver).init(allocator, .{
@@ -1274,16 +1276,42 @@ auto-routed (privacy / interceptors / transactions stay on one driver). After a
 write call `noteWrite()` (or use `readYourWrites()` for that request):
 
 ```zig
-var rw = zent.sql_read_write_pool.ReadWritePool(Pg).init(&primary, &.{&replica}, .{ .sticky_ms = 1_000 });
+var rw = try zent.sql_read_write_pool.ReadWritePool(Pg).init(allocator, &primary, &.{&replica}, .{
+    .sticky_ms = 1_000,
+    .on_replica_error = .fallback_primary, // or .fail / .retry_other_replica
+    .circuit_failures = 3,
+    .circuit_cooldown_ms = 5_000,
+});
+defer rw.deinit();
 const write_drv = rw.write();
 rw.noteWrite();
-const read_drv = rw.read(); // primary while sticky, else round-robin replica
+const read_drv = try rw.read(); // primary while sticky; skips open circuits
 ```
 
-Replica failure policy is the caller's: keep a health check on the replica pool
-and either fall back to `readYourWrites()` or return 503 — do not serve stale
-data silently. LSN wait is deferred; sticky-primary covers same-request
-read-your-writes (issue #4).
+`on_replica_error`: `.fallback_primary` (default) serves primary when every
+replica is tripped; `.fail` returns `error.ReplicaUnavailable` (map to 503);
+`.retry_other_replica` walks peers first and fails only when none remain.
+Call `noteReplicaFailure(i)` / `noteReplicaSuccess(i)` from your request path
+(or `probeReplicas()` on a timer). Sticky and `readYourWrites()` always hit
+primary — they do not consult the circuit. LSN wait is deferred (issue #4/#7).
+
+**Local PG primary + replica.** `compose.yaml` starts `postgres` (host **5434**)
+and `postgres-replica` (**5433**). Primary is remapped off `:5432` so a local
+Homebrew `postgres` cannot silently absorb `PG_DSN` while the standby streams
+from the compose primary. After `docker compose up -d`:
+
+```bash
+PG_DSN="host=127.0.0.1 port=5434 dbname=zent_test user=postgres password=postgres" \
+PG_REPLICA_DSN="host=127.0.0.1 port=5433 dbname=zent_test user=postgres password=postgres" \
+zig build test-integration
+```
+
+`tests/integration/read_write_pool.zig` skips when the standby is absent (CI
+without a replica stays green). Live-stop failover: start the standby, then
+`PG_REPLICA_DOWN=1 zig build test-integration` (the case runs
+`docker compose stop postgres-replica` and asserts `probeReplicas` +
+`fallback_primary`). If the primary volume predates the replication init
+script: `docker compose down -v && docker compose up -d`.
 
 **String keys (`StringShardRouter` + `PoolSet`).** For conversation / user ids:
 
@@ -1291,14 +1319,21 @@ read-your-writes (issue #4).
 var keys = try zent.shard.StringShardRouter.init(allocator, 4);
 defer keys.deinit();
 try keys.assign("si_a_b", 0);
-var set = try zent.shard.PoolSet(Pg).init(allocator, 4, &.{ &p0, &p1, &p2, &p3 });
+var set = try zent.shard.PoolSet(Pg).init(allocator, 4, &.{ &p0, &p1, &p2, &p3 }, .{
+    .circuit_failures = 3,
+    .circuit_cooldown_ms = 5_000,
+});
 defer set.deinit();
-const drv = try set.driverForKey(&keys, "sg_42"); // hash fallback when unassigned
+const drv = try set.driverForKey(&keys, "sg_42"); // hash fallback; ShardUnavailable if tripped
 ```
 
-Empty keys are refused (`EmptyShardKey`). Rebalance with `keys.move`; zent does
-not move rows — dual-write / backfill stays in the app (issue #5). The i64
-`ShardRouter` / `ShardSet` path is unchanged.
+Empty keys are refused (`EmptyShardKey`). A tripped shard returns
+`error.ShardUnavailable` — there is **no** cross-shard fallback (wrong data).
+Replace the pool under `at(i)` and `noteShardSuccess(i)` when it recovers;
+`probeShards()` pings every member. Rebalance with `keys.move`; zent does not
+move rows — dual-write / backfill stays in the app (issue #5). The i64
+`ShardRouter` / `ShardSet` path is unchanged; use `poolForTenantChecked` /
+`driverForTenant` when a dead shard must surface 503.
 
 ## 5g. Eager loading (`WithEdge`)
 

@@ -21,15 +21,16 @@
 //!   defer keys.deinit();
 //!   try keys.assign("si_a_b", 0);
 //!   const idx = keys.route("sg_42");           // stable hash fallback
-//!   var pools = try zent.shard.PoolSet(Pg).init(allocator, keys.shard_count, &.{ &p0, &p1, &p2, &p3 });
+//!   var pools = try zent.shard.PoolSet(Pg).init(allocator, keys.shard_count, &.{ &p0, &p1, &p2, &p3 }, .{});
 //!   defer pools.deinit();
-//!   const drv = pools.driverForKey(&keys, "si_a_b");
+//!   const drv = try pools.driverForKey(&keys, "si_a_b");
 
 const std = @import("std");
 const codegen = @import("../codegen/client.zig");
 const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
 const pool_mod = @import("../sql/pool.zig");
 const driver = @import("../sql/driver.zig");
+const walltime = @import("../sql/walltime.zig");
 
 /// Tenant-to-shard routing: explicit map first, hash fallback otherwise.
 pub const ShardRouter = struct {
@@ -166,28 +167,63 @@ pub const StringShardRouter = struct {
 /// **not** owned — the caller creates, sizes and deinits each one (so a dead
 /// shard's pool can be replaced without tearing down the set). Pair with
 /// `StringShardRouter` or `ShardRouter` (cast i64 route to index).
+///
+/// Per-shard circuit (issue #7): consecutive `noteShardFailure` trips a shard
+/// for `circuit_cooldown_ms`. There is **no** cross-shard fallback — routing
+/// another key's data to a healthy peer would be wrong — so an open circuit
+/// surfaces `error.ShardUnavailable` (map to 503). Replace the pool under
+/// `at(i)` and call `noteShardSuccess(i)` when the shard is back.
 pub fn PoolSet(comptime D: type) type {
     const Pool = pool_mod.ConnPool(D);
     return struct {
         const Self = @This();
 
+        pub const Options = struct {
+            /// Consecutive `noteShardFailure` calls before a shard trips.
+            circuit_failures: u32 = 3,
+            /// How long a tripped shard stays out, in ms.
+            circuit_cooldown_ms: u32 = 5_000,
+        };
+
         allocator: std.mem.Allocator,
         pools: []*Pool,
+        options: Options,
+        fail_counts: []std.atomic.Value(u32),
+        unhealthy_until_ms: []std.atomic.Value(i64),
+        /// How many times a routed request hit an open circuit.
+        shard_unhealthy_total: std.atomic.Value(u64) = .init(0),
 
-        pub fn init(allocator: std.mem.Allocator, shard_count: usize, pools: []const *Pool) !Self {
+        pub fn init(allocator: std.mem.Allocator, shard_count: usize, pools: []const *Pool, options: Options) !Self {
             if (shard_count == 0) return error.InvalidShardCount;
             if (pools.len != shard_count) return error.ShardCountMismatch;
+            const owned = try allocator.dupe(*Pool, pools);
+            errdefer allocator.free(owned);
+            const fails = try allocator.alloc(std.atomic.Value(u32), shard_count);
+            errdefer allocator.free(fails);
+            const until = try allocator.alloc(std.atomic.Value(i64), shard_count);
+            errdefer allocator.free(until);
+            for (fails, until) |*f, *u| {
+                f.* = .init(0);
+                u.* = .init(0);
+            }
             return .{
                 .allocator = allocator,
-                .pools = try allocator.dupe(*Pool, pools),
+                .pools = owned,
+                .options = options,
+                .fail_counts = fails,
+                .unhealthy_until_ms = until,
             };
         }
 
         pub fn deinit(self: *Self) void {
+            self.allocator.free(self.fail_counts);
+            self.allocator.free(self.unhealthy_until_ms);
             self.allocator.free(self.pools);
             self.* = undefined;
         }
 
+        /// Raw pool pointer — does **not** consult the circuit. Prefer
+        /// `poolForKey` / `poolForTenantChecked` for request paths.
         pub fn at(self: *Self, index: usize) *Pool {
             std.debug.assert(index < self.pools.len);
             return self.pools[index];
@@ -197,16 +233,70 @@ pub fn PoolSet(comptime D: type) type {
             return self.at(index).asDriver();
         }
 
+        pub fn noteShardFailure(self: *Self, index: usize) void {
+            if (index >= self.pools.len) return;
+            const n = self.fail_counts[index].fetchAdd(1, .monotonic) + 1;
+            if (n >= self.options.circuit_failures) {
+                const until = walltime.nowMilli() + @as(i64, @intCast(self.options.circuit_cooldown_ms));
+                self.unhealthy_until_ms[index].store(until, .release);
+                _ = self.shard_unhealthy_total.fetchAdd(1, .monotonic);
+            }
+        }
+
+        pub fn noteShardSuccess(self: *Self, index: usize) void {
+            if (index >= self.pools.len) return;
+            self.fail_counts[index].store(0, .release);
+            self.unhealthy_until_ms[index].store(0, .release);
+        }
+
+        pub fn isShardUnhealthy(self: *const Self, index: usize) bool {
+            if (index >= self.pools.len) return true;
+            const until = self.unhealthy_until_ms[index].load(.acquire);
+            if (until == 0) return false;
+            return walltime.nowMilli() < until;
+        }
+
+        /// Ping every shard; failures feed the circuit, successes clear it.
+        pub fn probeShards(self: *Self) void {
+            for (self.pools, 0..) |pool, i| {
+                pool.asDriver().ping() catch {
+                    self.noteShardFailure(i);
+                    continue;
+                };
+                self.noteShardSuccess(i);
+            }
+        }
+
+        fn requireHealthy(self: *Self, index: usize) error{ShardUnavailable}!void {
+            if (!self.isShardUnhealthy(index)) return;
+            _ = self.shard_unhealthy_total.fetchAdd(1, .monotonic);
+            return error.ShardUnavailable;
+        }
+
         pub fn poolForKey(self: *Self, router: *const StringShardRouter, key: []const u8) !*Pool {
-            return self.at(try router.route(key));
+            const index = try router.route(key);
+            try self.requireHealthy(index);
+            return self.at(index);
         }
 
         pub fn driverForKey(self: *Self, router: *const StringShardRouter, key: []const u8) !driver.Driver {
             return (try self.poolForKey(router, key)).asDriver();
         }
 
+        /// Infallible route — does **not** consult the circuit (legacy shape).
+        /// Prefer `poolForTenantChecked` when a dead shard must surface 503.
         pub fn poolForTenant(self: *Self, router: *const ShardRouter, tenant_id: i64) *Pool {
             return self.at(router.route(tenant_id));
+        }
+
+        pub fn poolForTenantChecked(self: *Self, router: *const ShardRouter, tenant_id: i64) error{ShardUnavailable}!*Pool {
+            const index = router.route(tenant_id);
+            try self.requireHealthy(index);
+            return self.at(index);
+        }
+
+        pub fn driverForTenant(self: *Self, router: *const ShardRouter, tenant_id: i64) error{ShardUnavailable}!driver.Driver {
+            return (try self.poolForTenantChecked(router, tenant_id)).asDriver();
         }
     };
 }
@@ -480,11 +570,27 @@ test "StringShardRouter move is idempotent and PoolSet routes by key" {
     defer p1.deinit();
 
     const pools_arr = [_]*Pool{ &p0, &p1 };
-    var set = try PoolSet(SQLiteDriver).init(allocator, 2, &pools_arr);
+    var set = try PoolSet(SQLiteDriver).init(allocator, 2, &pools_arr, .{});
     defer set.deinit();
     const expected: *Pool = if (hash == 0) &p0 else &p1;
     try testing.expect((try set.poolForKey(&router, "si_a_b")) == expected);
     try testing.expectError(error.EmptyShardKey, set.driverForKey(&router, ""));
+
+    // Per-shard circuit: trip the routed shard → ShardUnavailable; peer key
+    // on the other shard still works (no cross-shard fallback).
+    const bad_idx = try router.route("si_a_b");
+    var set2 = try PoolSet(SQLiteDriver).init(allocator, 2, &pools_arr, .{
+        .circuit_failures = 1,
+        .circuit_cooldown_ms = 60_000,
+    });
+    defer set2.deinit();
+    set2.noteShardFailure(bad_idx);
+    try testing.expect(set2.isShardUnhealthy(bad_idx));
+    try testing.expectError(error.ShardUnavailable, set2.poolForKey(&router, "si_a_b"));
+    // Force a key onto the healthy peer via assign so the other shard is hit.
+    const peer: usize = if (bad_idx == 0) 1 else 0;
+    try router.assign("si_peer", peer);
+    try testing.expect((try set2.poolForKey(&router, "si_peer")) == set2.at(peer));
 }
 
 test "StringShardRouter hash distribution is not collapsed onto one shard" {

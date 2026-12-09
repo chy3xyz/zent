@@ -5,7 +5,8 @@
 #
 # then, in another shell:
 #
-#   PG_DSN="host=127.0.0.1 dbname=zent_test user=postgres password=postgres" \
+#   PG_DSN="host=127.0.0.1 port=5434 dbname=zent_test user=postgres password=postgres" \
+#   PG_REPLICA_DSN="host=127.0.0.1 port=5433 dbname=zent_test user=postgres password=postgres" \
 #   MYSQL_HOST=127.0.0.1 MYSQL_PORT=3307 MYSQL_USER=root MYSQL_PASS=root MYSQL_DB=zent_test \
 #   zig build test-integration
 #
@@ -25,6 +26,17 @@
 # connect works; `MYSQL_SSL_MODE=disabled` remains an escape hatch (honoured
 # by `tests/integration/mysql.zig` and `dialect_matrix.zig`). Do not treat a
 # green local MySQL 8 run as CI-equivalent.
+#
+# PostgreSQL primary + streaming replica (issue #7): host **5434** / **5433**.
+# Primary is remapped off host **5432** for the same reason MariaDB is on
+# 3307 — a Homebrew / local `postgres` often already owns `:5432`, and
+# `PG_DSN=host=127.0.0.1` would silently hit that server while the replica on
+# `:5433` streams from the compose primary (writes never appear on the standby).
+# The replica takes a `pg_basebackup` on first boot — if the primary volume was
+# created *before* `docker/postgres/primary-init.sh` existed, recreate it:
+#   docker compose down -v && docker compose up -d
+# Failover E2E that needs a dead replica: `PG_REPLICA_DOWN=1` (the case runs
+# `docker compose stop postgres-replica` itself).
 
 services:
   postgres:
@@ -33,13 +45,49 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: zent_test
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - hot_standby=on
+    volumes:
+      - ./docker/postgres/primary-init.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
     ports:
-      - "5432:5432"
+      - "5434:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+
+  postgres-replica:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: zent_test
+      PRIMARY_HOST: postgres
+      REPLICATOR_PASSWORD: replicator
+      # Keep the same password the app uses on the primary (basebackup -R
+      # copies auth; standby accepts the primary's roles).
+      PGPASSWORD: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/replica-entrypoint.sh"]
+    volumes:
+      - ./docker/postgres/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres && psql -U postgres -d zent_test -tAc \"SELECT pg_is_in_recovery()\" | grep -q t"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
 
   mariadb:
     image: mariadb:10.11
