@@ -5,6 +5,7 @@
 dialect_matrix.test.dialect matrix: one operation, one answer, three dialects
 postgres.test.Postgres: PG-specific types (TIMESTAMPTZ, JSONB, UUID, BYTEA)
 postgres.test.Postgres: Update edge writes maintain M2M and O2M associations
+postgres.test.Postgres: Update.Modify as+join multi-table SET
 postgres.test.Postgres: a BYTEA column reads back the bytes it was written with
 postgres.test.Postgres: a declared vector(1536) column is drift-free when pgvector is installed
 postgres.test.Postgres: a lost connection is marked dead instead of returned to the pool

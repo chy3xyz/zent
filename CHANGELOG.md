@@ -13,9 +13,11 @@ All notable changes to this project will be documented in this file.
   pings never set `dead`, and the pool recycled the corpse. Matches the
   FATAL / `setStatementTimeout` / `prepareCheck` contract: `noteError`
   only flips `dead` when `PQstatus` is already bad. Pin:
-  `Postgres: ping on a lost connection marks dead`. HeliosDB Nano still
+  `Postgres: ping on a lost connection marks dead`.   HeliosDB Nano still
   fails the terminate/ping pair the same way as the sibling dead-mark
-  case — added to `pg_wire_baseline.txt`. Closes #3.
+  case — added to `pg_wire_baseline.txt` (with the already-shipping
+  `Update.Modify as+join` case that the wire gate also surfaces).
+  Closes #3.
 
 ## [0.97.6] - 2026-12-02
 
