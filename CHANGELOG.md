@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Consumer pool env interop + `Options.with` (#8).** `BEST_PRACTICES` §5f
+  documents the zmodu APP_CONFIG key set (`ZENT_POOL_*`,
+  `ZENT_POOL_PRESET=production`, `PG_REPLICA_DSN` / `DB_REPLICA_URL`), states
+  that reading env is the app's job, and that pool size / `connect` are
+  restart-only (not hot-reloadable). `ConnPool.Options.with(.{…})` overlays
+  named fields onto `productionRecommended()` without touching the
+  environment.
+- **CI `integration-rw` job (#7).** Compose primary (:5434) + streaming
+  replica (:5433) with `PG_REPLICA_DSN` so
+  `tests/integration/read_write_pool.zig` runs on every push instead of
+  skipping.
+
 ## [0.99.0] - 2026-12-09
 
 ### Added

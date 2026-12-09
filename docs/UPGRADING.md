@@ -614,9 +614,9 @@ this; the change matters when the handle is already broken mid-transaction.
 Prefer `crud_helpers.withTx` (it already warns) over a hand-rolled
 `errdefer tx.rollback() catch {}`.
 
-### 13.12 `ReadWritePool` / `PoolSet` circuit (#7, unreleased)
+### 13.12 `ReadWritePool` / `PoolSet` circuit (#7, v0.99.0)
 
-Shipped in v0.98.0 without a failure policy. Unreleased call-site edits:
+Shipped in v0.98.0 without a failure policy. v0.99.0 call-site edits:
 
 | Old (v0.98.0) | New |
 |---|---|
@@ -627,5 +627,15 @@ Shipped in v0.98.0 without a failure policy. Unreleased call-site edits:
 
 `readYourWrites()` / sticky-primary are unchanged (always primary). Wire
 `noteReplicaFailure` / `probeReplicas` (and the shard twins) from your request
-path or a timer; scrape with `writePrometheusLabeled` + `Labels`. PG
-primary/replica docker E2E is still open (`docs/OPEN_ITEMS.md`).
+path or a timer; scrape with `writePrometheusLabeled` + `Labels`. Local + CI
+compose E2E: `BEST_PRACTICES` §5f / job `integration-rw`.
+
+### 13.13 Pool env keys + size not hot-reloadable (#8, unreleased)
+
+zent still does not read the environment. Apps (zmodu `loadZentPool`) map
+`ZENT_POOL_*` / `ZENT_POOL_PRESET=production` onto `Options` /
+`productionRecommended()`, and replica DSNs as `PG_REPLICA_DSN` or
+`DB_REPLICA_URL`. Prefer `opts.with(.{ .max_connections = n })` over mutating
+a shared live options value when composing from env. **Pool size and the
+connect factory are restart-only** — writing `max_connections` after `init`
+does not grow the pool.

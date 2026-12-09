@@ -1200,7 +1200,31 @@ const drv = pool.asDriver();
 true`, `min_connections = 4`, `max_connections = 16`, idle/lifetime caps. Size
 `max_connections` so `instances × max_connections` fits the server; for a write
 half-pool pattern (zim) use something like `min(max_conns/2, 16)` and keep
-`max_wait_ms` non-zero.
+`max_wait_ms` non-zero. Field overlays from env belong in the app — see
+**Consumer env 约定** below; `Options.with(.{ .max_connections = n })` is the
+pure-value helper when you prefer not to mutate a local `opts`.
+
+**Consumer env 约定 (interop with zmodu APP_CONFIG).** zent does **not** read
+the environment. Mapping env → `ConnPool.Options` / DSNs is the application's
+job (zmodu: `loadZentPool` / `ZENT_POOL_PRESET=production` →
+`productionRecommended()`). Keep these key names so zent / zmodu / zim do not
+invent a third dialect:
+
+| Kind | Keys |
+|---|---|
+| Shared SQL surface (with sqlx) | `DB_DRIVER`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS` / `DB_PASSWORD`, `DB_NAME` / `DB_DATABASE`; PostgreSQL also `DB_POSTGRES_CONNINFO` or `DATABASE_URL` (libpq `PG*` remain accepted aliases) |
+| Pool sizing / behaviour | `ZENT_POOL_MIN`, `ZENT_POOL_MAX`, `ZENT_POOL_MAX_WAIT_MS`, `ZENT_POOL_MAX_IDLE_SECS`, `ZENT_POOL_MAX_LIFETIME_SECS`, `ZENT_POOL_HEALTH_CHECK_ON_BORROW`, `ZENT_POOL_PRESET=production` |
+| Read replica | `PG_REPLICA_DSN` (integration tests / libpq conninfo) or `DB_REPLICA_URL` (URI form) — same standby, two spellings |
+
+Cross-repo: [zmodu `docs/guide/APP_CONFIG.md`](https://github.com/chy3xyz/zmodu/blob/master/docs/guide/APP_CONFIG.md) §1.1–1.2.
+
+**Pool size is not hot-reloadable.** `init` calls `ensureTotalCapacity` for
+`max_connections` and warms `min_connections` once. Changing those fields (or
+swapping `connect` / `connectCtx`) on a live `ConnPool` is **not** a supported
+resize — restart the process (or build a new pool and drain the old one).
+Timeouts and app-level feature flags can still move without touching the pool.
+A future dynamic-grow feature would be a separate issue; do not treat silent
+field writes as that feature.
 
 **Concurrency acceptance (#6).** `zig build benchmark` includes
 `pool/concurrent_wait_30x12` (30 workers, 12 slots, `max_wait_ms=2000` → **0**
@@ -1306,9 +1330,11 @@ PG_REPLICA_DSN="host=127.0.0.1 port=5433 dbname=zent_test user=postgres password
 zig build test-integration
 ```
 
-`tests/integration/read_write_pool.zig` skips when the standby is absent (CI
-without a replica stays green). Live-stop failover: start the standby, then
-`PG_REPLICA_DOWN=1 zig build test-integration` (the case runs
+`tests/integration/read_write_pool.zig` skips when the standby is absent (the
+plain `test` / `integration-db` jobs stay green without one). The CI job
+`integration-rw` brings compose primary+replica up and sets `PG_DSN` /
+`PG_REPLICA_DSN` so those cases actually run. Live-stop failover: start the
+standby, then `PG_REPLICA_DOWN=1 zig build test-integration` (the case runs
 `docker compose stop postgres-replica` and asserts `probeReplicas` +
 `fallback_primary`). If the primary volume predates the replication init
 script: `docker compose down -v && docker compose up -d`.

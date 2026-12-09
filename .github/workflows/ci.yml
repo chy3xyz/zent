@@ -157,6 +157,58 @@ jobs:
       - name: Integration tests with real databases
         run: zig build test-integration --summary all
 
+  # Primary+replica path for ReadWritePool / PoolSet (issue #7). GHA `services:`
+  # cannot express a streaming standby that basebackups from a sibling, so this
+  # job uses the repo compose file (host 5434 / 5433). Without PG_REPLICA_DSN the
+  # RW cases skip; with it they must pass.
+  integration-rw:
+    name: Integration ReadWritePool (PG primary+replica)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: ${{ runner.os }}-zig-0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/sql/sqlite3_include.h', 'src/sql/pg_include.h', 'src/sql/mysql_include.h') }}
+          restore-keys: |
+            ${{ runner.os }}-zig-0.17.1-
+          enableCrossOsArchive: true
+
+      - name: Install native database clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev libpq-dev
+
+      - name: Start compose postgres + streaming replica
+        run: |
+          set -euo pipefail
+          docker compose up -d postgres postgres-replica
+          for _ in $(seq 1 60); do
+            if docker compose exec -T postgres-replica \
+              psql -U postgres -d zent_test -tAc "SELECT pg_is_in_recovery()" 2>/dev/null | grep -q t; then
+              echo "postgres-replica is in recovery on :5433"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "replica did not become ready:" >&2
+          docker compose ps >&2
+          docker compose logs postgres postgres-replica >&2
+          exit 1
+
+      - name: Integration tests with PG_REPLICA_DSN
+        env:
+          PG_DSN: "host=127.0.0.1 port=5434 dbname=zent_test user=postgres password=postgres"
+          PG_REPLICA_DSN: "host=127.0.0.1 port=5433 dbname=zent_test user=postgres password=postgres"
+        run: zig build test-integration --summary all
+
   pg-wire:
     name: PostgreSQL-wire compatibility (HeliosDB Nano)
     runs-on: ubuntu-latest

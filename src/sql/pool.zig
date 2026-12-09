@@ -172,6 +172,19 @@ pub fn ConnPool(comptime D: type) type {
                     .retry_backoff_ms = 100,
                 };
             }
+
+            /// Return a copy of `self` with every field present on `patch`
+            /// overwritten. `patch` is an anonymous struct (or another
+            /// `Options`) — typically the few knobs an env loader sets after
+            /// `productionRecommended()` (issue #8). Does not read the
+            /// environment; does not resize a live pool.
+            pub fn with(self: Options, patch: anytype) Options {
+                var out = self;
+                inline for (@typeInfo(@TypeOf(patch)).@"struct".field_names) |name| {
+                    @field(out, name) = @field(patch, name);
+                }
+                return out;
+            }
         };
 
         /// A pooled connection entry wrapping the driver with bookkeeping metadata.
@@ -1670,6 +1683,18 @@ test "ConnPool.Options.productionRecommended queues on saturation" {
     // non-blocking PoolExhausted cliff.
     try std.testing.expectError(error.PoolWaitTimeout, pool.borrowWithTimeout(20));
     pool.release(c1);
+}
+
+test "ConnPool.Options.with overlays named fields" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const base = ConnPool(SQLiteDriver).Options.productionRecommended();
+    const opts = base.with(.{ .min_connections = 2, .max_connections = 8, .max_wait_ms = 500 });
+    try std.testing.expectEqual(@as(usize, 2), opts.min_connections);
+    try std.testing.expectEqual(@as(usize, 8), opts.max_connections);
+    try std.testing.expectEqual(@as(u32, 500), opts.max_wait_ms);
+    // Untouched production defaults remain.
+    try std.testing.expect(opts.health_check_on_borrow);
+    try std.testing.expectEqual(@as(u32, 300), opts.max_idle_secs);
 }
 
 test "ConnPool metrics hooks fire" {
