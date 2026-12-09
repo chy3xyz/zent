@@ -14,6 +14,9 @@ All notable changes to this project will be documented in this file.
   `zent_pool_*` OpenMetrics text (`in_use` / `available` / `waiters` /
   `oldest_borrow_ms` / `exhausted_total` / borrow-wait histogram /
   `error_total{kind}`). Docs: `BEST_PRACTICES` §5f; demo: `examples/pool`.
+  Benchmarks: `pool/concurrent_wait_30x12` (30 workers / 12 slots /
+  `max_wait_ms=2000` → 0 exhausted, prints max/p99 wait) and
+  `pool/concurrent_noblock_cliff` (documents the fail-fast cliff).
 - **`StringShardRouter` + `PoolSet` (#5).** Stable FNV-1a string-key routing
   with explicit assign/move; empty keys refused. `PoolSet(D)` holds borrowed
   `ConnPool` pointers and exposes `driverForKey` / `poolForTenant`. i64

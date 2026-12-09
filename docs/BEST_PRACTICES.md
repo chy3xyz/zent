@@ -1202,6 +1202,12 @@ true`, `min_connections = 4`, `max_connections = 16`, idle/lifetime caps. Size
 half-pool pattern (zim) use something like `min(max_conns/2, 16)` and keep
 `max_wait_ms` non-zero.
 
+**Concurrency acceptance (#6).** `zig build benchmark` includes
+`pool/concurrent_wait_30x12` (30 workers, 12 slots, `max_wait_ms=2000` → **0**
+`PoolExhausted`, prints max/p99 wait) and `pool/concurrent_noblock_cliff`
+(same shape with `max_wait_ms=0` while every slot is held → expects
+`PoolExhausted`). The wait case fails the suite if any borrow exhausts.
+
 **Prometheus bridge.** `zent.sql_pool_metrics.Bridge` accumulates borrow-wait
 histograms and error counters via `Options.metrics`, and
 `bridge.writePrometheus(writer, "write", pool.stats())` emits
