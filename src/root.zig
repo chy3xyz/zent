@@ -34,6 +34,12 @@ pub const sql_mysql = @import("sql/mysql.zig");
 pub const migrate = @import("migrate.zig");
 pub const sql_schema = migrate;
 pub const sql_pool = @import("sql/pool.zig");
+/// Prometheus / OpenMetrics bridge over `ConnPool.stats` + metrics callbacks
+/// (`zent.sql_pool_metrics.Bridge`). See issue #6.
+pub const sql_pool_metrics = @import("sql/pool_metrics.zig");
+/// Explicit primary + read-replica pool set (`write` / `read` /
+/// `readYourWrites` + sticky-primary window). See issue #4.
+pub const sql_read_write_pool = @import("sql/read_write_pool.zig");
 pub const sql_explain = @import("sql/explain.zig");
 /// Validate a raw statement without running it: `checkStatement` prepares it
 /// with the driver and discards it. See `sql/statement.zig` for what each

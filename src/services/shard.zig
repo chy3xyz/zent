@@ -1,9 +1,10 @@
-//! Shard routing for zent - maps a tenant_id to a per-shard generated
-//! Client. Pure routing (explicit tenant -> shard map with hash fallback),
-//! mirroring zmsaas/zigmodu ShardRouter without sqlx connection pools:
-//! the app opens one driver per shard and hands the clients to `ShardSet`.
+//! Shard routing for zent - maps a tenant_id (or a string key) to a per-shard
+//! generated Client or connection pool. Pure routing (explicit map with hash
+//! fallback), mirroring zmsaas/zigmodu ShardRouter without owning sqlx pools:
+//! the app opens one driver / pool per shard and hands them to `ShardSet` /
+//! `PoolSet`.
 //!
-//! Usage:
+//! Usage (i64 tenant):
 //!   const Shards = zent.shard.ShardSet(infos);
 //!   var router = try zent.shard.ShardRouter.init(allocator, 2);
 //!   defer router.deinit();
@@ -14,10 +15,21 @@
 //!   var shards = try Shards.init(allocator, router, &.{ client_a, client_b });
 //!   defer shards.deinit();
 //!   const client = shards.clientForTenant(tenant_id);  // routed *Client
+//!
+//! Usage (string key — conversation_id / user_id, issue #5):
+//!   var keys = try zent.shard.StringShardRouter.init(allocator, 4);
+//!   defer keys.deinit();
+//!   try keys.assign("si_a_b", 0);
+//!   const idx = keys.route("sg_42");           // stable hash fallback
+//!   var pools = try zent.shard.PoolSet(Pg).init(allocator, keys.shard_count, &.{ &p0, &p1, &p2, &p3 });
+//!   defer pools.deinit();
+//!   const drv = pools.driverForKey(&keys, "si_a_b");
 
 const std = @import("std");
 const codegen = @import("../codegen/client.zig");
 const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+const pool_mod = @import("../sql/pool.zig");
+const driver = @import("../sql/driver.zig");
 
 /// Tenant-to-shard routing: explicit map first, hash fallback otherwise.
 pub const ShardRouter = struct {
@@ -74,6 +86,130 @@ pub const ShardRouter = struct {
         return true;
     }
 };
+
+/// FNV-1a 64-bit over arbitrary bytes — stable across process restarts, good
+/// enough for shard placement (not a crypto hash).
+fn fnv1a64(bytes: []const u8) u64 {
+    var hash: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        hash ^= b;
+        hash *%= 0x100000001b3;
+    }
+    return hash;
+}
+
+/// String-key twin of `ShardRouter` for conversation / user ids (`si_…`,
+/// `sg_…`, opaque tokens). Explicit `assign` wins; otherwise FNV-1a over the
+/// key bytes. An **empty** key is refused (`error.EmptyShardKey`) — there is
+/// no portable meaning for "no id", and hashing `""` would silently pile every
+/// blank caller onto shard 0.
+pub const StringShardRouter = struct {
+    allocator: std.mem.Allocator,
+    shard_count: usize,
+    /// Owned keys (allocator.dupe on assign).
+    key_map: std.StringHashMap(usize),
+
+    pub fn init(allocator: std.mem.Allocator, shard_count: usize) !StringShardRouter {
+        if (shard_count == 0) return error.InvalidShardCount;
+        return .{
+            .allocator = allocator,
+            .shard_count = shard_count,
+            .key_map = std.StringHashMap(usize).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *StringShardRouter) void {
+        var it = self.key_map.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.key_map.deinit();
+        self.* = undefined;
+    }
+
+    /// Pin a key to a shard. The key bytes are copied; empty keys are refused.
+    pub fn assign(self: *StringShardRouter, key: []const u8, shard_index: usize) !void {
+        if (key.len == 0) return error.EmptyShardKey;
+        if (shard_index >= self.shard_count) return error.InvalidShardIndex;
+        // Lookup by content: updating an existing entry keeps the owned key.
+        if (self.key_map.contains(key)) {
+            try self.key_map.put(key, shard_index);
+            return;
+        }
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try self.key_map.put(owned, shard_index);
+    }
+
+    /// Explicit map wins; otherwise a stable FNV-1a hash. Empty → `EmptyShardKey`.
+    pub fn route(self: *const StringShardRouter, key: []const u8) !usize {
+        if (key.len == 0) return error.EmptyShardKey;
+        if (self.key_map.get(key)) |idx| return idx;
+        std.debug.assert(self.shard_count > 0);
+        return @intCast(fnv1a64(key) % self.shard_count);
+    }
+
+    /// Idempotent rebalance. Returns true when the mapping changed.
+    pub fn move(self: *StringShardRouter, key: []const u8, new_index: usize) !bool {
+        if (key.len == 0) return error.EmptyShardKey;
+        if (new_index >= self.shard_count) return error.InvalidShardIndex;
+        const cur = try self.route(key);
+        if (cur == new_index) {
+            // Still pin explicitly so a later shard_count change cannot move it.
+            if (self.key_map.get(key) == null) try self.assign(key, new_index);
+            return false;
+        }
+        try self.assign(key, new_index);
+        return true;
+    }
+};
+
+/// N borrowed `ConnPool(D)` pointers selected by a router index. Pools are
+/// **not** owned — the caller creates, sizes and deinits each one (so a dead
+/// shard's pool can be replaced without tearing down the set). Pair with
+/// `StringShardRouter` or `ShardRouter` (cast i64 route to index).
+pub fn PoolSet(comptime D: type) type {
+    const Pool = pool_mod.ConnPool(D);
+    return struct {
+        const Self = @This();
+
+        allocator: std.mem.Allocator,
+        pools: []*Pool,
+
+        pub fn init(allocator: std.mem.Allocator, shard_count: usize, pools: []const *Pool) !Self {
+            if (shard_count == 0) return error.InvalidShardCount;
+            if (pools.len != shard_count) return error.ShardCountMismatch;
+            return .{
+                .allocator = allocator,
+                .pools = try allocator.dupe(*Pool, pools),
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.free(self.pools);
+            self.* = undefined;
+        }
+
+        pub fn at(self: *Self, index: usize) *Pool {
+            std.debug.assert(index < self.pools.len);
+            return self.pools[index];
+        }
+
+        pub fn driverAt(self: *Self, index: usize) driver.Driver {
+            return self.at(index).asDriver();
+        }
+
+        pub fn poolForKey(self: *Self, router: *const StringShardRouter, key: []const u8) !*Pool {
+            return self.at(try router.route(key));
+        }
+
+        pub fn driverForKey(self: *Self, router: *const StringShardRouter, key: []const u8) !driver.Driver {
+            return (try self.poolForKey(router, key)).asDriver();
+        }
+
+        pub fn poolForTenant(self: *Self, router: *const ShardRouter, tenant_id: i64) *Pool {
+            return self.at(router.route(tenant_id));
+        }
+    };
+}
 
 /// A set of per-shard root Clients plus the router that selects among them.
 pub fn ShardSet(comptime infos: []const TypeInfo) type {
@@ -289,4 +425,81 @@ test "ShardRouter.init rejects zero shards" {
     // (panic in Debug/ReleaseSafe, UB in ReleaseFast), so construction is
     // the only place that can reject it — `route` itself stays infallible.
     try testing.expectError(error.InvalidShardCount, ShardRouter.init(testing.allocator, 0));
+}
+
+test "StringShardRouter explicit map + hash fallback + empty refuse" {
+    var router = try StringShardRouter.init(testing.allocator, 4);
+    defer router.deinit();
+    try router.assign("si_a_b", 1);
+    try testing.expectEqual(@as(usize, 1), try router.route("si_a_b"));
+    const a = try router.route("sg_42");
+    const b = try router.route("sg_42");
+    try testing.expectEqual(a, b);
+    try testing.expect(a < 4);
+    try testing.expectError(error.EmptyShardKey, router.route(""));
+    try testing.expectError(error.EmptyShardKey, router.assign("", 0));
+    try testing.expectError(error.InvalidShardIndex, router.assign("x", 9));
+}
+
+test "StringShardRouter move is idempotent and PoolSet routes by key" {
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const Pool = pool_mod.ConnPool(SQLiteDriver);
+    const allocator = testing.allocator;
+
+    var router = try StringShardRouter.init(allocator, 2);
+    defer router.deinit();
+    // Same contract as i64 moveTenant: already-routed (hash or explicit) is a
+    // no-op — pick the other shard so the first move is a real change.
+    const hash = try router.route("si_a_b");
+    const other: usize = if (hash == 0) 1 else 0;
+    try testing.expect(try router.move("si_a_b", other));
+    try testing.expect(!try router.move("si_a_b", other));
+    try testing.expect(try router.move("si_a_b", hash));
+    try testing.expectEqual(hash, try router.route("si_a_b"));
+
+    const open = struct {
+        fn f(a: std.mem.Allocator) !SQLiteDriver {
+            return SQLiteDriver.open(a, ":memory:");
+        }
+    }.f;
+    var p0 = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer p0.deinit();
+    var p1 = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer p1.deinit();
+
+    const pools_arr = [_]*Pool{ &p0, &p1 };
+    var set = try PoolSet(SQLiteDriver).init(allocator, 2, &pools_arr);
+    defer set.deinit();
+    const expected: *Pool = if (hash == 0) &p0 else &p1;
+    try testing.expect((try set.poolForKey(&router, "si_a_b")) == expected);
+    try testing.expectError(error.EmptyShardKey, set.driverForKey(&router, ""));
+}
+
+test "StringShardRouter hash distribution is not collapsed onto one shard" {
+    var router = try StringShardRouter.init(testing.allocator, 4);
+    defer router.deinit();
+    var seen: [4]bool = @splat(false);
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "si_{d}", .{i});
+        seen[try router.route(key)] = true;
+    }
+    var distinct: usize = 0;
+    for (seen) |s| {
+        if (s) distinct += 1;
+    }
+    try testing.expect(distinct >= 2);
 }

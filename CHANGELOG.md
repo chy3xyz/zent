@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Pool production preset + Prometheus bridge (#6).**
+  `ConnPool(D).Options.productionRecommended()` starts from `max_wait_ms=2000`
+  + borrow health check + idle/lifetime caps. A non-blocking
+  `PoolExhausted` WARN now names the `max_wait_ms=0` default and the remedy.
+  `zent.sql_pool_metrics.Bridge` wires `Options.metrics` and renders
+  `zent_pool_*` OpenMetrics text (`in_use` / `available` / `waiters` /
+  `oldest_borrow_ms` / `exhausted_total` / borrow-wait histogram /
+  `error_total{kind}`). Docs: `BEST_PRACTICES` §5f; demo: `examples/pool`.
+- **`StringShardRouter` + `PoolSet` (#5).** Stable FNV-1a string-key routing
+  with explicit assign/move; empty keys refused. `PoolSet(D)` holds borrowed
+  `ConnPool` pointers and exposes `driverForKey` / `poolForTenant`. i64
+  `ShardRouter` / `ShardSet` unchanged.
+- **`ReadWritePool` (#4).** Explicit `write()` / `read()` / `readYourWrites()`
+  over a primary pool + replica list; `noteWrite` sticky-primary window
+  (default 1s). Fluent CRUD is not auto-routed — callers pick a driver role.
+  LSN wait deferred.
+
 ### Fixed
 
 - **PostgreSQL `exec`/`query`/`ping` now mark a lost connection `dead` on a

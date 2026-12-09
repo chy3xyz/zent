@@ -1180,6 +1180,37 @@ nothing — it is there for the driver that one day cannot count.
 exposes the same `driver.Driver`, so pooled and direct drivers are
 interchangeable.
 
+**Non-blocking vs production.** The default `max_wait_ms = 0` is fail-fast
+(low-latency CLIs, tests): saturation returns `error.PoolExhausted` immediately
+and the pool WARNs with a hint to set `max_wait_ms`. Request-serving apps almost
+always want a short queue instead — start from
+`ConnPool(D).Options.productionRecommended()` and overlay `connect` / size:
+
+```zig
+var opts = ConnPool(SQLiteDriver).Options.productionRecommended();
+opts.connect = openFn;
+opts.slow_query_threshold_ms = 200;
+opts.metrics = bridge.metrics(ConnPool(SQLiteDriver).Metrics); // optional
+var pool = try ConnPool(SQLiteDriver).init(allocator, opts);
+defer pool.deinit();
+const drv = pool.asDriver();
+```
+
+`productionRecommended` sets `max_wait_ms = 2_000`, `health_check_on_borrow =
+true`, `min_connections = 4`, `max_connections = 16`, idle/lifetime caps. Size
+`max_connections` so `instances × max_connections` fits the server; for a write
+half-pool pattern (zim) use something like `min(max_conns/2, 16)` and keep
+`max_wait_ms` non-zero.
+
+**Prometheus bridge.** `zent.sql_pool_metrics.Bridge` accumulates borrow-wait
+histograms and error counters via `Options.metrics`, and
+`bridge.writePrometheus(writer, "write", pool.stats())` emits
+`zent_pool_in_use` / `available` / `waiters` / `oldest_borrow_ms` /
+`exhausted_total` / `borrow_wait_ms_*`. Compatible with zmodu
+`PrometheusMetrics` (serve the text, or copy into the registry). Distinguish
+`PoolExhausted` vs `PoolWaitTimeout` vs other via
+`zent_pool_error_total{kind=…}`.
+
 ```zig
 var pool = try ConnPool(SQLiteDriver).init(allocator, .{
     .connect = openFn,
@@ -1199,7 +1230,8 @@ const drv = pool.asDriver();
 - **`max_wait_ms`** is a **hard ceiling** on how long one `borrow` may wait when
   every connection is checked out: the caller parks on the pool condition and is
   woken by a `release`. `0` (the default) keeps the non-blocking behaviour —
-  immediate `error.PoolExhausted`. Expiry reports `error.PoolWaitTimeout`.
+  immediate `error.PoolExhausted` (and a WARN naming the non-blocking default).
+  Expiry reports `error.PoolWaitTimeout`.
   Fairness is best-effort: later arrivals defer to older tickets, but there is
   no wake-up forwarding, so do not rely on strict FIFO.
 - **A request deadline can shorten the wait, never lengthen it.** Use
@@ -1228,6 +1260,39 @@ const drv = pool.asDriver();
   (`client_encoding` on PostgreSQL, `utf8mb4` on MySQL). There is no per
   connection init hook, so session variables such as `SET app.tenant_id` for
   row-level security have to be issued by the caller on a borrowed connection.
+
+### Read / write pools and string sharding
+
+**Read replicas (`ReadWritePool`).** Explicit roles only — fluent CRUD is not
+auto-routed (privacy / interceptors / transactions stay on one driver). After a
+write call `noteWrite()` (or use `readYourWrites()` for that request):
+
+```zig
+var rw = zent.sql_read_write_pool.ReadWritePool(Pg).init(&primary, &.{&replica}, .{ .sticky_ms = 1_000 });
+const write_drv = rw.write();
+rw.noteWrite();
+const read_drv = rw.read(); // primary while sticky, else round-robin replica
+```
+
+Replica failure policy is the caller's: keep a health check on the replica pool
+and either fall back to `readYourWrites()` or return 503 — do not serve stale
+data silently. LSN wait is deferred; sticky-primary covers same-request
+read-your-writes (issue #4).
+
+**String keys (`StringShardRouter` + `PoolSet`).** For conversation / user ids:
+
+```zig
+var keys = try zent.shard.StringShardRouter.init(allocator, 4);
+defer keys.deinit();
+try keys.assign("si_a_b", 0);
+var set = try zent.shard.PoolSet(Pg).init(allocator, 4, &.{ &p0, &p1, &p2, &p3 });
+defer set.deinit();
+const drv = try set.driverForKey(&keys, "sg_42"); // hash fallback when unassigned
+```
+
+Empty keys are refused (`EmptyShardKey`). Rebalance with `keys.move`; zent does
+not move rows — dual-write / backfill stays in the app (issue #5). The i64
+`ShardRouter` / `ShardSet` path is unchanged.
 
 ## 5g. Eager loading (`WithEdge`)
 

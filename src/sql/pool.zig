@@ -152,6 +152,26 @@ pub fn ConnPool(comptime D: type) type {
             /// whole budget queued behind a saturated pool fails with
             /// `error.PoolWaitTimeout` instead of running with no time left.
             query_timeout_ms: ?u32 = null,
+
+            /// Production starting point: brief queue on saturation, ping on
+            /// borrow, idle/lifetime caps. Overlay `connect` / `connectCtx` /
+            /// `metrics`, and size `max_connections` so
+            /// `instances × max_connections` fits the server. The zero default
+            /// for `max_wait_ms` is deliberate for low-latency fail-fast; most
+            /// request-serving apps want this overlay (or at least a non-zero
+            /// `max_wait_ms`) — see `docs/BEST_PRACTICES.md` §5f and issue #6.
+            pub fn productionRecommended() Options {
+                return .{
+                    .min_connections = 4,
+                    .max_connections = 16,
+                    .max_wait_ms = 2_000,
+                    .health_check_on_borrow = true,
+                    .max_idle_secs = 300,
+                    .max_lifetime_secs = 3_600,
+                    .max_retries = 3,
+                    .retry_backoff_ms = 100,
+                };
+            }
         };
 
         /// A pooled connection entry wrapping the driver with bookkeeping metadata.
@@ -948,9 +968,16 @@ pub fn ConnPool(comptime D: type) type {
                 ) catch ""
             else
                 "";
+            // Non-blocking saturation is the shape that looks like a DB outage
+            // downstream (zim saw 11% PoolExhausted with max_wait_ms=0). Spell
+            // the remedy in the warn so a metrics-less deploy still notices.
+            const wait_hint: []const u8 = if (self.options.max_wait_ms == 0 and reason == error.PoolExhausted)
+                " — pool is non-blocking (max_wait_ms=0); set max_wait_ms (e.g. 2000) to queue, or raise max_connections"
+            else
+                "";
             zent_log.warn(
-                "zent pool: no connection could be handed out after {d} attempt(s) and {d} ms of waiting: {s}{s}",
-                .{ attempt + 1, waited_ms, @errorName(reason), age_note },
+                "zent pool: no connection could be handed out after {d} attempt(s) and {d} ms of waiting: {s}{s}{s}",
+                .{ attempt + 1, waited_ms, @errorName(reason), age_note, wait_hint },
             );
             return borrowErrorFor(reason);
         }
@@ -1616,6 +1643,32 @@ test "ConnPool exhausted returns PoolExhausted without wait" {
 
     const c1 = try pool.borrow();
     try std.testing.expectError(error.PoolExhausted, pool.borrow());
+    pool.release(c1);
+}
+
+test "ConnPool.Options.productionRecommended queues on saturation" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var opts = ConnPool(SQLiteDriver).Options.productionRecommended();
+    try std.testing.expectEqual(@as(u32, 2_000), opts.max_wait_ms);
+    try std.testing.expect(opts.health_check_on_borrow);
+    opts.connect = struct {
+        fn f(a: std.mem.Allocator) !SQLiteDriver {
+            return SQLiteDriver.open(a, ":memory:");
+        }
+    }.f;
+    opts.min_connections = 1;
+    opts.max_connections = 1;
+    opts.max_retries = 0;
+    opts.health_check_on_borrow = false;
+    var pool = try ConnPool(SQLiteDriver).init(allocator, opts);
+    defer pool.deinit();
+
+    const c1 = try pool.borrow();
+    // Budget is short so the test stays fast; still the waiting path, not the
+    // non-blocking PoolExhausted cliff.
+    try std.testing.expectError(error.PoolWaitTimeout, pool.borrowWithTimeout(20));
     pool.release(c1);
 }
 

@@ -42,17 +42,19 @@ pub fn main() !void {
     _ = std.c.unlink(db_path);
     defer _ = std.c.unlink(db_path);
 
-    // Warm up a pool of SQLite connections.
-    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
-        .connect = struct {
-            fn f(a: std.mem.Allocator) !SQLiteDriver {
-                return SQLiteDriver.open(a, db_path);
-            }
-        }.f,
-        .min_connections = 2,
-        .max_connections = 4,
-        .health_check_on_borrow = true,
-    });
+    // Production-shaped options (non-zero max_wait_ms) with a small demo size,
+    // plus the Prometheus bridge so /metrics wiring is visible in one place.
+    var bridge = zent.sql_pool_metrics.Bridge{};
+    var opts = ConnPool(SQLiteDriver).Options.productionRecommended();
+    opts.connect = struct {
+        fn f(a: std.mem.Allocator) !SQLiteDriver {
+            return SQLiteDriver.open(a, db_path);
+        }
+    }.f;
+    opts.min_connections = 2;
+    opts.max_connections = 4;
+    opts.metrics = bridge.metrics(ConnPool(SQLiteDriver).Metrics);
+    var pool = try ConnPool(SQLiteDriver).init(allocator, opts);
     defer pool.deinit();
 
     // Migrate using the pooled driver.
@@ -82,4 +84,10 @@ pub fn main() !void {
     std.debug.print("Pool: total={d} in_use={d} available={d} waiters={d} exhausted={d}\n", .{
         st.total, st.in_use, st.available, st.waiters, st.exhausted_total,
     });
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try bridge.writePrometheus(&aw.writer, "demo", st);
+    const sample = aw.writer.buffered();
+    std.debug.print("Prometheus sample ({d} bytes):\n{s}", .{ sample.len, sample });
 }
