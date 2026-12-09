@@ -529,8 +529,12 @@ pub const PostgresDriver = struct {
                 0, // text results
             );
             if (res == null) {
+                // Same contract as `setStatementTimeout` / `prepareCheck`: a
+                // NULL result means libpq could not talk to the server (or
+                // OOM'd). `noteError` only marks `dead` when `PQstatus` is
+                // already bad, so an OOM on a healthy socket is not fatal.
                 logPgError(self.conn, "exec-prepared");
-                return error.DriverFailed;
+                return self.noteError(error.DriverFailed);
             }
             defer c.PQclear(res);
 
@@ -571,7 +575,7 @@ pub const PostgresDriver = struct {
         );
         if (res == null) {
             logPgError(self.conn, "exec");
-            return error.DriverFailed;
+            return self.noteError(error.DriverFailed);
         }
         defer c.PQclear(res);
 
@@ -655,7 +659,7 @@ pub const PostgresDriver = struct {
             );
             if (res == null) {
                 logPgError(self.conn, "query-prepared");
-                return error.DriverFailed;
+                return self.noteError(error.DriverFailed);
             }
             errdefer c.PQclear(res);
 
@@ -706,7 +710,7 @@ pub const PostgresDriver = struct {
         );
         if (res == null) {
             logPgError(self.conn, "query");
-            return error.DriverFailed;
+            return self.noteError(error.DriverFailed);
         }
         errdefer c.PQclear(res);
 
@@ -747,10 +751,19 @@ pub const PostgresDriver = struct {
     }
 
     pub fn ping(self: *PostgresDriver) !void {
+        // Health probes must mark a broken socket dead, or the pool recycles
+        // the corpse and a readiness endpoint that only calls `ping()` stays
+        // unhealthy forever (every borrow gets the same entry). See #3.
+        try self.ensureAlive();
         const result = c.PQexec(self.conn, "SELECT 1");
         defer c.PQclear(result);
-        if (c.PQresultStatus(result) != c.PGRES_TUPLES_OK) {
+        if (result == null or c.PQresultStatus(result) != c.PGRES_TUPLES_OK) {
             logPgError(self.conn, "ping");
+            // Same dead rule as `noteError`, without changing the ping-local
+            // error name (`toDriverError` maps `PostgresPingFailed` →
+            // `PingFailed`; returning `PingFailed` here would fall through
+            // to `DriverFailed`).
+            if (c.PQstatus(self.conn) != c.CONNECTION_OK) self.dead = true;
             return error.PostgresPingFailed;
         }
     }

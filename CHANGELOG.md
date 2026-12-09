@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **PostgreSQL `exec`/`query`/`ping` now mark a lost connection `dead` on a
+  NULL libpq result (and on a failed ping).** Four `PQexec*` NULL returns
+  answered `DriverFailed` without `noteError`, and `ping` skipped
+  `ensureAlive`/`noteError` entirely — so a readiness probe that only
+  pings never set `dead`, and the pool recycled the corpse. Matches the
+  FATAL / `setStatementTimeout` / `prepareCheck` contract: `noteError`
+  only flips `dead` when `PQstatus` is already bad. Pin:
+  `Postgres: ping on a lost connection marks dead`. Closes #3.
+
 ## [0.97.6] - 2026-12-02
 
 ### Fixed

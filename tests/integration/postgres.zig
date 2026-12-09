@@ -73,6 +73,27 @@ test "Postgres: a lost connection is marked dead instead of returned to the pool
     try testing.expectError(error.ConnectionFailed, drv.beginTx());
 }
 
+test "Postgres: ping on a lost connection marks dead" {
+    // Health probes were the remaining hole (#3): `ping` returned
+    // `PostgresPingFailed` without calling `noteError`/`ensureAlive`, so a
+    // readiness path that only pings never set `dead` and the pool kept
+    // recycling the same corpse.
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    _ = drv.exec("SELECT pg_terminate_backend(pg_backend_pid())", &.{}) catch {};
+    try testing.expect(drv.dead);
+
+    // Simulate a borrow that somehow still holds the handle (or a readiness
+    // probe that runs before the next exec): clear the flag and ask ping —
+    // it must re-mark dead and refuse, not return a soft PingFailed while
+    // leaving `dead == false`.
+    drv.dead = false;
+    try testing.expectError(error.ConnectionFailed, drv.ping());
+    try testing.expect(drv.dead);
+}
+
 test "Postgres: ping and basic CRUD" {
     const allocator = testing.allocator;
     var drv = connect(allocator) catch |err| return skipIfNoServer(err);
