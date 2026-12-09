@@ -27,6 +27,7 @@ postgres.test.Postgres: field.Vector is a real pgvector column and round-trips t
 postgres.test.Postgres: getExistingIndexes reads plain key columns and skips the rest
 postgres.test.Postgres: introspection binds the table name instead of interpolating it
 postgres.test.Postgres: outbox claim is exclusive and requeue re-enables a row
+postgres.test.Postgres: ping on a lost connection marks dead
 postgres.test.Postgres: pgvector nearest-neighbour search through the fluent API
 postgres.test.Postgres: slow query times out
 postgres.test.Postgres: the ALTER TYPE plan names the dialect's declared type, not the graph's SQLite spelling
