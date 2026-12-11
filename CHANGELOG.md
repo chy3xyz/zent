@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.2] - 2026-12-11
+
 ### Fixed
 
 - **`ConnPool.pingIdleConnections` no longer spins forever on a healthy idle
