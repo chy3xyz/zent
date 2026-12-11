@@ -1276,9 +1276,10 @@ const drv = pool.asDriver();
 - **`health_check_on_borrow` pings outside the pool mutex** — a borrow selects a
   candidate under the lock and pings it after unlocking, re-taking the lock only
   to close a connection that failed. Concurrent borrows do not serialise behind
-  each other's round trips. Still off by default: with a fast local server the
-  ping is usually cheaper than the tail latency it adds, so measure before
-  enabling it on a remote database.
+  each other's round trips. **On by default** (`Options.health_check_on_borrow =
+  true`, and `productionRecommended()` keeps it on); set `false` explicitly to
+  skip the round trip on a fast local server where the ping costs more than the
+  tail latency it saves.
 - **Metrics callbacks run outside the mutex** and may re-enter the pool.
 - **`deinit` requires quiescence**: no thread may be inside
   `borrow`/`release`/`asDriver`, *including threads parked waiting for a

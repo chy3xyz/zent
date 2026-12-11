@@ -1206,12 +1206,23 @@ pub fn ConnPool(comptime D: type) type {
         /// `available` (so no other borrower can take it), pinged unlocked,
         /// then either put back or unlinked and destroyed. One slow/half-open
         /// socket therefore cannot freeze every concurrent `borrow`/`release`.
+        ///
+        /// The pass is bounded by a snapshot of `available.len` taken up front
+        /// (issue #9): a healthy connection is appended back after its ping, so
+        /// a plain "pop until empty" loop would re-ping the same entry forever.
+        /// Connections that land in `available` mid-pass (a concurrent
+        /// `release`) wait for the next call; entries borrowed away mid-pass
+        /// simply shrink the remaining budget early via a null `pop`.
         pub fn pingIdleConnections(self: *Self) usize {
             const io = self.io;
             var healthy: usize = 0;
             var dropped: usize = 0;
 
-            while (true) {
+            self.mutex.lockUncancelable(io);
+            var remaining = self.available.items.len;
+            self.mutex.unlock(io);
+
+            while (remaining > 0) : (remaining -= 1) {
                 self.mutex.lockUncancelable(io);
                 if (self.closed) {
                     self.mutex.unlock(io);
@@ -1695,6 +1706,36 @@ test "ConnPool.Options.with overlays named fields" {
     // Untouched production defaults remain.
     try std.testing.expect(opts.health_check_on_borrow);
     try std.testing.expectEqual(@as(u32, 300), opts.max_idle_secs);
+}
+
+test "ConnPool.pingIdleConnections returns after one pass over healthy idles" {
+    // Issue #9: appending a healthy entry back into `available` used to make
+    // the pop-until-empty loop re-select it forever. A pool with min=max=1
+    // that never returns is the minimal hang.
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 2,
+        .max_connections = 2,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+        .io = std.testing.io,
+    });
+    defer pool.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().available);
+    const healthy = pool.pingIdleConnections();
+    try std.testing.expectEqual(@as(usize, 2), healthy);
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().available);
+    // A second pass must also finish (idempotent, no leftover "already pinged"
+    // state that would stall a timer-driven caller).
+    try std.testing.expectEqual(@as(usize, 2), pool.pingIdleConnections());
 }
 
 test "ConnPool metrics hooks fire" {

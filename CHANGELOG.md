@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ConnPool.pingIdleConnections` no longer spins forever on a healthy idle
+  pool (#9).** The pass now budgets `available.len` up front; appending a
+  successful ping back into `available` used to make "pop until empty" re-select
+  the same entry. Docs: `health_check_on_borrow` default is **on** (was
+  mis-documented as off).
+
 ## [0.99.1] - 2026-12-10
 
 ### Added
