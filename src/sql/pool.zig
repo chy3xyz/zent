@@ -92,7 +92,10 @@ pub fn ConnPool(comptime D: type) type {
             min_connections: usize = 1,
             /// Hard upper bound on total connections.
             max_connections: usize = 8,
-            /// Run `ping()` before handing out a connection.
+            /// Run `ping()` before handing out a connection. Default **on**;
+            /// set `false` on a fiber / async IO runtime that must not block on
+            /// a round trip (rely on `@hasField(D, "dead")` eviction instead),
+            /// or on a fast local server where the ping costs more than it saves.
             health_check_on_borrow: bool = true,
             /// Factory that opens a new connection. Omit when `connectCtx`
             /// is provided (e.g. a factory closing over runtime config).

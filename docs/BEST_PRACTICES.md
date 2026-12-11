@@ -1287,8 +1287,11 @@ const drv = pool.asDriver();
   after dropping the mutex, so interrupting a parked borrower is undefined.
   Drain your workload first (or stop accepting requests) before you deinit.
 - The pool does not run a background reaper: call `reapIdleConnections` /
-  `pingIdleConnections` from your own timer if you need them, and note that
-  `min_connections` is only warmed up at `init` — it is not maintained.
+  `pingIdleConnections` from your own timer if you need them. Each
+  `pingIdleConnections` call is **one pass** over the idle set (budgeted to
+  the `available` length at entry — v0.99.2); do not expect it to loop until
+  the pool is empty. `min_connections` is only warmed up at `init` — it is
+  not maintained.
 - Each connection gets only the driver's fixed session setup
   (`client_encoding` on PostgreSQL, `utf8mb4` on MySQL). There is no per
   connection init hook, so session variables such as `SET app.tenant_id` for

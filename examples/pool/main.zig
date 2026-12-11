@@ -78,6 +78,14 @@ pub fn main() !void {
     defer client.user.deinitRow(&found);
     std.debug.print("Queried user: id={d}, name={s}, age={d}\n", .{ found.id, found.name, found.age });
 
+    // Timer-shaped maintenance (BEST_PRACTICES §5f): one pass over idles —
+    // ping drops dead sockets, reap drops ones idle longer than the cap.
+    // `pingIdleConnections` is budgeted to `available.len` (v0.99.2 / #9); a
+    // healthy pool returns immediately.
+    const healthy = pool.pingIdleConnections();
+    const reaped = pool.reapIdleConnections(3600);
+    std.debug.print("Maintenance: healthy_idle={d} reaped={d}\n", .{ healthy, reaped });
+
     // `stats()` rather than the internal lists: it takes the mutex, and the
     // unlocked read this example used to do is a data race.
     const st = pool.stats();

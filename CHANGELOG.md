@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Pool maintenance docs / demo after #9.** `Options.health_check_on_borrow`
+  field docs and Z23 note match the **on-by-default** behaviour; BEST_PRACTICES
+  states `pingIdleConnections` is one pass; `examples/pool` calls ping+reap
+  once so the timer shape is visible. AGENTS baseline unit count → 724.
+
 ## [0.99.2] - 2026-12-11
 
 ### Fixed
