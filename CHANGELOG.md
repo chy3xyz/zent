@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.3] - 2026-12-12
+
 ### Fixed
 
 - **`ConnPool.reapIdleConnections` keeps `min_connections` (#10).** A
