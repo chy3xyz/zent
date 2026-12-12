@@ -161,8 +161,18 @@ pub const Class = enum {
     /// The request lost a race — a deadlock, a serialization failure, a lock
     /// timeout, a transaction that died. Retrying the same work is the remedy.
     transient,
-    /// The statement or the data is wrong: a constraint violation, a type
-    /// mismatch, a missing column. Retrying changes nothing.
+    /// The *data* violated a constraint the schema enforces: unique key, NOT
+    /// NULL, foreign key. The caller can change the input and retry — typical
+    /// HTTP mapping is 409 / 400. Split from `.statement` in issue #11 so a
+    /// status-code table does not report a missing column as "user error".
+    constraint,
+    /// The statement itself is wrong: syntax, missing column, bind-count
+    /// mismatch, schema drift. Retrying the same SQL changes nothing; typical
+    /// HTTP mapping is **500** (an application / schema defect), not 4xx.
+    statement,
+    /// The caller asked for something that is not there (`NotFound`). Distinct
+    /// from `.constraint` (the write was refused) and `.statement` (the SQL is
+    /// broken) — typical HTTP mapping is 404.
     client,
     /// The same input would fail every time and nothing about it is the
     /// caller's to fix — a bind/prepare failure, a protocol error, a driver bug.
@@ -196,14 +206,18 @@ pub fn classify(err: anyerror) Class {
         error.UniqueViolation,
         error.NotNullViolation,
         error.ForeignKeyViolation,
+        => .constraint,
+
+        // A refused / malformed statement — schema drift, bad SQL, wrong bind
+        // count. Not `.bug` (the driver did its job) and not `.constraint`
+        // (no row was rejected for a constraint): map to 500 so monitors do
+        // not read it as "the user typed wrong".
         error.ExecFailed,
         error.QueryFailed,
-        error.NotFound,
-        // The statement and the binding list are both the caller's; a count
-        // mismatch is a caller bug that no amount of retrying fixes, and the
-        // same input would fail identically — but it is the caller's to fix,
-        // not a driver fault, so it must not answer as 500/`.bug`.
         error.ParamCountMismatch,
+        => .statement,
+
+        error.NotFound,
         => .client,
 
         else => .bug,
@@ -920,13 +934,17 @@ test "isRetryable classifies transient errors" {
     try std.testing.expectEqual(Class.capacity, classify(error.ConnectionFailed));
     try std.testing.expectEqual(Class.capacity, classify(error.OutOfMemory));
     try std.testing.expectEqual(Class.transient, classify(error.DeadlockDetected));
-    try std.testing.expectEqual(Class.client, classify(error.UniqueViolation));
-    try std.testing.expectEqual(Class.client, classify(error.NotNullViolation));
-    // A binding list of the wrong length is the caller's statement to fix, and
-    // repeating the call changes nothing: the same answer as the other
-    // caller-side errors, and it must not read as a driver fault (`.bug`).
-    try std.testing.expectEqual(Class.client, classify(error.ParamCountMismatch));
+    // Constraint vs statement vs client (issue #11): a unique violation is the
+    // caller's data (4xx), a bind-count / exec failure is the application's
+    // SQL (500), and NotFound stays the 404 arm.
+    try std.testing.expectEqual(Class.constraint, classify(error.UniqueViolation));
+    try std.testing.expectEqual(Class.constraint, classify(error.NotNullViolation));
+    try std.testing.expectEqual(Class.constraint, classify(error.ForeignKeyViolation));
+    try std.testing.expectEqual(Class.statement, classify(error.ExecFailed));
+    try std.testing.expectEqual(Class.statement, classify(error.QueryFailed));
+    try std.testing.expectEqual(Class.statement, classify(error.ParamCountMismatch));
     try std.testing.expect(!isRetryable(error.ParamCountMismatch));
+    try std.testing.expectEqual(Class.client, classify(error.NotFound));
     try std.testing.expectEqual(Class.bug, classify(error.PrepareFailed));
     // An error from outside this library (a caller's own) is not ours to
     // classify as anything but a bug.

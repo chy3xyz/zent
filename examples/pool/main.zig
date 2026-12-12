@@ -79,12 +79,15 @@ pub fn main() !void {
     std.debug.print("Queried user: id={d}, name={s}, age={d}\n", .{ found.id, found.name, found.age });
 
     // Timer-shaped maintenance (BEST_PRACTICES §5f): one pass over idles —
-    // ping drops dead sockets, reap drops ones idle longer than the cap.
+    // ping drops dead sockets, reap drops ones idle longer than the cap
+    // (keeping `min_connections` — #10), ensureMin refills after a failed
+    // ping/lifetime eviction left the pool under the floor.
     // `pingIdleConnections` is budgeted to `available.len` (v0.99.2 / #9); a
     // healthy pool returns immediately.
     const healthy = pool.pingIdleConnections();
     const reaped = pool.reapIdleConnections(3600);
-    std.debug.print("Maintenance: healthy_idle={d} reaped={d}\n", .{ healthy, reaped });
+    const warmed = try pool.ensureMinConnections();
+    std.debug.print("Maintenance: healthy_idle={d} reaped={d} warmed={d}\n", .{ healthy, reaped, warmed });
 
     // `stats()` rather than the internal lists: it takes the mutex, and the
     // unlocked read this example used to do is a data race.

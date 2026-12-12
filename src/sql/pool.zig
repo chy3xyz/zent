@@ -1109,6 +1109,14 @@ pub fn ConnPool(comptime D: type) type {
 
         /// Proactively scan idle connections in the pool and close those that have been
         /// idle for longer than `max_idle_secs`. Returns the number of reaped connections.
+        ///
+        /// Never drops the pool below `options.min_connections` (issue #10): only
+        /// connections *above* the floor are eligible, so a timer-driven reap cannot
+        /// empty a warm pool and force every next borrow through a cold connect.
+        /// Borrowed connections count toward the floor — an idle that would leave
+        /// `all.len` under `min_connections` stays. Call `ensureMinConnections` after
+        /// a path that closed connections for other reasons (failed ping, max
+        /// lifetime) if you want the floor refilled without waiting for borrow.
         pub fn reapIdleConnections(self: *Self, max_idle_secs: i64) usize {
             const io = self.io;
             var doomed: std.ArrayListUnmanaged(*PooledEntry) = .empty;
@@ -1131,6 +1139,9 @@ pub fn ConnPool(comptime D: type) type {
             var i: usize = self.available.items.len;
             while (i > 0) {
                 i -= 1;
+                // Floor on total size, not idle count: a fully-borrowed pool at
+                // `min_connections` must not lose its last idle spare either.
+                if (self.all.items.len <= self.options.min_connections) break;
                 const entry = self.available.items[i];
                 if (entry.idle_since) |idle_since| {
                     if (now - idle_since >= max_idle_secs) {
@@ -1147,6 +1158,79 @@ pub fn ConnPool(comptime D: type) type {
             self.mutex.unlock(io);
             self.destroyConnections(&doomed);
             return reaped;
+        }
+
+        /// Open idle connections until `all.len >= min_connections` (never past
+        /// `max_connections`). Returns how many were added.
+        ///
+        /// The connect handshake runs **outside** the mutex with a
+        /// `pending_connects` reservation (same shape as `openAndTake`), and the
+        /// new entry is registered idle — ready for the next `borrow`. Safe to
+        /// call from a timer after `pingIdleConnections` / `reapIdleConnections`
+        /// when a failed health check or lifetime eviction left the pool under
+        /// the floor that reap itself now respects.
+        pub fn ensureMinConnections(self: *Self) !usize {
+            const io = self.io;
+            var added: usize = 0;
+            while (true) {
+                self.mutex.lockUncancelable(io);
+                if (self.closed) {
+                    self.mutex.unlock(io);
+                    return added;
+                }
+                const total = self.all.items.len + self.pending_connects;
+                if (total >= self.options.min_connections or total >= self.options.max_connections) {
+                    self.mutex.unlock(io);
+                    return added;
+                }
+                self.pending_connects += 1;
+                self.mutex.unlock(io);
+
+                var conn = self.openConnection() catch |err| {
+                    self.mutex.lockUncancelable(io);
+                    self.pending_connects -= 1;
+                    self.last_attempt_error = err;
+                    self.cond.signal(io);
+                    self.mutex.unlock(io);
+                    return err;
+                };
+
+                self.mutex.lockUncancelable(io);
+                self.pending_connects -= 1;
+                if (self.closed) {
+                    self.mutex.unlock(io);
+                    conn.close();
+                    return added;
+                }
+                const entry = self.allocator.create(PooledEntry) catch {
+                    self.mutex.unlock(io);
+                    conn.close();
+                    return error.OutOfMemory;
+                };
+                entry.* = .{
+                    .conn = conn,
+                    .created_at = unixTimestamp(),
+                    .idle_since = unixTimestamp(),
+                    .borrowed_at = null,
+                };
+                self.all.append(self.allocator, entry) catch {
+                    self.mutex.unlock(io);
+                    entry.conn.close();
+                    self.allocator.destroy(entry);
+                    return error.OutOfMemory;
+                };
+                self.available.append(self.allocator, entry) catch {
+                    _ = self.all.pop();
+                    self.mutex.unlock(io);
+                    entry.conn.close();
+                    self.allocator.destroy(entry);
+                    return error.OutOfMemory;
+                };
+                added += 1;
+                // A parked borrower can take this idle entry immediately.
+                self.cond.signal(io);
+                self.mutex.unlock(io);
+            }
         }
 
         /// A snapshot of the pool, for a metrics scrape or a health endpoint.
@@ -1739,6 +1823,96 @@ test "ConnPool.pingIdleConnections returns after one pass over healthy idles" {
     // A second pass must also finish (idempotent, no leftover "already pinged"
     // state that would stall a timer-driven caller).
     try std.testing.expectEqual(@as(usize, 2), pool.pingIdleConnections());
+}
+
+test "ConnPool.reapIdleConnections keeps min_connections floor" {
+    // Issue #10: a timer-driven reap used to empty a warm pool (2 → 0).
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 2,
+        .max_connections = 4,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+        .io = std.testing.io,
+    });
+    defer pool.deinit();
+
+    // Grow past the floor: hold the warm pair so the next borrows open new
+    // connections (releasing idle ones alone never raises `all.len`).
+    var warm: [2]*SQLiteDriver = undefined;
+    for (&warm) |*slot| slot.* = try pool.borrow();
+    var extra: [2]*SQLiteDriver = undefined;
+    for (&extra) |*slot| slot.* = try pool.borrow();
+    for (extra) |c| pool.release(c);
+    for (warm) |c| pool.release(c);
+    try std.testing.expectEqual(@as(usize, 4), pool.stats().total);
+
+    const io = pool.io;
+    pool.mutex.lockUncancelable(io);
+    const now = unixTimestamp();
+    for (pool.available.items) |entry| entry.idle_since = now - 60;
+    pool.mutex.unlock(io);
+
+    const reaped = pool.reapIdleConnections(1);
+    try std.testing.expectEqual(@as(usize, 2), reaped);
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().total);
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().available);
+
+    // A second pass at the floor reaps nothing.
+    pool.mutex.lockUncancelable(io);
+    for (pool.available.items) |entry| entry.idle_since = unixTimestamp() - 60;
+    pool.mutex.unlock(io);
+    try std.testing.expectEqual(@as(usize, 0), pool.reapIdleConnections(1));
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().total);
+}
+
+test "ConnPool.ensureMinConnections refills after forced drop under floor" {
+    // Issue #10: public refill API when a failed ping / lifetime eviction left
+    // the pool under min (reap itself now floors, so this exercises the
+    // unlock-open path with a manual unlink).
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 2,
+        .max_connections = 4,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+        .io = std.testing.io,
+    });
+    defer pool.deinit();
+
+    // Drop both warm connections the way a failed ping would.
+    var doomed: std.ArrayListUnmanaged(*ConnPool(SQLiteDriver).PooledEntry) = .empty;
+    defer doomed.deinit(allocator);
+    const io = pool.io;
+    pool.mutex.lockUncancelable(io);
+    while (pool.available.items.len > 0) {
+        const entry = pool.available.items[pool.available.items.len - 1];
+        pool.unlinkForDestroy(entry, &doomed);
+    }
+    pool.mutex.unlock(io);
+    pool.destroyConnections(&doomed);
+    try std.testing.expectEqual(@as(usize, 0), pool.stats().total);
+
+    const added = try pool.ensureMinConnections();
+    try std.testing.expectEqual(@as(usize, 2), added);
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().total);
+    try std.testing.expectEqual(@as(usize, 2), pool.stats().available);
+    // Idempotent once at the floor.
+    try std.testing.expectEqual(@as(usize, 0), try pool.ensureMinConnections());
 }
 
 test "ConnPool metrics hooks fire" {
@@ -4076,15 +4250,25 @@ test "ConnPool stress: eviction racing with borrow never recycles a live connect
     // cannot assert on them: which thread closes a backdated entry depends on
     // who reaches the pool mutex first, and a borrower that picks one up closes
     // it in `selectNoLock` rather than leaving it for the reaper.
+    //
+    // Grow past `min_connections` first: issue #10 floors reap at min, so a
+    // fresh pool (total == min) would answer 0 and skip the path this probe
+    // is here to exercise.
     {
+        var extra: [3]*StressDriver = undefined;
+        for (&extra) |*slot| slot.* = try pool.borrow();
+        for (extra) |c| pool.release(c);
+
         const io = pool.io;
         pool.mutex.lockUncancelable(io);
         const now = unixTimestamp();
         for (pool.available.items) |entry| entry.idle_since = now - 60;
         const idle_now = pool.available.items.len;
+        const min = pool.options.min_connections;
         pool.mutex.unlock(io);
-        try std.testing.expectEqual(idle_now, pool.reapIdleConnections(1));
-        try std.testing.expect(idle_now > 0);
+        try std.testing.expect(idle_now > min);
+        try std.testing.expectEqual(idle_now - min, pool.reapIdleConnections(1));
+        try std.testing.expectEqual(min, pool.stats().total);
     }
 
     // The holder goes first, and the borrowers are not spawned until it is

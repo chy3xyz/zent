@@ -4,12 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ConnPool.reapIdleConnections` keeps `min_connections` (#10).** A
+  timer-driven reap no longer empties a warm pool (2 → 0). New
+  `ensureMinConnections()` refills after a failed ping / lifetime eviction.
+  Timer shape in `examples/pool` / BEST_PRACTICES §5f: ping → reap → ensureMin.
+
 ### Changed
+
+- **`driver.classify` splits `.constraint` / `.statement` out of `.client`
+  (#11).** Constraint violations stay 4xx-shaped; `ExecFailed` /
+  `QueryFailed` / `ParamCountMismatch` map to `.statement` (500) so monitors
+  do not read schema/SQL bugs as "user error". `NotFound` remains `.client`
+  (404). Exhaustive switches on `Class` need two new arms — see UPGRADING
+  §13.14. AGENTS baseline unit count → 726.
 
 - **Pool maintenance docs / demo after #9.** `Options.health_check_on_borrow`
   field docs and Z23 note match the **on-by-default** behaviour; BEST_PRACTICES
   states `pingIdleConnections` is one pass; `examples/pool` calls ping+reap
-  once so the timer shape is visible. AGENTS baseline unit count → 724.
+  once so the timer shape is visible.
 
 ## [0.99.2] - 2026-12-11
 

@@ -639,3 +639,22 @@ zent still does not read the environment. Apps (zmodu `loadZentPool`) map
 a shared live options value when composing from env. **Pool size and the
 connect factory are restart-only** — writing `max_connections` after `init`
 does not grow the pool.
+
+### 13.14 `driver.Class`: `.constraint` / `.statement` (#11) + pool min floor (#10)
+
+**Breaking for exhaustive `switch` on `driver.classify`.** `.client` no longer
+covers constraint violations or statement failures:
+
+| Error | Was | Now | Typical HTTP |
+|---|---|---|---|
+| `UniqueViolation` / `NotNullViolation` / `ForeignKeyViolation` | `.client` | `.constraint` | 409 / 400 |
+| `ExecFailed` / `QueryFailed` / `ParamCountMismatch` | `.client` | `.statement` | **500** |
+| `NotFound` | `.client` | `.client` | 404 |
+
+Add arms for `.constraint` and `.statement`. Mapping every former `.client`
+case to 4xx was the bug this fixes — statement failures looked like "user
+typed wrong" in monitors. `isRetryable` is unchanged (none of these retry).
+
+**Pool (#10, non-breaking):** `reapIdleConnections` keeps `min_connections` as
+a floor; new `ensureMinConnections()` refills after a failed ping / lifetime
+eviction. Timer shape: `pingIdle` → `reapIdle` → `ensureMin`.

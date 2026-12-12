@@ -722,12 +722,14 @@ it like the others, but the error you get still differs:
 | MySQL | `error.ParamCountMismatch` | zent compares `mysql_stmt_param_count` — **except** when your list is *empty*, which takes the non-prepared path and surfaces as the server's own error |
 | PostgreSQL | `error.DriverFailed` | libpq's Bind ("bind message supplies N parameters, but prepared statement requires M") |
 
-`driver.classify` maps `ParamCountMismatch` to `.client` — your input, not the
-server's fault, and retrying cannot help. Before v0.59.0 SQLite **silently
-accepted both directions**: surplus bindings were dropped and missing ones read
-as NULL, so the statement ran and answered a different question (one argument
-short produced an empty page, not an error). If you have code that was passing
-the wrong count, it was not working — it was querying something else.
+`driver.classify` maps `ParamCountMismatch` to `.statement` — the SQL/bindings
+are wrong (an application defect → 500), not a constraint the caller can fix
+with different input, and retrying cannot help. Before v0.59.0 SQLite
+**silently accepted both directions**: surplus bindings were dropped and
+missing ones read as NULL, so the statement ran and answered a different
+question (one argument short produced an empty page, not an error). If you
+have code that was passing the wrong count, it was not working — it was
+querying something else.
 
 Two boundaries to know: a statement using explicit `?NNN` indices with a gap
 reports the *highest* slot number, so a list sized to the used parameters is
@@ -1094,7 +1096,9 @@ a handler actually has, so no handler has to enumerate the three error sets:
 |---|---|---|
 | `.capacity` | `ConnectionFailed`, `PingFailed`, `PoolExhausted`, `PoolClosed`, `OutOfMemory`, `QueryTimeout` | 503, back off |
 | `.transient` | `DeadlockDetected`, `SerializationFailure`, `LockTimeout`, `TxFailed`, `OptimisticLockConflict` | retry the same work |
-| `.client` | `UniqueViolation`, `NotNullViolation`, `ForeignKeyViolation`, `ExecFailed`, `QueryFailed`, `NotFound` | 4xx |
+| `.constraint` | `UniqueViolation`, `NotNullViolation`, `ForeignKeyViolation` | 409 / 400 |
+| `.statement` | `ExecFailed`, `QueryFailed`, `ParamCountMismatch` | **500** (app SQL / schema drift — not 4xx) |
+| `.client` | `NotFound` | 404 |
 | `.bug` | `PrepareFailed`, `BindFailed`, `ProtocolError`, `DriverFailed`, and anything from outside this library | 500 |
 
 `driver.isRetryable(err)` is the narrower "would retrying help?" — the transient
@@ -1287,11 +1291,14 @@ const drv = pool.asDriver();
   after dropping the mutex, so interrupting a parked borrower is undefined.
   Drain your workload first (or stop accepting requests) before you deinit.
 - The pool does not run a background reaper: call `reapIdleConnections` /
-  `pingIdleConnections` from your own timer if you need them. Each
-  `pingIdleConnections` call is **one pass** over the idle set (budgeted to
-  the `available` length at entry — v0.99.2); do not expect it to loop until
-  the pool is empty. `min_connections` is only warmed up at `init` — it is
-  not maintained.
+  `pingIdleConnections` / `ensureMinConnections` from your own timer if you
+  need them. Each `pingIdleConnections` call is **one pass** over the idle
+  set (budgeted to the `available` length at entry — v0.99.2); do not expect
+  it to loop until the pool is empty. `reapIdleConnections` keeps
+  `min_connections` as a floor (issue #10) — only connections *above* the
+  floor are eligible. Call `ensureMinConnections` after a failed-ping /
+  lifetime eviction path if you want the floor refilled without waiting for
+  the next cold borrow.
 - Each connection gets only the driver's fixed session setup
   (`client_encoding` on PostgreSQL, `utf8mb4` on MySQL). There is no per
   connection init hook, so session variables such as `SET app.tenant_id` for

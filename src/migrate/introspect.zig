@@ -223,9 +223,11 @@ pub fn sqlitePragmaNameUsable(name: []const u8) bool {
 /// (`getPostgresIndexes`'s retry without `pg_am`, `checkPostgresExtensions`'s
 /// tolerance for a server with no `pg_extension`).
 ///
-/// `sql_driver.classify(err) == .client` is the direct spelling of it, and it is
-/// the whole answer on a driver that reports a rejected statement as
-/// `error.ExecFailed`.
+/// `sql_driver.classify(err) == .statement` is the direct spelling of it (issue
+/// #11 moved `ExecFailed`/`QueryFailed` out of `.client`), and it is the whole
+/// answer on a driver that reports a rejected statement as `error.ExecFailed`.
+/// `.client` is kept in the check for source compatibility with older classify
+/// tables that still folded refusals there.
 ///
 /// `error.DriverFailed` is PostgreSQL's own spelling of the same event, and at
 /// this level it is indistinguishable from a driver fault: `sqlstateToError`
@@ -245,7 +247,8 @@ pub fn sqlitePragmaNameUsable(name: []const u8) bool {
 /// nothing to give) is in neither answer and propagates unchanged, which is
 /// what a caller reacting to a lost connection needs.
 pub fn postgresStatementRefused(err: anyerror) bool {
-    return sql_driver.classify(err) == .client or err == error.DriverFailed;
+    const class = sql_driver.classify(err);
+    return class == .statement or class == .client or err == error.DriverFailed;
 }
 
 /// Query existing columns for a table using dialect-specific metadata.
