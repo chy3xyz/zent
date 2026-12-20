@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.4] - 2026-12-20
+
 ### Fixed
 
 - **A lost connection is `ConnectionFailed`, not `DriverFailed` (#12).** The
