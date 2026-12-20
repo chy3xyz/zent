@@ -6758,11 +6758,10 @@ const ExtensionStub = struct {
     /// it answers `installed`.
     ///
     /// `error.ExecFailed` is a statement refusal as `sql_driver.classify` sees
-    /// it, and `error.DriverFailed` is the *same* refusal as PostgreSQL's
-    /// driver reports it (SQLSTATE 42P01 goes through `toDriverError`, whose
-    /// `else` arm is `DriverFailed`) — both are `postgresStatementRefused` and
-    /// both are pinned below, because the second is the one a real server
-    /// produces. Anything else must propagate.
+    /// it (and, after issue #12, what a real PostgreSQL reports for SQLSTATE
+    /// 42P01). `error.DriverFailed` is the unclassified remainder and the
+    /// spelling the older stubs used — both are `postgresStatementRefused`
+    /// and both are pinned below. Anything else must propagate.
     probe_error: ?sql_driver.Error = null,
     /// What the `pg_class` capability gate answers: whether the relation it asks
     /// about is listed. `false` is the shape the gate exists for — a
@@ -7022,10 +7021,10 @@ test "a server without pg_extension is not refused, and says so once" {
 
     // The safety net behind the gate: the catalog *is* listed and the server
     // refuses the read anyway. Both spellings of that refusal are tolerated, in
-    // one loop: the classification-level one (`ExecFailed`) and the one
-    // PostgreSQL's driver actually produces (`DriverFailed` — SQLSTATE 42P01
-    // through `toDriverError`'s `else` arm). A tolerance that only knew the
-    // first would be dead code against the server it was written for.
+    // one loop: the classification-level one (`ExecFailed`, what a real
+    // PostgreSQL reports for 42P01 after issue #12) and the unclassified
+    // remainder (`DriverFailed`). A tolerance that only knew one spelling
+    // would miss the other.
     for ([_]sql_driver.Error{ error.ExecFailed, error.DriverFailed }) |refusal| {
         WarnCapture.reset();
         var absent = ExtensionStub{ .probe_error = refusal };
@@ -7355,10 +7354,10 @@ const PostgresIndexCatalogStub = struct {
     lists_pg_proc: ?bool = null,
     refuse_all: bool = false,
     /// How a refused statement is refused: `error.ExecFailed` is the
-    /// classification-level shape `sql_driver.classify` reads as `.client`,
-    /// `error.DriverFailed` is what PostgreSQL's driver actually returns for a
-    /// rejected statement (SQLSTATE 42P01 lands in `toDriverError`'s `else`
-    /// arm). Both are `postgresStatementRefused`, and both are pinned below.
+    /// classification-level shape `sql_driver.classify` reads as `.statement`
+    /// (and what a real PostgreSQL reports for 42P01 after issue #12),
+    /// `error.DriverFailed` is the unclassified remainder. Both are
+    /// `postgresStatementRefused`, and both are pinned below.
     refuse_error: sql_driver.Error = error.ExecFailed,
     queries: usize = 0,
     /// How many of `queries` were the `pg_class` gate, counted separately so a
@@ -7662,11 +7661,10 @@ test "an index read survives a server without pg_am, by name and uniqueness" {
     try std.testing.expectEqual(@as(usize, 1), WarnCapture.occurrences("are not compared"));
 
     // The retry is still behind the gate, for the shape where the server says
-    // `pg_am` is listed and refuses the query anyway — and with the refusal
-    // spelled the way PostgreSQL's driver actually spells it: SQLSTATE 42P01
-    // becomes `error.DriverFailed` through `toDriverError`'s `else` arm, so a
-    // retry that only knew `.client` would never fire against a real server.
-    // One `DriverFailed` is not a reason to give up — the retry is the test.
+    // `pg_am` is listed and refuses the query anyway. Both spellings are
+    // pinned: `ExecFailed` is what a real PostgreSQL reports for 42P01 after
+    // issue #12, `DriverFailed` is the unclassified remainder. One refusal
+    // is not a reason to give up — the retry is the test.
     WarnCapture.reset();
     var pg_shaped = PostgresIndexCatalogStub{
         .degraded_rows = &pg_idx_degraded_rows,

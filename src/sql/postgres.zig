@@ -21,16 +21,11 @@ fn dupeSqlstate(allocator: std.mem.Allocator, result: *c.PGresult) !?[]u8 {
 
 fn toDriverError(err: anyerror) driver.Error {
     return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
         error.PostgresConnectFailed => error.ConnectionFailed,
         error.PostgresExecFailed => error.ExecFailed,
         error.PostgresQueryFailed => error.QueryFailed,
         error.PostgresPingFailed => error.PingFailed,
-        error.QueryTimeout => error.QueryTimeout,
-        error.UniqueViolation => error.UniqueViolation,
-        error.NotNullViolation => error.NotNullViolation,
-        error.ForeignKeyViolation => error.ForeignKeyViolation,
-        else => error.DriverFailed,
+        else => driver.asDriverError(err),
     };
 }
 
@@ -186,6 +181,15 @@ pub const PostgresDriver = struct {
     fn noteError(self: *PostgresDriver, err: driver.Error) driver.Error {
         if (err == error.ConnectionFailed or c.PQstatus(self.conn) != c.CONNECTION_OK) self.dead = true;
         return err;
+    }
+
+    /// libpq returned no `PGresult`: the socket is gone, or the client OOM'd.
+    /// A bad `PQstatus` is a lost connection (issue #12 — this used to be
+    /// `DriverFailed`, which `classify` reads as `.bug` / 500). A healthy
+    /// socket stays `DriverFailed` so an OOM is not reported as capacity.
+    fn errorFromNullResult(self: *PostgresDriver) driver.Error {
+        if (c.PQstatus(self.conn) != c.CONNECTION_OK) return self.noteError(error.ConnectionFailed);
+        return self.noteError(error.DriverFailed);
     }
 
     pub fn connect(allocator: std.mem.Allocator, conninfo: []const u8) !PostgresDriver {
@@ -431,6 +435,18 @@ pub const PostgresDriver = struct {
             if (std.mem.eql(u8, sqlstate[0..5], "40P01")) return error.DeadlockDetected;
             if (std.mem.eql(u8, sqlstate[0..5], "40001")) return error.SerializationFailure;
             if (std.mem.eql(u8, sqlstate[0..5], "55P03")) return error.LockTimeout;
+            // 08P01 protocol_violation is a Bind / wire mistake, not a lost
+            // socket. Mapping the whole class `08` to ConnectionFailed marked
+            // a healthy connection dead (dialect_matrix) and, once #12
+            // stopped collapsing ConnectionFailed, would have answered 503
+            // for a wrong-length argument list.
+            if (std.mem.eql(u8, sqlstate[0..5], "08P01")) return error.ProtocolError;
+            // Admin / crash shutdown and "cannot connect now": the session is
+            // gone, same as a class-08 connection failure (issue #12).
+            if (std.mem.eql(u8, sqlstate[0..5], "57P01")) return error.ConnectionFailed;
+            if (std.mem.eql(u8, sqlstate[0..5], "57P02")) return error.ConnectionFailed;
+            if (std.mem.eql(u8, sqlstate[0..5], "57P03")) return error.ConnectionFailed;
+            if (std.mem.eql(u8, sqlstate[0..5], "57P04")) return error.ConnectionFailed;
         }
         return switch (sqlstate[0]) {
             '0' => if (sqlstate[1] == '8') error.ConnectionFailed else error.DriverFailed,
@@ -511,7 +527,7 @@ pub const PostgresDriver = struct {
                 .hash = std.hash.Wyhash.hash(0, sql),
             };
 
-            const prepared = cch.getOrPrepare(sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(if (err == error.OutOfMemory) error.OutOfMemory else error.DriverFailed);
+            const prepared = cch.getOrPrepare(sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
 
             // The cache keeps the handle only when it had room for it. A
             // statement it could not keep is ours to release after the call —
@@ -531,10 +547,10 @@ pub const PostgresDriver = struct {
             if (res == null) {
                 // Same contract as `setStatementTimeout` / `prepareCheck`: a
                 // NULL result means libpq could not talk to the server (or
-                // OOM'd). `noteError` only marks `dead` when `PQstatus` is
-                // already bad, so an OOM on a healthy socket is not fatal.
+                // OOM'd). `errorFromNullResult` reports ConnectionFailed when
+                // `PQstatus` is already bad (issue #12).
                 logPgError(self.conn, "exec-prepared");
-                return self.noteError(error.DriverFailed);
+                return self.errorFromNullResult();
             }
             defer c.PQclear(res);
 
@@ -575,7 +591,7 @@ pub const PostgresDriver = struct {
         );
         if (res == null) {
             logPgError(self.conn, "exec");
-            return self.noteError(error.DriverFailed);
+            return self.errorFromNullResult();
         }
         defer c.PQclear(res);
 
@@ -640,7 +656,7 @@ pub const PostgresDriver = struct {
                 .hash = std.hash.Wyhash.hash(0, query_sql),
             };
 
-            const prepared = cch.getOrPrepare(query_sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(if (err == error.OutOfMemory) error.OutOfMemory else error.DriverFailed);
+            const prepared = cch.getOrPrepare(query_sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
 
             // The cache keeps the handle only when it had room for it. A
             // statement it could not keep is ours to release after the call —
@@ -659,7 +675,7 @@ pub const PostgresDriver = struct {
             );
             if (res == null) {
                 logPgError(self.conn, "query-prepared");
-                return self.noteError(error.DriverFailed);
+                return self.errorFromNullResult();
             }
             errdefer c.PQclear(res);
 
@@ -710,7 +726,7 @@ pub const PostgresDriver = struct {
         );
         if (res == null) {
             logPgError(self.conn, "query");
-            return self.noteError(error.DriverFailed);
+            return self.errorFromNullResult();
         }
         errdefer c.PQclear(res);
 
@@ -789,7 +805,7 @@ pub const PostgresDriver = struct {
         defer self.allocator.free(sql_z);
 
         const res = c.PQprepare(self.conn, "", sql_z.ptr, @intCast(args.len), null) orelse {
-            return self.noteError(error.DriverFailed);
+            return self.errorFromNullResult();
         };
         defer c.PQclear(res);
 
@@ -999,6 +1015,7 @@ fn preparePgStmt(ctx: PgPrepareCtx, s: []const u8) !*PostgresDriver.PgStmt {
     stmt.name_len = @intCast(name_str.len);
     const res = c.PQprepare(ctx.conn, stmt.name(), ctx.sql, ctx.nParams, null) orelse {
         PostgresDriver.logPgError(ctx.conn, "PQprepare");
+        if (c.PQstatus(ctx.conn) != c.CONNECTION_OK) return error.ConnectionFailed;
         return error.DriverFailed;
     };
     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
@@ -1722,11 +1739,30 @@ test "Postgres: the SQLSTATE of each constraint failure maps to its own error" {
     try std.testing.expectEqual(driver.Error.LockTimeout, PostgresDriver.sqlstateCodeToError("55P03"));
     try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.sqlstateCodeToError("08006"));
     try std.testing.expectEqual(driver.Error.TxFailed, PostgresDriver.sqlstateCodeToError("25P02"));
+    // Issue #12: shutdown codes are a lost session, not a failed statement.
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.sqlstateCodeToError("57P01"));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.sqlstateCodeToError("57P02"));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.sqlstateCodeToError("57P03"));
+    // Bind / protocol mistakes stay off the capacity class, and must not
+    // mark a healthy socket dead (dialect_matrix known divergence).
+    try std.testing.expectEqual(driver.Error.ProtocolError, PostgresDriver.sqlstateCodeToError("08P01"));
 
     // Shorter than a class: never read past the end for a code that has no
     // condition to read.
     try std.testing.expectEqual(driver.Error.DriverFailed, PostgresDriver.sqlstateCodeToError("2"));
     try std.testing.expectEqual(driver.Error.ExecFailed, PostgresDriver.sqlstateCodeToError("235"));
+}
+
+test "Postgres toDriverError keeps a classified connection or deadlock error" {
+    // Issue #12: native `exec` already answers ConnectionFailed / DeadlockDetected
+    // from sqlstateToError; the vtable used to collapse those to DriverFailed.
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, toDriverError(error.ConnectionFailed));
+    try std.testing.expectEqual(driver.Error.DeadlockDetected, toDriverError(error.DeadlockDetected));
+    try std.testing.expectEqual(driver.Error.ExecFailed, toDriverError(error.ExecFailed));
+    try std.testing.expectEqual(driver.Error.ProtocolError, toDriverError(error.ProtocolError));
+    try std.testing.expectEqual(driver.Error.PingFailed, toDriverError(error.PostgresPingFailed));
+    try std.testing.expectEqual(driver.Error.DriverFailed, toDriverError(error.Unexpected));
+    try std.testing.expectEqual(driver.Class.capacity, driver.classify(toDriverError(error.ConnectionFailed)));
 }
 
 test "connectDb passes each argument to libpq as one intact keyword value" {

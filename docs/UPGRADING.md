@@ -658,3 +658,13 @@ typed wrong" in monitors. `isRetryable` is unchanged (none of these retry).
 **Pool (#10, non-breaking):** `reapIdleConnections` keeps `min_connections` as
 a floor; new `ensureMinConnections()` refills after a failed ping / lifetime
 eviction. Timer shape: `pingIdle` → `reapIdle` → `ensureMin`.
+
+### 13.15 Lost connection is `ConnectionFailed` (#12)
+
+A consumer that treated every PostgreSQL `DriverFailed` as a 500 will now
+see `ConnectionFailed` for a dropped socket (retryable, `.capacity` / 503)
+and `ExecFailed` / `QueryFailed` / `DeadlockDetected` for statements the
+driver already classified. Match `ConnectionFailed` (or `classify ==
+.capacity`) for reconnect / 503; keep `DriverFailed` for the unclassified
+remainder. Wrong-length Bind on PostgreSQL is `ProtocolError`, not a dead
+connection.

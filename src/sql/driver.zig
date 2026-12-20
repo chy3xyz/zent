@@ -113,7 +113,8 @@ pub const Error = error{
     /// MySQL), so a caller can distinguish "I got the arguments wrong" from
     /// "the query failed" without switching on the driver. PostgreSQL does not
     /// report it here: libpq answers the same mistake from its own Bind error
-    /// (`QueryFailed`), and its diagnostics are not folded into this name.
+    /// (`ProtocolError` after issue #12; previously collapsed to
+    /// `DriverFailed`), and its diagnostics are not folded into this name.
     ParamCountMismatch,
     /// Retained for source compatibility; pooled operations no longer synthesize
     /// timeout errors after a driver operation has already completed.
@@ -178,6 +179,22 @@ pub const Class = enum {
     /// caller's to fix — a bind/prepare failure, a protocol error, a driver bug.
     bug,
 };
+
+/// Keep an error that is already a member of `Error`; fold anything else
+/// into `DriverFailed`.
+///
+/// Each dialect's `toDriverError` maps its native names first, then calls
+/// this. Without the pass-through, a classification the driver already
+/// made (`ConnectionFailed` from SQLSTATE `08`, `DeadlockDetected` from
+/// `40P01`) was collapsed at the vtable and `classify` answered `.bug`
+/// (issue #12).
+pub fn asDriverError(err: anyerror) Error {
+    const names = @typeInfo(Error).error_set.error_names.?;
+    inline for (names) |name| {
+        if (err == @field(anyerror, name)) return @errorCast(err);
+    }
+    return error.DriverFailed;
+}
 
 /// Classify an error for the "what now?" decision. `anyerror` because the
 /// caller's own error values flow through here too.
@@ -949,6 +966,22 @@ test "isRetryable classifies transient errors" {
     // An error from outside this library (a caller's own) is not ours to
     // classify as anything but a bug.
     try std.testing.expectEqual(Class.bug, classify(error.SomeAppError));
+    try std.testing.expectEqual(Class.bug, classify(error.DriverFailed));
+    try std.testing.expectEqual(Class.bug, classify(error.ProtocolError));
+}
+
+test "asDriverError keeps a classified error and folds the rest" {
+    // Issue #12: the vtable wrappers used to collapse anything outside a
+    // short native-name list, so ConnectionFailed / DeadlockDetected
+    // arrived as DriverFailed and classify answered .bug.
+    try std.testing.expectEqual(Error.ConnectionFailed, asDriverError(error.ConnectionFailed));
+    try std.testing.expectEqual(Error.DeadlockDetected, asDriverError(error.DeadlockDetected));
+    try std.testing.expectEqual(Error.ExecFailed, asDriverError(error.ExecFailed));
+    try std.testing.expectEqual(Error.DriverFailed, asDriverError(error.DriverFailed));
+    try std.testing.expectEqual(Error.DriverFailed, asDriverError(error.SomeNativeError));
+    try std.testing.expectEqual(Class.capacity, classify(asDriverError(error.ConnectionFailed)));
+    try std.testing.expect(isRetryable(asDriverError(error.ConnectionFailed)));
+    try std.testing.expect(isRetryable(asDriverError(error.DeadlockDetected)));
 }
 
 fn bodyFailFirst(state: *MockTxState, tx: Tx) anyerror!void {

@@ -186,7 +186,6 @@ pub const SQLiteDriver = struct {
 
     fn toDriverError(err: anyerror) driver.Error {
         return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
             error.SqliteOpenFailed => error.ConnectionFailed,
             error.SqlitePrepareFailed => error.PrepareFailed,
             error.SqliteExecFailed => error.ExecFailed,
@@ -194,12 +193,7 @@ pub const SQLiteDriver = struct {
             error.SqliteParamCountMismatch => error.ParamCountMismatch,
             error.SqliteInterrupt => error.QueryTimeout,
             error.TxNotActive => error.TxFailed,
-            error.QueryTimeout => error.QueryTimeout,
-            error.LockTimeout => error.LockTimeout,
-            error.UniqueViolation => error.UniqueViolation,
-            error.NotNullViolation => error.NotNullViolation,
-            error.ForeignKeyViolation => error.ForeignKeyViolation,
-            else => error.DriverFailed,
+            else => driver.asDriverError(err),
         };
     }
 
@@ -1507,6 +1501,8 @@ test "SQLite transaction" {
 test "SQLite busy/locked errors classify as retryable LockTimeout" {
     try std.testing.expectEqual(driver.Error.LockTimeout, SQLiteDriver.toDriverError(error.LockTimeout));
     try std.testing.expect(driver.isRetryable(SQLiteDriver.toDriverError(error.LockTimeout)));
+    // Issue #12: a classified error must survive the vtable, not collapse.
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, SQLiteDriver.toDriverError(error.ConnectionFailed));
 }
 
 test "SQLite: a step failure that is not a lock or a constraint is not read as end-of-rows" {

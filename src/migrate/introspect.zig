@@ -65,9 +65,10 @@ pub const pg_relation_probe_prefix = "SELECT count(*) FROM pg_class WHERE relnam
 ///   sending it anyway would abort the caller's transaction and turn one
 ///   unknown capability into a migration that dies somewhere unrelated.
 /// - The catalog *is* listed and the **statement is rejected** anyway (SQLSTATE
-///   42P01, which reaches this function as `error.ExecFailed` or as the
-///   `error.DriverFailed` PostgreSQL's driver maps it to, both of them
-///   `postgresStatementRefused`): warned the same way and the run continues.
+///   42P01, which reaches this function as `error.ExecFailed` after issue #12
+///   kept that classification through the vtable, or as `error.DriverFailed`
+///   when the SQLSTATE is missing; both are `postgresStatementRefused`):
+///   warned the same way and the run continues.
 ///   Kept as a safety net behind the gate rather than as the mechanism, because
 ///   by the time it fires the transaction it ran in is already dead.
 ///
@@ -229,16 +230,13 @@ pub fn sqlitePragmaNameUsable(name: []const u8) bool {
 /// `.client` is kept in the check for source compatibility with older classify
 /// tables that still folded refusals there.
 ///
-/// `error.DriverFailed` is PostgreSQL's own spelling of the same event, and at
-/// this level it is indistinguishable from a driver fault: `sqlstateToError`
-/// maps SQLSTATE 42P01 (`undefined_table`) to `error.ExecFailed`, and
-/// `toDriverError` — which every call through the `Driver` vtable goes through
-/// — funnels everything outside its short list of named errors, `ExecFailed`
-/// included, into `error.DriverFailed`. So "this server has no such catalog"
-/// *arrives here as `DriverFailed` on PostgreSQL*, measured against HeliosDB
-/// 4.41.1: the `pg_am` join is refused with SQLSTATE 42P01 and the migration
-/// sees `error.DriverFailed`. Without this arm both fallbacks are dead code on
-/// the very server they were written for.
+/// `error.DriverFailed` is still accepted: a server that answers a refused
+/// catalog read with an empty or unclassified SQLSTATE lands there, and some
+/// wire-compatible servers do. After issue #12, `toDriverError` keeps an
+/// already-classified `ExecFailed` (SQLSTATE 42P01), so the `.statement`
+/// arm above is the live path on a real PostgreSQL; the `DriverFailed` arm
+/// stays for the unclassified remainder and for the stubs that still spell
+/// a refusal that way.
 ///
 /// Treating it as a refusal is safe because the two are told apart by *asking
 /// again*: each fallback either succeeds (a degraded but honest answer) or

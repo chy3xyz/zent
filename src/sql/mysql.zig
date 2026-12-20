@@ -14,7 +14,6 @@ const no_affected_rows: c.my_ulonglong = ~@as(c.my_ulonglong, 0);
 
 fn toDriverError(err: anyerror) driver.Error {
     return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
         error.MySQLInitFailed, error.MySQLConnectFailed, error.MySQLConfigFailed => error.ConnectionFailed,
         error.MySQLExecFailed => error.ExecFailed,
         error.MySQLParamCountMismatch => error.ParamCountMismatch,
@@ -22,11 +21,7 @@ fn toDriverError(err: anyerror) driver.Error {
         error.MySQLPingFailed => error.PingFailed,
         error.MySQLDataTruncated => error.ProtocolError,
         error.MySQLFetchFailed => error.ProtocolError,
-        error.QueryTimeout => error.QueryTimeout,
-        error.UniqueViolation => error.UniqueViolation,
-        error.NotNullViolation => error.NotNullViolation,
-        error.ForeignKeyViolation => error.ForeignKeyViolation,
-        else => error.DriverFailed,
+        else => driver.asDriverError(err),
     };
 }
 
@@ -1455,6 +1450,11 @@ test "MySQL toDriverError maps native errors to the unified set" {
     try std.testing.expectEqual(driver.Error.ProtocolError, toDriverError(error.MySQLDataTruncated));
     try std.testing.expectEqual(driver.Error.QueryTimeout, toDriverError(error.QueryTimeout));
     try std.testing.expectEqual(driver.Error.UniqueViolation, toDriverError(error.UniqueViolation));
+    // Issue #12: classifyFailure already answers these; the vtable used to
+    // collapse them to DriverFailed.
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, toDriverError(error.ConnectionFailed));
+    try std.testing.expectEqual(driver.Error.DeadlockDetected, toDriverError(error.DeadlockDetected));
+    try std.testing.expectEqual(driver.Error.LockTimeout, toDriverError(error.LockTimeout));
     try std.testing.expectEqual(driver.Error.DriverFailed, toDriverError(error.Unexpected));
 }
 

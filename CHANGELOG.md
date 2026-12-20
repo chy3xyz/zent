@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A lost connection is `ConnectionFailed`, not `DriverFailed` (#12).** The
+  dialect `toDriverError` wrappers now keep an already-classified
+  `driver.Error` (so SQLSTATE `08` / MySQL 2006 / a deadlock survive the
+  vtable). PostgreSQL maps `57P01`–`57P04` and a NULL `PGresult` on a bad
+  `PQstatus` to `ConnectionFailed`; `classify` then answers `.capacity` /
+  503. SQLSTATE `08P01` (wrong-length Bind) is `ProtocolError` and no
+  longer marks a healthy socket dead.
+
 ## [0.99.3] - 2026-12-12
 
 ### Fixed

@@ -720,7 +720,7 @@ it like the others, but the error you get still differs:
 |---|---|---|
 | SQLite | `error.ParamCountMismatch` | zent compares `sqlite3_bind_parameter_count` with your list |
 | MySQL | `error.ParamCountMismatch` | zent compares `mysql_stmt_param_count` — **except** when your list is *empty*, which takes the non-prepared path and surfaces as the server's own error |
-| PostgreSQL | `error.DriverFailed` | libpq's Bind ("bind message supplies N parameters, but prepared statement requires M") |
+| PostgreSQL | `error.ProtocolError` | libpq's Bind ("bind message supplies N parameters, but prepared statement requires M"); SQLSTATE `08P01` |
 
 `driver.classify` maps `ParamCountMismatch` to `.statement` — the SQL/bindings
 are wrong (an application defect → 500), not a constraint the caller can fix
@@ -1100,6 +1100,8 @@ a handler actually has, so no handler has to enumerate the three error sets:
 | `.statement` | `ExecFailed`, `QueryFailed`, `ParamCountMismatch` | **500** (app SQL / schema drift — not 4xx) |
 | `.client` | `NotFound` | 404 |
 | `.bug` | `PrepareFailed`, `BindFailed`, `ProtocolError`, `DriverFailed`, and anything from outside this library | 500 |
+
+A lost connection is `ConnectionFailed` (SQLSTATE class `08` except `08P01`, `57P01`–`57P04`, or `PQstatus` already bad) and classifies as `.capacity` / 503. `DriverFailed` stays `.bug`: it is the unclassified remainder, not a stand-in for a dropped socket (issue #12).
 
 `driver.isRetryable(err)` is the narrower "would retrying help?" — the transient
 and connection/pool classes, **not** `OutOfMemory`/`QueryTimeout`, where a retry

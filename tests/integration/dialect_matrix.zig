@@ -59,42 +59,11 @@
 //! An exclusion is for a difference that is *legitimate*; this is for one that
 //! is a bug and is waiting for a fix.
 //!
-//! One case is registered this way:
-//!
-//! **A wrong-length binding list marks a PostgreSQL connection dead.** Measured
-//! through this harness against `PostgreSQL 17.10 (Homebrew)` (libpq 17, the
-//! driver linked by `build.zig`); the PostgreSQL half is server-version
-//! independent — the SQLSTATE is produced by libpq/the server's protocol
-//! handling, and the classification that follows is client-side:
-//!
-//! ```
-//! drv.exec("INSERT INTO t (name, score) VALUES ($1, $2)", &.{ .{ .string = "a" } })
-//!     -> error.DriverFailed            (SQLSTATE 08P01, bind message supplies 1
-//!                                      parameters, but prepared statement "" requires 2)
-//! drv.exec("INSERT INTO t (name, score) VALUES ($1, $2)", &.{ ... , ... })
-//!     -> error.DriverFailed            the *correct* list, same statement
-//! drv.query("SELECT 1", &.{})
-//!     -> error.DriverFailed            a statement that was never involved
-//! drv.ping()                           (PQexec, simple protocol)
-//!     -> ok                            the socket is fine
-//! ```
-//!
-//! The chain, from the library: `sqlstateToError` maps every SQLSTATE in class
-//! `08` (connection exception) to `error.ConnectionFailed`, and the wrong-length
-//! Bind arrives as `08P01` `protocol_violation` — the client's own fault, not a
-//! broken socket. `PostgresDriver.noteError` then sets `dead = true`, so every
-//! later call fails at `ensureAlive` (`PQstatus` is still `CONNECTION_OK`, and
-//! `ping` proves it). Consequences: one caller's argument-count bug costs the
-//! **connection**, not the statement — and a pool treats the connection as a
-//! corpse (`dead` is what keeps it out of `available`), so the next borrower
-//! gets a fresh connection but the current one is destroyed. On SQLite and MySQL
-//! the same mistake costs one statement (`error.ParamCountMismatch`) and leaves
-//! the connection usable. Neither `AGENTS.md` nor `driver.Error`'s doc records
-//! this as deliberate, unlike the naming difference (exclusion 2), which is
-//! why this one is a case rather than an exclusion. No fix is attempted here:
-//! the change (narrow class `08`, or drop the `dead` marking) is a
-//! classification decision with its own evidence in the pool's
-//! `release`-never-pools-a-corrupt-connection invariant.
+//! No known-divergence case is registered right now. The last one — a
+//! wrong-length binding list marking a PostgreSQL connection dead — was
+//! closed with issue #12: SQLSTATE `08P01` is `ProtocolError`, not class-`08`
+//! `ConnectionFailed`, so `noteError` leaves a healthy socket alone and the
+//! next statement on the same connection runs.
 //!
 //! ## Excluded — differences that are legitimate, dialect by dialect
 //!
@@ -120,13 +89,12 @@
 //!    comparable; which statements land in which bucket is not.
 //!
 //!    The same applies to the **name** of the wrong-length-binding error, which
-//!    is why the case below pins per-dialect answers rather than one shared
-//!    answer: `driver.Error`'s own doc records that PostgreSQL does not report
-//!    `error.ParamCountMismatch` (libpq answers the same mistake from its Bind
-//!    error as `DriverFailed`, and its diagnostics are deliberately not folded
-//!    into that name), while SQLite and MySQL both do. `AGENTS.md` records the
-//!    same decision. So `short=ParamCountMismatch|long=ParamCountMismatch` is
-//!    **not** a cross-dialect contract; `short`/`long` may name the refusal
+//!    is why the case below pins the refusal and the aftermath rather than
+//!    one shared error name: `driver.Error`'s own doc records that PostgreSQL
+//!    does not report `error.ParamCountMismatch` (libpq answers the same
+//!    mistake from its Bind error as `ProtocolError` after issue #12), while
+//!    SQLite and MySQL both do. So `short=ParamCountMismatch|long=ParamCountMismatch`
+//!    is **not** a cross-dialect contract; `short`/`long` may name the refusal
 //!    differently per dialect. What *is* a contract — and what the case asserts
 //!    — is that the refusal costs one statement and leaves `after=ok|rows=2`.
 //! 3. **Catalog text forms.** `information_schema.column_default` comes back
@@ -1298,27 +1266,11 @@ fn caseScanRowColumnCountGuard(a: std.mem.Allocator, drv: Driver) ![]const u8 {
 /// one name (`error.ParamCountMismatch`) so a caller can tell "I built the
 /// arguments wrong" from "the query is wrong" without switching on the driver.
 ///
-/// **PostgreSQL does neither, and this case is how that was found.** Two things
-/// go wrong there, both measured through this harness (see "Known divergence" in
-/// the file doc for the reproduction):
-///
-///   * the refusal is reported as `error.DriverFailed` while the other two report
-///     `error.ParamCountMismatch` — documented as deliberate (`driver.Error`'s own
-///     doc: libpq answers the same mistake from its Bind error and its
-///     diagnostics are not folded into `ParamCountMismatch`), so the *name* is in
-///     the exclusions and is **not** part of this observable;
-///   * the refusal **marks the connection dead**. The server reports the
-///     wrong-length Bind as SQLSTATE `08P01` (`protocol_violation`, class `08` =
-///     connection exception), `sqlstateToError` maps the whole class to
-///     `error.ConnectionFailed`, and `noteError` then sets `dead = true` —
-///     although `PQstatus` is still `CONNECTION_OK`. Every later call on that
-///     connection fails at `ensureAlive`, including a plain `SELECT 1` and a
-///     statement that was never involved. A pool discards the connection rather
-///     than lending it out again (the `dead` flag is exactly what stops the
-///     corpse being recycled), so one caller's argument-count bug costs a
-///     connection instead of a statement. That is a defect, not a legitimate
-///     difference, so the case stays in the matrix and its per-dialect answers
-///     are pinned instead of the shared one.
+/// PostgreSQL names the refusal `ProtocolError` (SQLSTATE `08P01`) rather
+/// than `ParamCountMismatch` — that naming difference is exclusion 2 and is
+/// **not** part of this observable. Issue #12 stopped mapping `08P01` as a
+/// lost connection, so the refusal costs one statement and the next insert
+/// on the same connection succeeds, matching SQLite and MySQL.
 ///
 /// What is compared, therefore, is the part that *is* a contract: the call was
 /// refused, and the statement (and the connection) still work afterwards. The
@@ -1489,23 +1441,7 @@ const cases = [_]Case{
     },
     .{
         .name = "a wrong-length binding list is refused without costing the connection",
-        // Not `expect`: the dialects are known to disagree (see the case's own
-        // doc and "Known divergence" in the file doc), so the disagreement is
-        // pinned dialect by dialect instead. The observable deliberately drops
-        // the *name* of the refusal — that one is a recorded per-dialect
-        // decision (exclusion 2) — so the only difference left is the defect,
-        // and the case promotes itself to a plain one the moment it is fixed.
-        .known_divergence = "PostgreSQL reports the refusal as a dead connection: the server answers " ++
-            "SQLSTATE 08P01, sqlstateToError maps class 08 to ConnectionFailed, and " ++
-            "noteError sets `dead` although PQstatus is CONNECTION_OK (PostgreSQL 17.10). " ++
-            "Remove this field once the refusal stops killing the connection: the three " ++
-            "dialects then agree on \"exact=ok|short_refused=true|long_refused=true|after=ok|rows=2\", " ++
-            "and this case fails with `KnownDivergenceResolved` until it is promoted.",
-        .expect_by_dialect = &.{
-            .{ .dialect = "sqlite3", .answer = "exact=ok|short_refused=true|long_refused=true|after=ok|rows=2" },
-            .{ .dialect = "postgres", .answer = "exact=ok|short_refused=true|long_refused=true|after=DriverFailed|rows=DriverFailed" },
-            .{ .dialect = "mysql", .answer = "exact=ok|short_refused=true|long_refused=true|after=ok|rows=2" },
-        },
+        .expect = "exact=ok|short_refused=true|long_refused=true|after=ok|rows=2",
         .run = caseWrongLengthBindingListIsRefused,
     },
     .{

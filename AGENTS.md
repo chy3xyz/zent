@@ -12,7 +12,7 @@
 ## Commands
 
 - `zig build` — build the library and example executables
-- `zig build test` — run unit tests (726 tests, 0 leaks; leaks fail the run; count grows when libpq/libmariadb headers are present)
+- `zig build test` — run unit tests (728 tests, 0 leaks; leaks fail the run; count grows when libpq/libmariadb headers are present)
 - `zig build test-integration` — run integration tests (SQLite always; PostgreSQL/MySQL too when their headers were found, otherwise those files are not compiled in. `SKIP_PG`/`SKIP_MYSQL` skip them at runtime; the 3 MySQL TLS cases need `MYSQL_SSL_CA`/`MYSQL_SSL_CERT`/`MYSQL_SSL_KEY` or they skip)
 - `zig build benchmark` — run performance benchmarks (builder/scan/pool/cache/eager/upsert)
 - `zig build run-start` — run the `examples/start` smoke test
@@ -71,7 +71,7 @@ keep a meaningful assertion on *both* branches — do not weaken it into
 something both happen to satisfy, and do not delete the case. If a case cannot
 be set up at all on one server, create it only there and say why in a comment.
 
-`baseline` counts move with this: unit 726, integration 269 passed + 3 skipped
+`baseline` counts move with this: unit 728, integration 269 passed + 3 skipped
 (the 3 are MySQL TLS cases needing `MYSQL_SSL_CA`/`CERT`/`KEY`; +3 SQLite,
 +3 PostgreSQL, +3 MySQL Modify pins; +1 dialect_matrix Aggregate+Scan;
 Modify/Agg/TryBulkUpdate harden; Insert/`setExprArgs` OOM + DDL doc audit;
@@ -223,7 +223,7 @@ Entities and queries are explicitly owned by the caller. See the contract:
   NULL and the statement **answers a different question** instead of erroring
   (an empty page where the caller expected rows). Unifying PostgreSQL onto
   `error.ParamCountMismatch` is deliberately not done — it surfaces its own bind
-  error as `DriverFailed`; that is recorded, not papered over.
+  error as `ProtocolError` (SQLSTATE `08P01`); that is recorded, not papered over.
 - **Every MySQL BLOB/TEXT guard covers the ALTER path too.** `CREATE TABLE`,
   `CREATE INDEX` **and** `ALTER TABLE … ADD COLUMN` all go through
   `findMySqlTextRestriction`; the ALTER path is the one reached when the table
