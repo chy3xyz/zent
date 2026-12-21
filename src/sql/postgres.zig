@@ -259,8 +259,7 @@ pub const PostgresDriver = struct {
         defer c.PQclear(result);
         if (result == null) {
             logPgError(self.conn, "session reset");
-            if (c.PQstatus(self.conn) != c.CONNECTION_OK) self.dead = true;
-            return error.ConnectionFailed;
+            return self.errorFromNullResult();
         }
         const status = c.PQresultStatus(result);
         if (status != c.PGRES_COMMAND_OK and status != c.PGRES_TUPLES_OK) {
@@ -339,6 +338,7 @@ pub const PostgresDriver = struct {
             if (ms == 0) return error.QueryTimeout;
         }
         if (self.current_statement_timeout_ms == desired) return;
+        try self.ensureAlive();
 
         // Stack buffer: the longest form is `SET statement_timeout = '<u32>ms'`
         // (well under 64 bytes). Avoid two heap allocations on every timeout
@@ -352,7 +352,7 @@ pub const PostgresDriver = struct {
         } else "SET statement_timeout = DEFAULT";
 
         const res = c.PQexecParams(self.conn, sql.ptr, 0, null, null, null, null, 0);
-        if (res == null) return self.noteError(error.ConnectionFailed);
+        if (res == null) return self.errorFromNullResult();
         defer c.PQclear(res);
         const status = c.PQresultStatus(res);
         if (status != c.PGRES_COMMAND_OK) return self.noteError(sqlstateToError(self.conn, res.?));
@@ -471,10 +471,23 @@ pub const PostgresDriver = struct {
     /// Separated from `sqlstateToError` so both branches — a server SQLSTATE
     /// and a libpq-synthesised `PGRES_FATAL_ERROR` with no SQLSTATE on a dead
     /// socket — can be pinned by unit tests without a live server.
+    ///
+    /// When `conn_ok` is false the server or proxy has already terminated the
+    /// session (`PQstatus(conn) == CONNECTION_BAD`). Generic statement/driver/
+    /// protocol errors (e.g. a server `FATAL` carrying `XX000`, `58000`, or a
+    /// proxy disconnect carrying `08P01`) therefore promote to
+    /// `ConnectionFailed` instead of answering `.bug`/`.statement` (500).
     fn classifyPgResultError(sqlstate: ?[]const u8, conn_ok: bool) driver.Error {
         const code = sqlstate orelse return if (!conn_ok) error.ConnectionFailed else error.DriverFailed;
         if (code.len == 0) return if (!conn_ok) error.ConnectionFailed else error.DriverFailed;
-        return sqlstateCodeToError(code);
+        const err = sqlstateCodeToError(code);
+        if (!conn_ok) {
+            return switch (err) {
+                error.DriverFailed, error.ExecFailed, error.QueryFailed, error.ProtocolError => error.ConnectionFailed,
+                else => err,
+            };
+        }
+        return err;
     }
 
     /// The classification above, on the code alone, so it can be pinned by a
@@ -496,12 +509,14 @@ pub const PostgresDriver = struct {
             // stopped collapsing ConnectionFailed, would have answered 503
             // for a wrong-length argument list.
             if (std.mem.eql(u8, sqlstate[0..5], "08P01")) return error.ProtocolError;
-            // Admin / crash shutdown and "cannot connect now": the session is
-            // gone, same as a class-08 connection failure (issue #12).
+            // Admin / crash shutdown, idle-session timeout and "cannot connect
+            // now": the session is gone, same as a class-08 connection failure
+            // (issue #12).
             if (std.mem.eql(u8, sqlstate[0..5], "57P01")) return error.ConnectionFailed;
             if (std.mem.eql(u8, sqlstate[0..5], "57P02")) return error.ConnectionFailed;
             if (std.mem.eql(u8, sqlstate[0..5], "57P03")) return error.ConnectionFailed;
             if (std.mem.eql(u8, sqlstate[0..5], "57P04")) return error.ConnectionFailed;
+            if (std.mem.eql(u8, sqlstate[0..5], "57P05")) return error.ConnectionFailed;
         }
         return switch (sqlstate[0]) {
             '0' => if (sqlstate[1] == '8') error.ConnectionFailed else error.DriverFailed,
@@ -1837,10 +1852,20 @@ test "Postgres: PGresult FATAL without SQLSTATE classifies as ConnectionFailed w
     try std.testing.expectEqual(driver.Error.DriverFailed, PostgresDriver.classifyPgResultError(null, true));
     try std.testing.expectEqual(driver.Error.DriverFailed, PostgresDriver.classifyPgResultError("", true));
 
-    // A real SQLSTATE still drives classification regardless of conn_ok.
+    // A real SQLSTATE still drives classification on a healthy connection,
+    // including 57P05 (idle_session_timeout, PG 14+) as a lost session.
     try std.testing.expectEqual(driver.Error.ProtocolError, PostgresDriver.classifyPgResultError("08P01", true));
     try std.testing.expectEqual(driver.Error.UniqueViolation, PostgresDriver.classifyPgResultError("23505", true));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.sqlstateCodeToError("57P05"));
     try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError("57P01", false));
+
+    // When the server/proxy terminated the session (`conn_ok == false`), a
+    // FATAL carrying a non-08 SQLSTATE (XX000, 58000, proxy 08P01) promotes to
+    // ConnectionFailed rather than collapsing to .bug/.statement (500).
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError("XX000", false));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError("58000", false));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError("08P01", false));
+    try std.testing.expectEqual(driver.Error.DriverFailed, PostgresDriver.classifyPgResultError("XX000", true));
 }
 
 test "connectDb passes each argument to libpq as one intact keyword value" {

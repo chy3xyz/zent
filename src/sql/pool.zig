@@ -378,8 +378,21 @@ pub fn ConnPool(comptime D: type) type {
         /// above carries the unmapped name, so nothing is hidden from operators.
         fn borrowErrorFor(err: anyerror) error{ ConnectionFailed, PingFailed, OutOfMemory, DriverFailed, PoolClosed, PoolExhausted, PoolWaitTimeout } {
             return switch (err) {
-                error.ConnectionFailed => error.ConnectionFailed,
-                error.PingFailed => error.PingFailed,
+                // Real driver connect/open factories return dialect-native error
+                // names (`PostgresConnectFailed`, `MySQLConnectFailed`, ...) rather
+                // than `ConnectionFailed`; map them here so a database outage
+                // does not surface as `PoolExhausted`.
+                error.ConnectionFailed,
+                error.PostgresConnectFailed,
+                error.MySQLConnectFailed,
+                error.MySQLInitFailed,
+                error.MySQLConfigFailed,
+                error.SqliteOpenFailed,
+                => error.ConnectionFailed,
+                error.PingFailed,
+                error.PostgresPingFailed,
+                error.MySQLPingFailed,
+                => error.PingFailed,
                 error.OutOfMemory => error.OutOfMemory,
                 error.DriverFailed => error.DriverFailed,
                 error.PoolClosed => error.PoolClosed,
@@ -4942,4 +4955,91 @@ test "ConnPool: a transaction holding the only connection makes a second borrow 
     // The transaction still owns the connection and is still usable: the failed
     // borrow did not disturb it.
     _ = try tx.exec("CREATE TABLE t (id INTEGER)", &.{});
+}
+
+test "ConnPool: dialect-native connect errors map to ConnectionFailed, not PoolExhausted" {
+    // Real drivers return PostgresConnectFailed / MySQLConnectFailed /
+    // SqliteOpenFailed from their connect factories (unlike mocks that return
+    // ConnectionFailed directly). Without mapping them in borrowErrorFor, a
+    // database outage surfaced as PoolExhausted.
+    const allocator = std.testing.allocator;
+    const NativeConnectFailDriver = struct {
+        id: usize = 0,
+        pub fn close(_: *@This()) void {}
+        pub fn asDriver(self: *@This()) driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        const vtable = driver.Driver.VTable{
+            .exec = struct {
+                fn f(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+                    unreachable;
+                }
+            }.f,
+            .query = struct {
+                fn f(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Rows {
+                    unreachable;
+                }
+            }.f,
+            .beginTx = struct {
+                fn f(_: *anyopaque) driver.Error!driver.Tx {
+                    unreachable;
+                }
+            }.f,
+            .close = struct {
+                fn f(_: *anyopaque) void {}
+            }.f,
+            .dialect = struct {
+                fn f(_: *anyopaque) Dialect {
+                    return .postgres;
+                }
+            }.f,
+            .ping = struct {
+                fn f(_: *anyopaque) driver.Error!void {}
+            }.f,
+            .inTransaction = struct {
+                fn f(_: *anyopaque) bool {
+                    return false;
+                }
+            }.f,
+            .beginSavepoint = struct {
+                fn f(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+                    unreachable;
+                }
+            }.f,
+        };
+    };
+
+    inline for (.{
+        error.PostgresConnectFailed,
+        error.MySQLConnectFailed,
+        error.MySQLInitFailed,
+        error.MySQLConfigFailed,
+        error.SqliteOpenFailed,
+    }) |connect_err| {
+        const State = struct {
+            var calls: usize = 0;
+            fn f(_: std.mem.Allocator) !NativeConnectFailDriver {
+                calls += 1;
+                if (calls == 1) return .{};
+                return connect_err;
+            }
+        };
+        State.calls = 0;
+        var pool = try ConnPool(NativeConnectFailDriver).init(allocator, .{
+            .connect = State.f,
+            .min_connections = 1,
+            .max_connections = 2,
+            .max_retries = 0,
+            .health_check_on_borrow = false,
+            .reset_session_on_release = false,
+        });
+        defer pool.deinit();
+
+        // Hold the initial connection so the next borrow must open a new one,
+        // exercising the factory's dialect-native failure path.
+        const first = try pool.borrow();
+        defer pool.release(first);
+
+        try std.testing.expectError(error.ConnectionFailed, pool.borrow());
+    }
 }

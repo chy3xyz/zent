@@ -142,6 +142,7 @@ pub fn errnoToError(errno: c_uint) driver.Error {
     return switch (errno) {
         1040, 1043, 1129, 1130 => error.ConnectionFailed, // Too many connections / host blocked
         1045, 1044 => error.ConnectionFailed, // Access denied
+        1053, 1927 => error.ConnectionFailed, // Server shutdown / MariaDB connection killed
         1062, 1586 => error.UniqueViolation, // Duplicate entry
         1048 => error.NotNullViolation, // Column cannot be null
         1451, 1452 => error.ForeignKeyViolation, // FK constraint fails
@@ -151,10 +152,19 @@ pub fn errnoToError(errno: c_uint) driver.Error {
         1205 => error.LockTimeout, // ER_LOCK_WAIT_TIMEOUT
         1317, 1406 => error.ExecFailed, // Query interrupted / data too long
         1969 => error.QueryTimeout, // MariaDB ER_STATEMENT_TIMEOUT
-        2002, 2003, 2006, 2013 => error.ConnectionFailed, // Connection lost
+        2002, 2003, 2006, 2013, 2026, 2055 => error.ConnectionFailed, // Connection lost / SSL error
         3024 => error.QueryTimeout, // ER_QUERY_TIMEOUT
         else => error.DriverFailed,
     };
+}
+
+/// Read the errno for a failed prepared-statement C call. Statement-level
+/// errors live on `stmt` (`mysql_stmt_errno`), while connection-level errors
+/// may only be recorded on `conn` (`mysql_errno`), so prefer `stmt` and fall
+/// back to `conn` when `stmt` reports 0.
+fn stmtErrno(conn: *c.MYSQL, stmt: *c.MYSQL_STMT) c_uint {
+    const se = c.mysql_stmt_errno(stmt);
+    return if (se != 0) se else c.mysql_errno(conn);
 }
 
 pub const MySQLDriver = struct {
@@ -368,7 +378,10 @@ pub const MySQLDriver = struct {
     pub fn prepareCheck(self: *MySQLDriver, allocator: std.mem.Allocator, sql: []const u8, args: []const Value, out: *driver.CheckReport) driver.Error!void {
         try self.ensureAlive();
 
-        const stmt = c.mysql_stmt_init(self.conn) orelse return error.DriverFailed;
+        const stmt = c.mysql_stmt_init(self.conn) orelse {
+            if (self.classifyFailure(c.mysql_errno(self.conn))) |err| return err;
+            return error.DriverFailed;
+        };
         // Closing the statement frees the buffer `mysql_stmt_error` points
         // into, so the text is copied before this runs.
         defer _ = c.mysql_stmt_close(stmt);
@@ -377,7 +390,7 @@ pub const MySQLDriver = struct {
         defer self.allocator.free(sql_z);
 
         if (c.mysql_stmt_prepare(stmt, sql_z.ptr, @intCast(sql_z.len)) != 0) {
-            const errno = c.mysql_stmt_errno(stmt);
+            const errno = stmtErrno(self.conn, stmt);
             // A dead socket is not a statement verdict. markDead keeps the
             // pool from handing this connection to the next borrower.
             const err = errnoToError(errno);
@@ -418,6 +431,7 @@ pub const MySQLDriver = struct {
     };
 
     fn applySocketTimeout(self: *MySQLDriver, ctx: ?*const driver.ExecutionContext, saved: *SavedTimeouts) driver.Error!void {
+        try self.ensureAlive();
         saved.* = .{
             .read = self.default_read_timeout,
             .write = self.default_write_timeout,
@@ -433,6 +447,7 @@ pub const MySQLDriver = struct {
     }
 
     fn restoreSocketTimeout(self: *MySQLDriver, saved: SavedTimeouts) void {
+        if (self.dead) return;
         _ = c.mysql_options(self.conn, c.MYSQL_OPT_READ_TIMEOUT, &saved.read);
         _ = c.mysql_options(self.conn, c.MYSQL_OPT_WRITE_TIMEOUT, &saved.write);
     }
@@ -452,17 +467,20 @@ pub const MySQLDriver = struct {
     fn applyServerTimeout(self: *MySQLDriver, ctx: ?*const driver.ExecutionContext) driver.Error!void {
         const desired: ?u32 = if (ctx) |cx| cx.remainingMs() else null;
         if (self.current_server_timeout_ms == desired) return;
+        try self.ensureAlive();
 
         if (desired == null) {
             if (self.exec("SET SESSION max_execution_time = DEFAULT", &.{})) |_| {
                 self.current_server_timeout_ms = null;
                 return;
             } else |err| {
+                if (err == error.ConnectionFailed) return error.ConnectionFailed;
                 // MariaDB doesn't know max_execution_time.
                 if (self.exec("SET SESSION max_statement_time = DEFAULT", &.{})) |_| {
                     self.current_server_timeout_ms = null;
                     return;
                 } else |err2| {
+                    if (err2 == error.ConnectionFailed) return error.ConnectionFailed;
                     zent_log.warn("mysql: could not reset server-side statement timeout ({s}, {s})", .{ @errorName(err), @errorName(err2) });
                     return;
                 }
@@ -486,6 +504,11 @@ pub const MySQLDriver = struct {
             return;
         }
         const errno1 = c.mysql_errno(self.conn);
+        // Stop immediately on a lost socket: touching a dead libmysqlclient
+        // handle a second time risks a segfault and hides ConnectionFailed.
+        if (self.classifyFailure(errno1)) |err| {
+            if (err == error.ConnectionFailed) return error.ConnectionFailed;
+        }
         // MySQL 8 accepts max_execution_time; MariaDB doesn't, so fall
         // back to max_statement_time (seconds). If that also fails the
         // query will run without a server-side timeout — log it rather
@@ -502,7 +525,11 @@ pub const MySQLDriver = struct {
             self.current_server_timeout_ms = desired;
             return;
         }
-        zent_log.warn("mysql: could not set server-side statement timeout (errno {d}, {d})", .{ errno1, c.mysql_errno(self.conn) });
+        const errno2 = c.mysql_errno(self.conn);
+        if (self.classifyFailure(errno2)) |err| {
+            if (err == error.ConnectionFailed) return error.ConnectionFailed;
+        }
+        zent_log.warn("mysql: could not set server-side statement timeout (errno {d}, {d})", .{ errno1, errno2 });
     }
 
     /// Cap for the stack-backed bind path. Typical ORM statements stay well
@@ -707,7 +734,7 @@ pub const MySQLDriver = struct {
         }
 
         if (c.mysql_stmt_execute(stmt) != 0) {
-            if (self.classifyFailure(c.mysql_errno(self.conn))) |err| return err;
+            if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
             logMySQLError(self, self.conn, "stmt_execute");
             return error.MySQLStmtFailed;
         }
@@ -727,7 +754,7 @@ pub const MySQLDriver = struct {
             if (c.mysql_stmt_result_metadata(stmt) == null)
                 break :blk c.mysql_stmt_affected_rows(stmt);
             if (c.mysql_stmt_store_result(stmt) != 0) {
-                if (self.classifyFailure(c.mysql_errno(self.conn))) |err| return err;
+                if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
                 logMySQLError(self, self.conn, "stmt_store_result");
                 return error.MySQLStmtFailed;
             }
@@ -812,7 +839,7 @@ pub const MySQLDriver = struct {
         }
 
         if (c.mysql_stmt_execute(stmt) != 0) {
-            if (self.classifyFailure(c.mysql_errno(self.conn))) |err| return err;
+            if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
             logMySQLError(self, self.conn, "stmt_execute");
             return error.MySQLStmtFailed;
         }
@@ -833,7 +860,7 @@ pub const MySQLDriver = struct {
             // Statement timeouts (the intended outcome of withTimeout) and a
             // lost connection are both distinct; the latter also marks the
             // handle dead so the pool discards it.
-            if (self.classifyFailure(c.mysql_errno(self.conn))) |err| return err;
+            if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
             logMySQLError(self, self.conn, "stmt_store_result");
             return error.MySQLStmtFailed;
         }
@@ -850,6 +877,7 @@ pub const MySQLDriver = struct {
             .last_error = null,
             .cache = if (cache_slot != null) &self.cache.? else null,
             .cache_slot = cache_slot,
+            .driver_ref = self,
         };
 
         return driver.Rows{
@@ -1107,6 +1135,7 @@ pub const MySQLRows = struct {
     last_error: ?anyerror = null,
     cache: ?*cache.PreparedCache(16, *c.MYSQL_STMT) = null,
     cache_slot: ?usize = null,
+    driver_ref: ?*MySQLDriver = null,
 
     // Per-row buffer. Every column is bound as MYSQL_TYPE_STRING and read
     // through `string_buffers`; typed int/float scratch lists were allocated
@@ -1221,7 +1250,14 @@ pub const MySQLRows = struct {
             return null;
         }
         if (rc != 0) {
-            self.last_error = error.MySQLFetchFailed;
+            const errno = if (self.driver_ref) |d| stmtErrno(d.conn, self.stmt) else c.mysql_stmt_errno(self.stmt);
+            const mapped = errnoToError(errno);
+            if (self.driver_ref) |d| d.markDead(mapped);
+            if (isDistinctErrno(mapped)) {
+                self.last_error = mapped;
+            } else {
+                self.last_error = error.MySQLFetchFailed;
+            }
             self.done = true;
             return null;
         }
@@ -1361,18 +1397,18 @@ fn closeStmt(_: void, stmt: *c.MYSQL_STMT) void {
 
 fn prepareMySQLStmt(drv: *MySQLDriver, sql: []const u8) !*c.MYSQL_STMT {
     try drv.ensureAlive();
-    const stmt = c.mysql_stmt_init(drv.conn);
-    if (stmt == null) {
+    const stmt = c.mysql_stmt_init(drv.conn) orelse {
+        if (drv.classifyFailure(c.mysql_errno(drv.conn))) |err| return err;
         MySQLDriver.logMySQLError(drv, drv.conn, "stmt_init");
         return error.MySQLStmtFailed;
-    }
+    };
     errdefer _ = c.mysql_stmt_close(stmt);
 
     const sql_z = try drv.allocator.dupeSentinel(u8, sql, 0);
     defer drv.allocator.free(sql_z);
 
     if (c.mysql_stmt_prepare(stmt, sql_z.ptr, @intCast(sql_z.len)) != 0) {
-        if (drv.classifyFailure(c.mysql_errno(drv.conn))) |err| return err;
+        if (drv.classifyFailure(stmtErrno(drv.conn, stmt))) |err| return err;
         MySQLDriver.logMySQLError(drv, drv.conn, "stmt_prepare");
         zent_log.debug("mysql stmt_prepare sql: {s}", .{sql});
         return error.MySQLStmtFailed;
@@ -1499,6 +1535,10 @@ test "MySQL: a lost connection keeps its classification instead of collapsing" {
     try std.testing.expect(isDistinctErrno(errnoToError(2003))); // CR_CONNECTION_ERROR
     try std.testing.expect(isDistinctErrno(errnoToError(2006))); // CR_SERVER_GONE_ERROR
     try std.testing.expect(isDistinctErrno(errnoToError(2013))); // CR_SERVER_LOST
+    try std.testing.expect(isDistinctErrno(errnoToError(1053))); // ER_SERVER_SHUTDOWN
+    try std.testing.expect(isDistinctErrno(errnoToError(1927))); // MariaDB ER_CONNECTION_KILLED
+    try std.testing.expect(isDistinctErrno(errnoToError(2026))); // CR_SSL_CONNECTION_ERROR
+    try std.testing.expect(isDistinctErrno(errnoToError(2055))); // CR_SERVER_LOST_EXTENDED
 
     // The exact decision every collapse site makes: propagate the lost
     // connection (and remember the handle is unusable) instead of collapsing.
@@ -1547,6 +1587,26 @@ test "MySQL: prepare failure on a lost connection marks the driver dead and repo
     defer drv.close();
     try std.testing.expectError(error.ConnectionFailed, prepareMySQLStmt(&drv, "SELECT 1"));
     try std.testing.expect(drv.dead);
+}
+
+test "MySQL: applyServerTimeout on a lost connection returns ConnectionFailed and marks dead" {
+    // Setting or resetting the server-side statement timeout used to swallow
+    // errno 2006/2013, touch the dead C handle a second time, and leave
+    // `dead == false`.
+    {
+        var drv = try disconnectedDriver();
+        defer drv.close();
+        const ctx = driver.ExecutionContext{ .deadline_ns = driver.monotonicNs() + 5_000 * std.time.ns_per_ms };
+        try std.testing.expectError(error.ConnectionFailed, drv.applyServerTimeout(&ctx));
+        try std.testing.expect(drv.dead);
+    }
+    {
+        var drv = try disconnectedDriver();
+        defer drv.close();
+        drv.current_server_timeout_ms = 5_000;
+        try std.testing.expectError(error.ConnectionFailed, drv.applyServerTimeout(null));
+        try std.testing.expect(drv.dead);
+    }
 }
 
 test "MySQL: store_result failure on a lost connection marks the driver dead and reports ConnectionFailed" {

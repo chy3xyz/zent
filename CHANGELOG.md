@@ -41,8 +41,25 @@ All notable changes to this project will be documented in this file.
   missing-SQLSTATE branch previously returned `DriverFailed` unconditionally,
   even when libpq had already set `PQstatus(conn) != CONNECTION_OK` (e.g.
   unexpected EOF / TCP RST / SSL error). It now checks `PQstatus` on that
-  branch (and `prepareCheck` does the same), so dropped sockets consistently
-  classify as `.capacity` / 503 and stay retryable.
+  branch, promotes generic statement/driver/protocol errors on a dead socket
+  (including `57P05` `idle_session_timeout`) to `ConnectionFailed`, and
+  guards `prepareCheck` / `applyStatementTimeout` / `execSimple` the same
+  way so dropped sockets consistently classify as `.capacity` / 503 and stay
+  retryable.
+- **MySQL / MariaDB lost-connection classification parity (#12 follow-up).**
+  `errnoToError` now maps `1053` (`ER_SERVER_SHUTDOWN`), `1927` (MariaDB
+  `ER_CONNECTION_KILLED`), `2026` (`CR_SSL_CONNECTION_ERROR`), and `2055`
+  (`CR_SERVER_LOST_EXTENDED`) to `ConnectionFailed`; `applyServerTimeout`
+  fails fast and marks `dead` on a lost socket instead of swallowing the
+  error and touching the dead handle twice; prepared-statement paths read
+  `mysql_stmt_errno(stmt)` with fallback to `mysql_errno(conn)`; and
+  `MySQLRows.next` classifies distinct fetch errnos instead of collapsing
+  every fetch error to `ProtocolError`.
+- **`ConnPool.borrow` maps dialect-native connect errors to
+  `ConnectionFailed`.** `borrowErrorFor` previously folded
+  `PostgresConnectFailed`, `MySQLConnectFailed`, `MySQLInitFailed`,
+  `MySQLConfigFailed`, and `SqliteOpenFailed` into `PoolExhausted`, making a
+  database outage look like pool saturation.
 
 ## [0.99.4] - 2026-12-20
 
