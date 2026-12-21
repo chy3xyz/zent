@@ -355,7 +355,7 @@ pub const PostgresDriver = struct {
         if (res == null) return self.noteError(error.ConnectionFailed);
         defer c.PQclear(res);
         const status = c.PQresultStatus(res);
-        if (status != c.PGRES_COMMAND_OK) return self.noteError(sqlstateToError(res.?));
+        if (status != c.PGRES_COMMAND_OK) return self.noteError(sqlstateToError(self.conn, res.?));
         self.current_statement_timeout_ms = desired;
     }
 
@@ -451,10 +451,30 @@ pub const PostgresDriver = struct {
         }
     }
 
-    /// Map a SQLSTATE error code to driver.Error for precise diagnostics.
-    fn sqlstateToError(result: *c.PGresult) driver.Error {
-        const field = c.PQresultErrorField(result, c.PG_DIAG_SQLSTATE) orelse return error.DriverFailed;
-        return sqlstateCodeToError(std.mem.span(field));
+    /// Map a failed `PGresult` to `driver.Error` for precise diagnostics.
+    ///
+    /// When libpq synthesises a `PGRES_FATAL_ERROR` for a dropped socket
+    /// (unexpected EOF, TCP RST, SSL error) it attaches no `PG_DIAG_SQLSTATE`
+    /// field, while `PQstatus(conn)` is already `CONNECTION_BAD`. Checking
+    /// `PQstatus` on the missing-SQLSTATE branch turns that into
+    /// `ConnectionFailed` (matching `errorFromNullResult`), instead of
+    /// collapsing a dead socket to `DriverFailed` / `.bug` / 500.
+    fn sqlstateToError(conn: *c.PGconn, result: *c.PGresult) driver.Error {
+        const field = c.PQresultErrorField(result, c.PG_DIAG_SQLSTATE);
+        const sqlstate: ?[]const u8 = if (field) |f| std.mem.span(f) else null;
+        return classifyPgResultError(sqlstate, c.PQstatus(conn) == c.CONNECTION_OK);
+    }
+
+    /// Classify a failed `PGresult`'s optional SQLSTATE alongside whether the
+    /// connection is still healthy (`PQstatus(conn) == CONNECTION_OK`).
+    ///
+    /// Separated from `sqlstateToError` so both branches — a server SQLSTATE
+    /// and a libpq-synthesised `PGRES_FATAL_ERROR` with no SQLSTATE on a dead
+    /// socket — can be pinned by unit tests without a live server.
+    fn classifyPgResultError(sqlstate: ?[]const u8, conn_ok: bool) driver.Error {
+        const code = sqlstate orelse return if (!conn_ok) error.ConnectionFailed else error.DriverFailed;
+        if (code.len == 0) return if (!conn_ok) error.ConnectionFailed else error.DriverFailed;
+        return sqlstateCodeToError(code);
     }
 
     /// The classification above, on the code alone, so it can be pinned by a
@@ -592,7 +612,7 @@ pub const PostgresDriver = struct {
             const status = c.PQresultStatus(res);
             if (status != c.PGRES_COMMAND_OK and status != c.PGRES_TUPLES_OK) {
                 logPgResultError(self.conn, res, "exec-prepared");
-                return self.noteError(sqlstateToError(res.?));
+                return self.noteError(sqlstateToError(self.conn, res.?));
             }
 
             const affected = c.PQcmdTuples(res);
@@ -633,7 +653,7 @@ pub const PostgresDriver = struct {
         const status = c.PQresultStatus(res);
         if (status != c.PGRES_COMMAND_OK and status != c.PGRES_TUPLES_OK) {
             logPgResultError(self.conn, res, "exec");
-            return self.noteError(sqlstateToError(res.?));
+            return self.noteError(sqlstateToError(self.conn, res.?));
         }
 
         const affected = c.PQcmdTuples(res);
@@ -716,7 +736,7 @@ pub const PostgresDriver = struct {
 
             const status = c.PQresultStatus(res);
             if (status != c.PGRES_TUPLES_OK) {
-                const err = self.noteError(sqlstateToError(res.?));
+                const err = self.noteError(sqlstateToError(self.conn, res.?));
                 // Same quiet list as the PQexecParams path below: timeouts and
                 // constraint violations are intended outcomes (e.g. upsert
                 // probing for UniqueViolation), not faults.
@@ -767,7 +787,7 @@ pub const PostgresDriver = struct {
 
         const status = c.PQresultStatus(res);
         if (status != c.PGRES_TUPLES_OK) {
-            const err = self.noteError(sqlstateToError(res.?));
+            const err = self.noteError(sqlstateToError(self.conn, res.?));
             // A statement timeout is the intended outcome of withTimeout,
             // not a fault — don't log it as an error.
             // Timeouts and constraint violations are intended outcomes
@@ -845,6 +865,7 @@ pub const PostgresDriver = struct {
         defer c.PQclear(res);
 
         if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
+            if (c.PQstatus(self.conn) != c.CONNECTION_OK) return self.noteError(error.ConnectionFailed);
             out.* = .{
                 .kind = .prepare_failed,
                 .sqlstate = try dupeSqlstate(allocator, res),
@@ -1055,7 +1076,7 @@ fn preparePgStmt(ctx: PgPrepareCtx, s: []const u8) !*PostgresDriver.PgStmt {
     };
     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
         PostgresDriver.logPgError(ctx.conn, "PQprepare");
-        const err = PostgresDriver.sqlstateToError(res);
+        const err = PostgresDriver.sqlstateToError(ctx.conn, res);
         c.PQclear(res);
         return err;
     }
@@ -1798,6 +1819,28 @@ test "Postgres toDriverError keeps a classified connection or deadlock error" {
     try std.testing.expectEqual(driver.Error.PingFailed, toDriverError(error.PostgresPingFailed));
     try std.testing.expectEqual(driver.Error.DriverFailed, toDriverError(error.Unexpected));
     try std.testing.expectEqual(driver.Class.capacity, driver.classify(toDriverError(error.ConnectionFailed)));
+}
+
+test "Postgres: PGresult FATAL without SQLSTATE classifies as ConnectionFailed when PQstatus is bad" {
+    // Follow-up to #12: on a dropped socket (TCP RST, unexpected EOF, SSL
+    // error) libpq often returns a non-NULL PGRES_FATAL_ERROR with no
+    // PG_DIAG_SQLSTATE field while PQstatus(conn) is already CONNECTION_BAD.
+    // sqlstateToError's missing-SQLSTATE branch used to return DriverFailed
+    // unconditionally, which classified as .bug / 500 instead of .capacity / 503.
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError(null, false));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError("", false));
+    try std.testing.expectEqual(driver.Class.capacity, driver.classify(PostgresDriver.classifyPgResultError(null, false)));
+    try std.testing.expect(driver.isRetryable(PostgresDriver.classifyPgResultError(null, false)));
+
+    // Without SQLSTATE on a still-healthy connection, stay DriverFailed so an
+    // unclassified client-side fault is not mislabelled as capacity.
+    try std.testing.expectEqual(driver.Error.DriverFailed, PostgresDriver.classifyPgResultError(null, true));
+    try std.testing.expectEqual(driver.Error.DriverFailed, PostgresDriver.classifyPgResultError("", true));
+
+    // A real SQLSTATE still drives classification regardless of conn_ok.
+    try std.testing.expectEqual(driver.Error.ProtocolError, PostgresDriver.classifyPgResultError("08P01", true));
+    try std.testing.expectEqual(driver.Error.UniqueViolation, PostgresDriver.classifyPgResultError("23505", true));
+    try std.testing.expectEqual(driver.Error.ConnectionFailed, PostgresDriver.classifyPgResultError("57P01", false));
 }
 
 test "connectDb passes each argument to libpq as one intact keyword value" {

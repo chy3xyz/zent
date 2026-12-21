@@ -34,6 +34,16 @@ All notable changes to this project will be documented in this file.
   matching `productionRecommended`. Pass `max_wait_ms = 0` to restore
   fail-fast.
 
+### Fixed
+
+- **PostgreSQL `PGresult` `PGRES_FATAL_ERROR` without SQLSTATE on a dead
+  socket returns `ConnectionFailed` (#12 follow-up).** `sqlstateToError`'s
+  missing-SQLSTATE branch previously returned `DriverFailed` unconditionally,
+  even when libpq had already set `PQstatus(conn) != CONNECTION_OK` (e.g.
+  unexpected EOF / TCP RST / SSL error). It now checks `PQstatus` on that
+  branch (and `prepareCheck` does the same), so dropped sockets consistently
+  classify as `.capacity` / 503 and stay retryable.
+
 ## [0.99.4] - 2026-12-20
 
 ### Fixed

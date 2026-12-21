@@ -94,6 +94,38 @@ test "Postgres: ping on a lost connection marks dead" {
     try testing.expect(drv.dead);
 }
 
+test "Postgres: dropped socket without SQLSTATE returns ConnectionFailed" {
+    // Follow-up to #12: shutting down the underlying TCP socket makes libpq
+    // synthesize a PGRES_FATAL_ERROR PGresult with no PG_DIAG_SQLSTATE while
+    // PQstatus(conn) flips to CONNECTION_BAD. Both exec and query must report
+    // ConnectionFailed (not DriverFailed) and mark the connection dead.
+    const allocator = testing.allocator;
+
+    {
+        var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+        defer drv.close();
+
+        const fd = pg_c.PQsocket(drv.conn);
+        try testing.expect(fd >= 0);
+        _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
+
+        try testing.expectError(error.ConnectionFailed, drv.exec("SELECT 1", &.{}));
+        try testing.expect(drv.dead);
+    }
+
+    {
+        var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+        defer drv.close();
+
+        const fd = pg_c.PQsocket(drv.conn);
+        try testing.expect(fd >= 0);
+        _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
+
+        try testing.expectError(error.ConnectionFailed, drv.query("SELECT 1", &.{}));
+        try testing.expect(drv.dead);
+    }
+}
+
 test "Postgres: ping and basic CRUD" {
     const allocator = testing.allocator;
     var drv = connect(allocator) catch |err| return skipIfNoServer(err);
