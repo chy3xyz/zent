@@ -1128,8 +1128,9 @@ Whether that health check runs on *borrow* is a separate knob:
 `health_check_on_borrow` pings the selected connection **outside** the pool mutex
 — a borrow picks a candidate under the lock and pings it after unlocking, taking
 the lock again only to close a connection that failed. Concurrent borrows
-therefore do not queue behind each other's round trips. It remains off by
-default; the `dead` flag is what makes turning it off safe.
+therefore do not queue behind each other's round trips. It is **on by default**.
+`asDriver()` borrows per statement, so a request pays the ping once per
+statement; hold a `Lease` for the request to pay it once.
 
 ### `rows_affected` is not portable
 
@@ -1285,7 +1286,20 @@ const drv = pool.asDriver();
   each other's round trips. **On by default** (`Options.health_check_on_borrow =
   true`, and `productionRecommended()` keeps it on); set `false` explicitly to
   skip the round trip on a fast local server where the ping costs more than the
-  tail latency it saves.
+  tail latency it saves. `asDriver()` borrows per statement, so prefer
+  `pool.lease()` for a request that issues several statements: one ping, one
+  connection, and the statement cache stays warm until `Lease.release`.
+- **Pooled connections attach the prepared-statement cache by default**
+  (`Options.statement_cache = true`). Direct `Driver.open` is still opt-in.
+  Set `statement_cache = false` to keep the old per-connection default.
+- **Released connections reset session state by default**
+  (`Options.reset_session_on_release = true`): leftover temp tables, session
+  GUCs / user variables, advisory locks and timeouts do not leak to the next
+  borrower. A reset that fails drops the connection. PostgreSQL uses
+  `RESET ALL` (not `DISCARD ALL`) so named prepared statements survive;
+  MySQL `mysql_reset_connection` drops prepared statements, so that
+  connection's cache is evicted on release — hold a `Lease` across the
+  request if MySQL cache hits between statements matter.
 - **Metrics callbacks run outside the mutex** and may re-enter the pool.
 - **`deinit` requires quiescence**: no thread may be inside
   `borrow`/`release`/`asDriver`, *including threads parked waiting for a
@@ -1301,10 +1315,13 @@ const drv = pool.asDriver();
   floor are eligible. Call `ensureMinConnections` after a failed-ping /
   lifetime eviction path if you want the floor refilled without waiting for
   the next cold borrow.
-- Each connection gets only the driver's fixed session setup
-  (`client_encoding` on PostgreSQL, `utf8mb4` on MySQL). There is no per
-  connection init hook, so session variables such as `SET app.tenant_id` for
-  row-level security have to be issued by the caller on a borrowed connection.
+- Each connection gets the driver's fixed session setup
+  (`client_encoding` on PostgreSQL, `utf8mb4` on MySQL), and a pooled
+  release resets session state (see above). There is still no per-connection
+  init hook, so session variables such as `SET app.tenant_id` for
+  row-level security have to be issued by the caller on a borrowed
+  connection — and they will not survive `release` unless
+  `reset_session_on_release = false`.
 
 ### Read / write pools and string sharding
 
@@ -1315,6 +1332,7 @@ write call `noteWrite()` (or use `readYourWrites()` for that request):
 ```zig
 var rw = try zent.sql_read_write_pool.ReadWritePool(Pg).init(allocator, &primary, &.{&replica}, .{
     .sticky_ms = 1_000,
+    .lsn_wait_ms = 200, // 0 keeps sticky-only; PG waits on WAL LSN, MySQL on GTID
     .on_replica_error = .fallback_primary, // or .fail / .retry_other_replica
     .circuit_failures = 3,
     .circuit_cooldown_ms = 5_000,
@@ -1330,7 +1348,10 @@ replica is tripped; `.fail` returns `error.ReplicaUnavailable` (map to 503);
 `.retry_other_replica` walks peers first and fails only when none remain.
 Call `noteReplicaFailure(i)` / `noteReplicaSuccess(i)` from your request path
 (or `probeReplicas()` on a timer). Sticky and `readYourWrites()` always hit
-primary — they do not consult the circuit. LSN wait is deferred (issue #4/#7).
+primary — they do not consult the circuit. Set `lsn_wait_ms` to wait until
+the replica has applied the primary's WAL LSN (PostgreSQL) or GTID set
+(MySQL) recorded by `noteWrite`; a wait that expires follows
+`on_replica_error`. SQLite ignores the wait.
 
 **Local PG primary + replica.** `compose.yaml` starts `postgres` (host **5434**)
 and `postgres-replica` (**5433**). Primary is remapped off `:5432` so a local

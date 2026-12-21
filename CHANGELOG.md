@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Pooled connections enable the prepared-statement cache by default.**
+  `ConnPool.Options.statement_cache` defaults to `true`; a factory that
+  already attached a cache keeps it. Direct `Driver.open` is unchanged
+  (`cache` stays null until the caller opts in). Capacity remains the
+  driver's comptime 16.
+- **Request-scoped `ConnPool.Lease`.** `pool.lease()` borrows one connection
+  for the request so several statements pay one health-check ping and share
+  the statement cache. `asDriver()` still borrows per statement.
+- **Session reset on pool release.** `reset_session_on_release` defaults to
+  `true`. PostgreSQL unlocks advisory locks, `DISCARD TEMP`, `RESET ALL`,
+  and restores `client_encoding` (prepared statements survive). MySQL calls
+  `mysql_reset_connection` and evicts the statement cache. SQLite drops temp
+  objects and extra attached databases, then restores busy timeout and
+  foreign-key enforcement. A failed reset drops the connection.
+- **`ReadWritePool` LSN / GTID wait.** `Options.lsn_wait_ms` (default 0)
+  makes `noteWrite` record the primary replay position and `read()` wait
+  until the replica has applied it. PostgreSQL uses WAL LSN; MySQL uses
+  `GTID_SUBSET`. SQLite ignores the wait. A timeout follows
+  `on_replica_error`.
+
+### Changed
+
+- **`retryTx` backoff uses equal jitter** in `[delay/2, delay]` so concurrent
+  retries do not wake together. A zero backoff stays zero.
+- **`PooledEnv` waits up to 2s on saturation** (`max_wait_ms = 2_000`),
+  matching `productionRecommended`. Pass `max_wait_ms = 0` to restore
+  fail-fast.
+
 ## [0.99.4] - 2026-12-20
 
 ### Fixed

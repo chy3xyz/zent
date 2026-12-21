@@ -28,6 +28,10 @@ pub const SQLiteDriver = struct {
     /// for the whole contract and for how it is used on a decimal column read
     /// into an integer DTO.
     strict_numeric_text: bool = true,
+    /// Whether `openWithOptions` turned foreign keys on. Session reset
+    /// re-applies the same choice: a borrower that opted out must not have
+    /// the pragma flipped back on when the connection returns to a pool.
+    enforce_foreign_keys: bool = true,
 
     /// How `open` / `openWithOptions` configure the connection they hand back.
     pub const OpenOptions = struct {
@@ -102,6 +106,7 @@ pub const SQLiteDriver = struct {
             .allocator = allocator,
             .default_busy_timeout = default_busy_timeout,
             .strict_numeric_text = options.strict_numeric_text,
+            .enforce_foreign_keys = options.enforce_foreign_keys,
         };
         if (options.enforce_foreign_keys) {
             drv.enforceForeignKeys() catch |err| {
@@ -171,6 +176,108 @@ pub const SQLiteDriver = struct {
         defer self.mutex.unlock();
         if (self.cache) |*cached| return cached.stats();
         return null;
+    }
+
+    /// Drop session leftovers so a pooled connection can be reused safely.
+    ///
+    /// Temp tables/views and attached databases belong to the previous
+    /// borrower. Prepared statements on the main schema stay cached: the
+    /// drops run through `sqlite3_exec` so `isDDL` does not evict the cache.
+    /// Foreign-key enforcement and the busy timeout are restored to the
+    /// values this handle was opened with.
+    pub fn resetSession(self: *SQLiteDriver) !void {
+        try self.dropTempObjects();
+        try self.detachExtraDatabases();
+        self.mutex.lock();
+        _ = c.sqlite3_busy_timeout(self.db, self.default_busy_timeout);
+        self.mutex.unlock();
+        if (self.enforce_foreign_keys) try self.enforceForeignKeys();
+    }
+
+    fn dropTempObjects(self: *SQLiteDriver) !void {
+        const Pair = struct { kind: []u8, name: []u8 };
+        var items: std.ArrayListUnmanaged(Pair) = .empty;
+        defer {
+            for (items.items) |p| {
+                self.allocator.free(p.kind);
+                self.allocator.free(p.name);
+            }
+            items.deinit(self.allocator);
+        }
+
+        var rows = try self.query(
+            "SELECT type, name FROM sqlite_temp_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+            &.{},
+        );
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const kind = row.getText(0) orelse continue;
+            const name = row.getText(1) orelse continue;
+            const kind_copy = try self.allocator.dupe(u8, kind);
+            {
+                errdefer self.allocator.free(kind_copy);
+                const name_copy = try self.allocator.dupe(u8, name);
+                {
+                    errdefer self.allocator.free(name_copy);
+                    try items.append(self.allocator, .{ .kind = kind_copy, .name = name_copy });
+                }
+            }
+        }
+        if (rows.nextError()) |err| return err;
+
+        for (items.items) |p| {
+            const verb: []const u8 = if (std.mem.eql(u8, p.kind, "view")) "DROP VIEW IF EXISTS " else "DROP TABLE IF EXISTS ";
+            try self.execBareQuoted(verb, p.name);
+        }
+    }
+
+    fn detachExtraDatabases(self: *SQLiteDriver) !void {
+        var names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (names.items) |n| self.allocator.free(n);
+            names.deinit(self.allocator);
+        }
+        var rows = try self.query("PRAGMA database_list", &.{});
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const name = row.getText(1) orelse continue;
+            if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "temp")) continue;
+            const copy = try self.allocator.dupe(u8, name);
+            {
+                errdefer self.allocator.free(copy);
+                try names.append(self.allocator, copy);
+            }
+        }
+        if (rows.nextError()) |err| return err;
+        for (names.items) |name| {
+            try self.execBareQuoted("DETACH DATABASE ", name);
+        }
+    }
+
+    /// Run `prefix` + quoted identifier through `sqlite3_exec`, bypassing the
+    /// statement cache and the DDL eviction `exec` would trigger.
+    fn execBareQuoted(self: *SQLiteDriver, prefix: []const u8, ident: []const u8) !void {
+        var sql: std.ArrayListUnmanaged(u8) = .empty;
+        defer sql.deinit(self.allocator);
+        try sql.appendSlice(self.allocator, prefix);
+        try sql.append(self.allocator, '"');
+        for (ident) |ch| {
+            if (ch == '"') try sql.append(self.allocator, '"');
+            try sql.append(self.allocator, ch);
+        }
+        try sql.append(self.allocator, '"');
+        const sql_z = try self.allocator.dupeSentinel(u8, sql.items, 0);
+        defer self.allocator.free(sql_z);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var errmsg: [*c]u8 = null;
+        const rc = c.sqlite3_exec(self.db, sql_z.ptr, null, null, &errmsg);
+        if (errmsg) |msg| c.sqlite3_free(msg);
+        if (rc != c.SQLITE_OK) {
+            logSqliteError(self.db, "session reset");
+            return error.SqliteExecFailed;
+        }
     }
 
     fn logSqliteError(db: *c.sqlite3, context: []const u8) void {

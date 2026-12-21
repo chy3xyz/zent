@@ -7,9 +7,12 @@
 //!
 //! Write-then-read consistency: after `noteWrite()` (or any `write()` borrow
 //! path the app marks), `read()` sticks to the primary for `sticky_ms`
-//! wall-clock milliseconds. LSN wait is deferred — sticky-primary covers the
-//! "just sent a message, list must see it" case without talking to the replica
-//! lag API.
+//! wall-clock milliseconds. When `lsn_wait_ms` is non-zero, `noteWrite` also
+//! records the primary's replay position (PostgreSQL WAL LSN, MySQL GTID set)
+//! and `read()` waits until the chosen replica has applied it, or the budget
+//! runs out. SQLite has no replica LSN, so the wait is a no-op there.
+//! Sticky-primary still covers the "just wrote, this request must see it"
+//! case with no replica round trip.
 //!
 //! Replica failure policy (issue #7): `Options.on_replica_error` + a per-replica
 //! circuit (`circuit_failures` / `circuit_cooldown_ms`). Callers that observe a
@@ -48,6 +51,11 @@ pub fn ReadWritePool(comptime D: type) type {
             /// How long after a write `read()` keeps using the primary, in ms.
             /// Zero disables sticky behaviour (every `read()` may hit a replica).
             sticky_ms: u32 = 1_000,
+            /// After `noteWrite`, wait up to this many ms for the chosen replica
+            /// to catch the recorded LSN / GTID before serving the read.
+            /// Zero (the default) keeps the previous sticky-only behaviour.
+            /// Ignored on SQLite. A wait that expires follows `on_replica_error`.
+            lsn_wait_ms: u32 = 0,
             on_replica_error: OnReplicaError = .fallback_primary,
             /// Consecutive `noteReplicaFailure` calls before a replica trips.
             circuit_failures: u32 = 3,
@@ -70,6 +78,10 @@ pub fn ReadWritePool(comptime D: type) type {
         unhealthy_until_ms: []std.atomic.Value(i64),
         /// How many times a replica was skipped because its circuit was open.
         replica_unhealthy_total: std.atomic.Value(u64) = .init(0),
+        /// Last write position captured by `noteWrite` (PG LSN or MySQL GTID).
+        write_pos: [4096]u8 = undefined,
+        write_pos_len: usize = 0,
+        write_pos_lock: std.atomic.Mutex = .unlocked,
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, write_pool: *Pool, read_pools: []const *Pool, options: Options) !Self {
@@ -112,11 +124,109 @@ pub fn ReadWritePool(comptime D: type) type {
         }
 
         /// Mark that a write happened: subsequent `read()` calls stick to the
-        /// primary until `sticky_ms` elapses (wall clock).
+        /// primary until `sticky_ms` elapses (wall clock). When `lsn_wait_ms`
+        /// is non-zero, also records the primary replay position so `read()`
+        /// can wait for a replica to catch up after the sticky window.
         pub fn noteWrite(self: *Self) void {
-            if (self.options.sticky_ms == 0) return;
-            const until = walltime.nowMilli() + @as(i64, @intCast(self.options.sticky_ms));
-            self.sticky_until_ms.store(until, .release);
+            if (self.options.sticky_ms > 0) {
+                const until = walltime.nowMilli() + @as(i64, @intCast(self.options.sticky_ms));
+                self.sticky_until_ms.store(until, .release);
+            }
+            if (self.options.lsn_wait_ms > 0) self.captureWritePosition();
+        }
+
+        fn lockWritePos(self: *Self) void {
+            while (!self.write_pos_lock.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn unlockWritePos(self: *Self) void {
+            self.write_pos_lock.unlock();
+        }
+
+        fn captureWritePosition(self: *Self) void {
+            const drv = self.write_pool.asDriver();
+            const sql: []const u8 = switch (drv.dialect().kind()) {
+                .postgres => "SELECT pg_current_wal_lsn()::text",
+                .mysql => "SELECT @@GLOBAL.gtid_executed",
+                .sqlite, .unknown => return,
+            };
+            var rows = drv.query(sql, &.{}) catch return;
+            defer rows.deinit();
+            const row = rows.next() orelse return;
+            if (rows.nextError() != null) return;
+            const text = row.getText(0) orelse return;
+            if (text.len == 0 or text.len > self.write_pos.len) return;
+            self.lockWritePos();
+            defer self.unlockWritePos();
+            @memcpy(self.write_pos[0..text.len], text);
+            self.write_pos_len = text.len;
+        }
+
+        fn copyWritePos(self: *Self, buf: []u8) ?[]const u8 {
+            self.lockWritePos();
+            defer self.unlockWritePos();
+            if (self.write_pos_len == 0 or self.write_pos_len > buf.len) return null;
+            @memcpy(buf[0..self.write_pos_len], self.write_pos[0..self.write_pos_len]);
+            return buf[0..self.write_pos_len];
+        }
+
+        fn sleepMs(ms: u64) void {
+            var req = std.c.timespec{
+                .sec = @intCast(ms / std.time.ms_per_s),
+                .nsec = @intCast((ms % std.time.ms_per_s) * std.time.ns_per_ms),
+            };
+            _ = std.c.nanosleep(&req, null);
+        }
+
+        /// True when replica `index` has applied the last captured write, or
+        /// when there is nothing to wait for (SQLite, empty position, wait off).
+        fn replicaCaughtUp(self: *Self, index: usize) bool {
+            if (index >= self.read_pools.len) return false;
+            var pos_buf: [4096]u8 = undefined;
+            const pos = self.copyWritePos(&pos_buf) orelse return true;
+            const drv = self.read_pools[index].asDriver();
+            return switch (drv.dialect().kind()) {
+                .postgres => pgCaughtUp(drv, pos),
+                .mysql => mysqlCaughtUp(drv, pos),
+                .sqlite, .unknown => true,
+            };
+        }
+
+        fn pgCaughtUp(drv: driver.Driver, pos: []const u8) bool {
+            var rows = drv.query(
+                "SELECT pg_last_wal_replay_lsn() IS NOT NULL AND pg_last_wal_replay_lsn() >= $1::pg_lsn",
+                &.{.{ .string = pos }},
+            ) catch return false;
+            defer rows.deinit();
+            const row = rows.next() orelse return false;
+            if (rows.nextError() != null) return false;
+            if (row.getBool(0)) |b| return b;
+            if (row.getText(0)) |t| return std.mem.eql(u8, t, "t") or std.mem.eql(u8, t, "true");
+            return false;
+        }
+
+        fn mysqlCaughtUp(drv: driver.Driver, pos: []const u8) bool {
+            var rows = drv.query(
+                "SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)",
+                &.{.{ .string = pos }},
+            ) catch return false;
+            defer rows.deinit();
+            const row = rows.next() orelse return false;
+            if (rows.nextError() != null) return false;
+            if (row.getInt(0)) |n| return n != 0;
+            if (row.getBool(0)) |b| return b;
+            return false;
+        }
+
+        fn waitForReplica(self: *Self, index: usize) bool {
+            const budget = self.options.lsn_wait_ms;
+            if (budget == 0) return true;
+            const deadline = walltime.nowMilli() + @as(i64, @intCast(budget));
+            while (true) {
+                if (self.replicaCaughtUp(index)) return true;
+                if (walltime.nowMilli() >= deadline) return false;
+                sleepMs(5);
+            }
         }
 
         /// Record a failure against replica `index` (trip after
@@ -164,6 +274,12 @@ pub fn ReadWritePool(comptime D: type) type {
         pub fn read(self: *Self) error{ReplicaUnavailable}!driver.Driver {
             const idx = try self.readIndex();
             if (idx == null) return self.write_pool.asDriver();
+            if (self.options.lsn_wait_ms > 0 and !self.waitForReplica(idx.?)) {
+                return switch (self.options.on_replica_error) {
+                    .fallback_primary, .retry_other_replica => self.write_pool.asDriver(),
+                    .fail => error.ReplicaUnavailable,
+                };
+            }
             return self.read_pools[idx.?].asDriver();
         }
 
@@ -277,6 +393,44 @@ test "ReadWritePool sticky window keeps read on primary after noteWrite" {
     rw.noteWrite();
     try testing.expect(rw.isSticky());
     try testing.expect((try rw.read()).ptr == primary.asDriver().ptr);
+}
+
+test "ReadWritePool lsn wait is a no-op on SQLite" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const Pool = pool_mod.ConnPool(SQLiteDriver);
+    const allocator = testing.allocator;
+
+    const open = struct {
+        fn f(a: std.mem.Allocator) !SQLiteDriver {
+            return SQLiteDriver.open(a, ":memory:");
+        }
+    }.f;
+
+    var primary = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer primary.deinit();
+    var replica = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer replica.deinit();
+
+    const reads = [_]*Pool{&replica};
+    var rw = try ReadWritePool(SQLiteDriver).init(allocator, &primary, &reads, .{
+        .sticky_ms = 0,
+        .lsn_wait_ms = 50,
+    });
+    defer rw.deinit();
+    rw.noteWrite();
+    try testing.expect((try rw.read()).ptr == replica.asDriver().ptr);
 }
 
 test "ReadWritePool circuit: fallback_primary skips unhealthy replica" {

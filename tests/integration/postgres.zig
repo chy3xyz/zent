@@ -5699,3 +5699,56 @@ test "Postgres: Update.Modify as+join multi-table SET" {
     defer client.pg_upd_order.deinitRow(&row);
     try testing.expectEqualStrings("paid", row.status);
 }
+
+test "Postgres: pool session reset clears leftover SET and temp table" {
+    const allocator = testing.allocator;
+    var probe = connect(allocator) catch |err| return skipIfNoServer(err);
+    probe.close();
+
+    var pool = try ConnPool(PostgresDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !PostgresDriver {
+                if (std.process.Environ.getPosix(std.testing.environ, "PG_DSN")) |dsn| {
+                    return PostgresDriver.connect(a, dsn);
+                }
+                const user = std.process.Environ.getPosix(std.testing.environ, "USER") orelse "n0x";
+                const conninfo = try a.print("host=localhost dbname=zent_test user={s}", .{user});
+                defer a.free(conninfo);
+                return PostgresDriver.connect(a, conninfo);
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .max_retries = 0,
+    });
+    defer pool.deinit();
+
+    {
+        const conn = try pool.borrow();
+        try testing.expect(conn.cache != null);
+        _ = try conn.exec("SET statement_timeout = '1234ms'", &.{});
+        _ = try conn.exec("CREATE TEMP TABLE leak_pool_reset (id INT)", &.{});
+        pool.release(conn);
+    }
+    {
+        const conn = try pool.borrow();
+        defer pool.release(conn);
+        var rows = try conn.query("SHOW statement_timeout", &.{});
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        if (rows.nextError()) |err| return err;
+        const timeout = row.getText(0) orelse return error.UnexpectedNull;
+        try testing.expect(!std.mem.eql(u8, timeout, "1234ms"));
+
+        var temp = try conn.query("SELECT to_regclass('pg_temp.leak_pool_reset') IS NULL", &.{});
+        defer temp.deinit();
+        const trow = temp.next() orelse return error.NoRow;
+        if (temp.nextError()) |err| return err;
+        if (trow.getBool(0)) |b| {
+            try testing.expect(b);
+        } else if (trow.getText(0)) |t| {
+            try testing.expect(std.mem.eql(u8, t, "t") or std.mem.eql(u8, t, "true"));
+        } else return error.UnexpectedNull;
+    }
+}

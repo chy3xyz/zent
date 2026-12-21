@@ -668,3 +668,24 @@ driver already classified. Match `ConnectionFailed` (or `classify ==
 .capacity`) for reconnect / 503; keep `DriverFailed` for the unclassified
 remainder. Wrong-length Bind on PostgreSQL is `ProtocolError`, not a dead
 connection.
+
+### 13.16 Pool cache, lease, session reset, replica LSN wait (unreleased)
+
+Behaviour changes for a pooled connection; direct `Driver.open` is unchanged.
+
+- **`statement_cache` defaults to true** on `ConnPool`. A consumer that
+  inspected `conn.cache == null` after `borrow` will now see a cache. Set
+  `statement_cache = false` to keep the old default.
+- **`reset_session_on_release` defaults to true.** Session GUCs, user
+  variables, temp tables and advisory locks do not survive `release`. A
+  caller that issued `SET app.tenant_id` and expected it to stick on the
+  next borrow of the same connection must set the variable again, or turn
+  the reset off. A failed reset drops the connection.
+- **`pool.lease()`** holds one connection for a request. `asDriver()` is
+  unchanged (borrow per statement).
+- **`ReadWritePool.Options.lsn_wait_ms`** defaults to 0 (sticky-only, same
+  as before). Set it to wait for replica apply after `noteWrite`.
+- **`PooledEnv` `max_wait_ms` defaults to 2000** instead of the pool's
+  fail-fast 0. Pass `0` to restore immediate `PoolExhausted`.
+- **`retryTx` delays are jittered** inside `[delay/2, delay]`. Callers that
+  asserted an exact sleep will see a range.

@@ -729,13 +729,27 @@ fn sleepBackoffMs(ms: u64) void {
     _ = std.c.nanosleep(&req, null);
 }
 
+var backoff_jitter_seq: std.atomic.Value(u64) = .init(1);
+
 fn backoffDelay(attempt: u32, opts: RetryOpts) u64 {
     var delay: u64 = opts.base_backoff_ms;
     var i: u32 = 1;
     while (i < attempt) : (i += 1) {
         delay = @min(delay *| 2, @as(u64, opts.max_backoff_ms));
     }
-    return delay;
+    return equalJitter(delay);
+}
+
+/// Equal jitter: a delay of `d` becomes a value in `[d/2, d]`. Zero stays
+/// zero so tests (and a caller that disables backoff) do not sleep. Spreading
+/// retries keeps a stampede of deadlocks from lining up on the same wake-up.
+fn equalJitter(delay: u64) u64 {
+    if (delay <= 1) return delay;
+    const half = delay / 2;
+    const span = delay - half + 1;
+    const seq = backoff_jitter_seq.fetchAdd(1, .monotonic);
+    const mix = @as(u64, @bitCast(walltime.nowMicros())) ^ (seq *% 0x9E3779B97F4A7C15);
+    return half + (mix % span);
 }
 
 /// Run `body` inside a transaction, replaying the WHOLE transaction when an
@@ -1019,6 +1033,22 @@ test "retryTx does not retry a non-retryable error" {
     try std.testing.expectEqual(@as(u32, 1), state.rollback_calls);
     try std.testing.expectEqual(@as(u32, 0), state.commit_calls);
     try std.testing.expectEqual(@as(u32, 1), state.deinit_calls);
+}
+
+test "retryTx backoff jitter stays inside the equal-jitter window" {
+    const opts = RetryOpts{ .base_backoff_ms = 40, .max_backoff_ms = 1000 };
+    try std.testing.expectEqual(@as(u64, 0), backoffDelay(1, .{ .base_backoff_ms = 0, .max_backoff_ms = 0 }));
+    var i: usize = 0;
+    var saw_below_cap = false;
+    while (i < 48) : (i += 1) {
+        const d = backoffDelay(1, opts);
+        try std.testing.expect(d >= 20 and d <= 40);
+        if (d < 40) saw_below_cap = true;
+        const d3 = backoffDelay(3, opts);
+        // attempt 3 uncapped delay is 160; jitter lands in [80, 160].
+        try std.testing.expect(d3 >= 80 and d3 <= 160);
+    }
+    try std.testing.expect(saw_below_cap);
 }
 
 test "retryTx stops after max_attempts and returns the last error" {

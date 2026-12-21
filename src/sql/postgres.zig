@@ -238,6 +238,41 @@ pub const PostgresDriver = struct {
         c.PQfinish(self.conn);
     }
 
+    /// Drop session leftovers so a pooled connection can be reused safely.
+    ///
+    /// `DISCARD ALL` is deliberately **not** used: it also drops prepared
+    /// statements, which would throw away the pool's statement cache on every
+    /// release. This sequence unlocks advisory locks, drops temp objects,
+    /// restores session GUCs, and puts `client_encoding` back to UTF-8.
+    /// Named prepared statements created by the cache survive `RESET ALL`.
+    pub fn resetSession(self: *PostgresDriver) !void {
+        try self.ensureAlive();
+        try self.execSimple("SELECT pg_advisory_unlock_all()");
+        try self.execSimple("DISCARD TEMP");
+        try self.execSimple("RESET ALL");
+        try self.execSimple("SET client_encoding TO 'UTF8'");
+        self.current_statement_timeout_ms = null;
+    }
+
+    fn execSimple(self: *PostgresDriver, sql: [:0]const u8) !void {
+        const result = c.PQexec(self.conn, sql.ptr);
+        defer c.PQclear(result);
+        if (result == null) {
+            logPgError(self.conn, "session reset");
+            if (c.PQstatus(self.conn) != c.CONNECTION_OK) self.dead = true;
+            return error.ConnectionFailed;
+        }
+        const status = c.PQresultStatus(result);
+        if (status != c.PGRES_COMMAND_OK and status != c.PGRES_TUPLES_OK) {
+            logPgError(self.conn, "session reset");
+            if (c.PQstatus(self.conn) != c.CONNECTION_OK) {
+                self.dead = true;
+                return error.ConnectionFailed;
+            }
+            return error.PostgresExecFailed;
+        }
+    }
+
     /// A read-only snapshot of the prepared-statement cache's counters.
     ///
     /// `null` when no cache is attached (the default: `cache` is null until a

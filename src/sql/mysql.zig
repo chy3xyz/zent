@@ -303,6 +303,31 @@ pub const MySQLDriver = struct {
         };
     }
 
+    /// Drop session leftovers so a pooled connection can be reused safely.
+    ///
+    /// `mysql_reset_connection` clears user variables, session settings and
+    /// temp tables, and **also drops prepared statements**. The cache is
+    /// evicted first so the next borrower does not execute a closed stmt.
+    /// Charset is restored to utf8mb4 afterwards.
+    pub fn resetSession(self: *MySQLDriver) !void {
+        try self.ensureAlive();
+        if (self.cache) |*cached| {
+            cached.evictAll({}, closeStmt);
+        }
+        if (comptime !@hasDecl(c, "mysql_reset_connection")) {
+            @compileError("mysql_reset_connection is required for pooled session reset");
+        }
+        if (c.mysql_reset_connection(self.conn) != 0) {
+            const errno = c.mysql_errno(self.conn);
+            logMySQLError(self, self.conn, "session reset");
+            if (self.classifyFailure(errno)) |err| return err;
+            return error.MySQLExecFailed;
+        }
+        _ = c.mysql_set_character_set(self.conn, "utf8mb4");
+        self.current_server_timeout_ms = null;
+        self.in_tx = false;
+    }
+
     pub fn close(self: *MySQLDriver) void {
         if (self.cache) |*cached| {
             cached.evictAll({}, closeStmt);

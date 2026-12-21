@@ -159,6 +159,46 @@ test "RW/PG: write primary, read replica, sticky, readYourWrites" {
     try testing.expect(!(try isInRecovery(rw_sticky.readYourWrites())));
 }
 
+test "RW/PG: lsn wait lets a replica read see the write" {
+    const allocator = testing.allocator;
+    try requireReplicaEnv();
+
+    const p_dsn_buf = try primaryDsn(allocator);
+    defer allocator.free(p_dsn_buf);
+    const r_dsn_buf = try replicaDsn(allocator);
+    defer allocator.free(r_dsn_buf);
+    const p_dsn: []const u8 = p_dsn_buf;
+    const r_dsn: []const u8 = r_dsn_buf;
+
+    var primary = try makePool(allocator, &p_dsn);
+    defer primary.deinit();
+    var replica = try makePool(allocator, &r_dsn);
+    defer replica.deinit();
+
+    const reads = [_]*ConnPool(PostgresDriver){&replica};
+    var rw = try ReadWritePool(PostgresDriver).init(allocator, &primary, &reads, .{
+        .sticky_ms = 0,
+        .lsn_wait_ms = 5_000,
+    });
+    defer rw.deinit();
+
+    const write_drv = rw.write();
+    _ = try write_drv.exec("DROP TABLE IF EXISTS rw_lsn_e2e", &.{});
+    _ = try write_drv.exec(
+        "CREATE TABLE rw_lsn_e2e (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL)",
+        &.{},
+    );
+    _ = try write_drv.exec("INSERT INTO rw_lsn_e2e (note) VALUES ($1)", &.{.{ .string = "lsn-seen" }});
+    rw.noteWrite();
+
+    const read_drv = try rw.read();
+    try testing.expect(try isInRecovery(read_drv));
+    var rows = try read_drv.query("SELECT note FROM rw_lsn_e2e WHERE note = $1", &.{.{ .string = "lsn-seen" }});
+    defer rows.deinit();
+    try testing.expect(rows.next() != null);
+    if (rows.nextError()) |e| return e;
+}
+
 test "RW/PG: circuit fallback_primary and fail" {
     const allocator = testing.allocator;
     try requireReplicaEnv();

@@ -5135,3 +5135,35 @@ test "MySQL: Update.Modify as+join multi-table SET" {
     defer client.my_upd_order.deinitRow(&row);
     try testing.expectEqualStrings("paid", row.status);
 }
+
+test "MySQL: pool session reset clears a leftover user variable" {
+    const allocator = testing.allocator;
+    var probe = connect(allocator) catch |err| return skipIfNoServer(err);
+    probe.close();
+
+    const Pool = zent.sql_pool.ConnPool(MySQLDriver);
+    var pool = try Pool.init(allocator, .{
+        .connect = connect,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .max_retries = 0,
+    });
+    defer pool.deinit();
+
+    {
+        const conn = try pool.borrow();
+        try testing.expect(conn.cache != null);
+        _ = try conn.exec("SET @zent_pool_leak = 42", &.{});
+        pool.release(conn);
+    }
+    {
+        const conn = try pool.borrow();
+        defer pool.release(conn);
+        var rows = try conn.query("SELECT @zent_pool_leak", &.{});
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        if (rows.nextError()) |err| return err;
+        try testing.expect(row.getText(0) == null and row.getInt(0) == null);
+    }
+}

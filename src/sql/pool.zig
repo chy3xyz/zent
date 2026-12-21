@@ -63,11 +63,11 @@ pub fn ConnPool(comptime D: type) type {
         /// non-blocking to avoid delaying the caller.
         ///
         /// Driver I/O no longer runs under the mutex: the borrow-path health
-        /// check, `openConnection`, leak-`ROLLBACK` on `release`, and
-        /// `pingIdleConnections` all drop the lock across the network round
-        /// trip. Bookkeeping (list edits, `pending_connects`, waiter tickets)
-        /// stays under the mutex; `close()` on a dropped connection runs only
-        /// after the entry has been unlinked.
+        /// check, `openConnection`, leak-`ROLLBACK` and session reset on
+        /// `release`, and `pingIdleConnections` all drop the lock across the
+        /// network round trip. Bookkeeping (list edits, `pending_connects`,
+        /// waiter tickets) stays under the mutex; `close()` on a dropped
+        /// connection runs only after the entry has been unlinked.
         pub const Metrics = struct {
             /// Called when a connection is successfully borrowed.
             /// `wait_ms` is the total time spent waiting for a connection.
@@ -96,7 +96,26 @@ pub fn ConnPool(comptime D: type) type {
             /// set `false` on a fiber / async IO runtime that must not block on
             /// a round trip (rely on `@hasField(D, "dead")` eviction instead),
             /// or on a fast local server where the ping costs more than it saves.
+            ///
+            /// `asDriver()` borrows per statement, so a request pays this ping
+            /// once per statement. Hold a `Lease` for the request to pay it once.
             health_check_on_borrow: bool = true,
+            /// Attach the driver's prepared-statement cache when the pool opens
+            /// a connection. **On by default** for pooled connections: the same
+            /// handle is reused, so a repeated statement skips prepare. Direct
+            /// `Driver.open` stays opt-in (`cache` remains null). Capacity is
+            /// the driver's comptime 16; this knob only turns the cache on.
+            statement_cache: bool = true,
+            /// Clear session state before a released connection re-enters the
+            /// idle set (temp tables, session GUCs / user variables, leftover
+            /// timeouts and advisory locks). **On by default.** A reset that
+            /// fails drops the connection instead of handing the next borrower
+            /// someone else's session. PostgreSQL and SQLite keep prepared
+            /// statements across the reset; MySQL `mysql_reset_connection`
+            /// drops them, so that connection's cache is evicted and the next
+            /// statements refill it. Hold a `Lease` (or a transaction) across a
+            /// request when MySQL cache hits between statements matter.
+            reset_session_on_release: bool = true,
             /// Factory that opens a new connection. Omit when `connectCtx`
             /// is provided (e.g. a factory closing over runtime config).
             connect: ?ConnectFn = null,
@@ -173,6 +192,8 @@ pub fn ConnPool(comptime D: type) type {
                     .max_lifetime_secs = 3_600,
                     .max_retries = 3,
                     .retry_backoff_ms = 100,
+                    .statement_cache = true,
+                    .reset_session_on_release = true,
                 };
             }
 
@@ -367,11 +388,27 @@ pub fn ConnPool(comptime D: type) type {
             };
         }
 
-        /// Open a new connection honoring either factory (connectCtx wins).
+        /// Open a new connection honoring either factory (connectCtx wins),
+        /// then apply pool-owned connection setup (statement cache).
         fn openConnection(self: *Self) !D {
-            if (self.options.connectCtx) |f| return f(self.options.connect_ctx, self.allocator);
-            if (self.options.connect) |f| return f(self.allocator);
-            return error.MissingConnectFactory;
+            var conn = if (self.options.connectCtx) |f|
+                try f(self.options.connect_ctx, self.allocator)
+            else if (self.options.connect) |f|
+                try f(self.allocator)
+            else
+                return error.MissingConnectFactory;
+            self.configureOpened(&conn);
+            return conn;
+        }
+
+        /// Pool-owned setup after the factory returns. A factory that already
+        /// attached a cache keeps it; otherwise `statement_cache` installs the
+        /// driver's default empty cache.
+        fn configureOpened(self: *Self, conn: *D) void {
+            if (!self.options.statement_cache) return;
+            if (comptime @hasField(D, "cache")) {
+                if (conn.cache == null) conn.cache = .{};
+            }
         }
 
         /// Remove a connection from the pool lists. The caller must hold
@@ -1086,6 +1123,39 @@ pub fn ConnPool(comptime D: type) type {
                 }
             }
 
+            // Session reset runs **outside** the mutex, same as the leak
+            // ROLLBACK: a stuck `DISCARD` / `mysql_reset_connection` must not
+            // freeze every other borrower. Lifetime-evicted connections skip
+            // the round trip — they are about to be closed.
+            if (!evicted and self.options.reset_session_on_release and comptime @hasDecl(D, "resetSession")) {
+                self.mutex.unlock(io);
+                const reset_ok = if (conn.resetSession()) |_| true else |err| blk: {
+                    zent_log.warn("zent pool: session reset failed ({s}); dropping connection", .{@errorName(err)});
+                    break :blk false;
+                };
+                self.mutex.lockUncancelable(io);
+                if (self.closed) {
+                    self.mutex.unlock(io);
+                    return;
+                }
+                const still_reset = for (self.all.items) |item| {
+                    if (item == entry) break true;
+                } else false;
+                if (!still_reset) {
+                    self.mutex.unlock(io);
+                    return;
+                }
+                if (!reset_ok) {
+                    // A failed reset is not ignorable: the next borrower would
+                    // inherit temp tables, session GUCs, or a half-reset handle.
+                    to_destroy = self.unlinkConnection(entry);
+                    self.cond.signal(io);
+                    self.mutex.unlock(io);
+                    self.destroyConnection(to_destroy.?);
+                    return;
+                }
+            }
+
             // Bookkeeping failure is fatal for this entry: unlink it rather than
             // leaving a borrowed connection unreachable. Destroy happens after
             // the unlock below.
@@ -1365,12 +1435,44 @@ pub fn ConnPool(comptime D: type) type {
         ///
         /// The returned handle borrows a connection per operation and returns
         /// it automatically. Transactions keep a connection checked out until
-        /// `Tx.deinit` is called.
+        /// `Tx.deinit` is called. A request that issues several statements
+        /// should hold a `Lease` instead: one borrow, one health check, and
+        /// the prepared-statement cache stays warm for the whole request.
         pub fn asDriver(self: *Self) driver.Driver {
             return .{
                 .ptr = self,
                 .vtable = &driver_vtable,
             };
+        }
+
+        /// One connection held for the duration of a request.
+        ///
+        /// `asDriver()` checks a connection out per statement, so N statements
+        /// pay N borrows and N health-check pings, and a MySQL session reset
+        /// on each release drops the statement cache. A lease pays the borrow
+        /// once and keeps the same handle — cache included — until `release`.
+        /// Call `release` exactly once, including on error paths; a second
+        /// call is a no-op.
+        pub const Lease = struct {
+            pool: *Self,
+            conn: ?*D,
+
+            /// Driver view of the leased connection. Invalid after `release`.
+            pub fn asDriver(self: *const Lease) driver.Driver {
+                return self.conn.?.asDriver();
+            }
+
+            /// Return the connection to the pool. Safe to call twice.
+            pub fn release(self: *Lease) void {
+                const conn = self.conn orelse return;
+                self.conn = null;
+                self.pool.release(conn);
+            }
+        };
+
+        /// Borrow one connection and wrap it in a `Lease`.
+        pub fn lease(self: *Self) !Lease {
+            return .{ .pool = self, .conn = try self.borrow() };
         }
 
         fn borrowForDriver(self: *Self) driver.Error!*D {
@@ -1650,6 +1752,139 @@ test "ConnPool warms up and reuses connections" {
     try std.testing.expectEqual(@as(usize, 1), pool.available.items.len);
     pool.release(c1);
     try std.testing.expectEqual(@as(usize, 2), pool.available.items.len);
+}
+
+test "ConnPool enables statement cache by default" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    const conn = try pool.borrow();
+    try std.testing.expect(conn.cache != null);
+    _ = try conn.exec("CREATE TABLE cache_pool (id INTEGER)", &.{});
+    _ = try conn.exec("INSERT INTO cache_pool VALUES (?)", &.{.{ .int = 1 }});
+    var rows = try conn.query("SELECT id FROM cache_pool WHERE id = ?", &.{.{ .int = 1 }});
+    rows.deinit();
+    rows = try conn.query("SELECT id FROM cache_pool WHERE id = ?", &.{.{ .int = 1 }});
+    rows.deinit();
+    const stats = conn.cacheStats() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(stats.hits >= 1);
+    pool.release(conn);
+
+    var plain = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .statement_cache = false,
+    });
+    defer plain.deinit();
+    const bare = try plain.borrow();
+    try std.testing.expect(bare.cache == null);
+    plain.release(bare);
+}
+
+test "ConnPool lease holds one connection across statements" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 2,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    var held = try pool.lease();
+    defer held.release();
+    const first = held.conn.?;
+    _ = try held.asDriver().exec("CREATE TABLE lease_t (id INTEGER)", &.{});
+    _ = try held.asDriver().exec("INSERT INTO lease_t VALUES (1)", &.{});
+    try std.testing.expect(held.conn.? == first);
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().in_use);
+    held.release();
+    try std.testing.expect(held.conn == null);
+    try std.testing.expectEqual(@as(usize, 0), pool.stats().in_use);
+    held.release();
+}
+
+test "ConnPool session reset drops a leftover temp table" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    {
+        const conn = try pool.borrow();
+        _ = try conn.exec("CREATE TEMP TABLE leak_t (id INTEGER)", &.{});
+        pool.release(conn);
+    }
+    {
+        const conn = try pool.borrow();
+        defer pool.release(conn);
+        var rows = try conn.query("SELECT count(*) FROM sqlite_temp_master WHERE name = 'leak_t'", &.{});
+        defer rows.deinit();
+        const row = rows.next() orelse return error.TestUnexpectedResult;
+        if (rows.nextError()) |err| return err;
+        try std.testing.expectEqual(@as(i64, 0), row.getInt(0).?);
+    }
+
+    var keep = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .reset_session_on_release = false,
+    });
+    defer keep.deinit();
+    {
+        const conn = try keep.borrow();
+        _ = try conn.exec("CREATE TEMP TABLE leak_t (id INTEGER)", &.{});
+        keep.release(conn);
+    }
+    {
+        const conn = try keep.borrow();
+        defer keep.release(conn);
+        var rows = try conn.query("SELECT count(*) FROM sqlite_temp_master WHERE name = 'leak_t'", &.{});
+        defer rows.deinit();
+        const row = rows.next() orelse return error.TestUnexpectedResult;
+        if (rows.nextError()) |err| return err;
+        try std.testing.expectEqual(@as(i64, 1), row.getInt(0).?);
+    }
 }
 
 test "ConnPool asDriver exec and query reuse connection" {

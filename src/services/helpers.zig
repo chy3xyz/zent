@@ -144,6 +144,10 @@ pub fn PooledEnv(comptime Driver: type, comptime Infos: anytype) type {
         pub const Options = struct {
             min_connections: usize = 1,
             max_connections: usize = 8,
+            /// Queue briefly when the pool is saturated. The pool's own default
+            /// is 0 (fail immediately); a request-serving `PooledEnv` waits up
+            /// to 2s, matching `ConnPool.Options.productionRecommended`.
+            max_wait_ms: u32 = 2_000,
             migrate: sql_schema.MigrateOptions = .{},
         };
 
@@ -165,6 +169,7 @@ pub fn PooledEnv(comptime Driver: type, comptime Infos: anytype) type {
             pool.* = try Pool.init(allocator, .{
                 .min_connections = opts.min_connections,
                 .max_connections = opts.max_connections,
+                .max_wait_ms = opts.max_wait_ms,
                 .connect_ctx = connect_ctx,
                 .connectCtx = struct {
                     fn f(ctx: ?*anyopaque, a: std.mem.Allocator) anyerror!Driver {
@@ -368,6 +373,12 @@ test "PooledEnv opens, migrates and serves queries via the pool driver" {
         .max_connections = 4,
     });
     defer env.deinit();
+    try testing.expectEqual(@as(u32, 2_000), env.pool.options.max_wait_ms);
+    {
+        const conn = try env.pool.borrow();
+        defer env.pool.release(conn);
+        try testing.expect(conn.cache != null);
+    }
 
     // Write through the pooled root client (borrows a connection per op).
     var b = try env.client.account.Create();
