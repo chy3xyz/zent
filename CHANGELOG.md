@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.5] - 2026-12-21
+
 ### Added
 
 - **Pooled connections enable the prepared-statement cache by default.**
