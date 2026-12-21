@@ -19,7 +19,8 @@ All notable changes to this project will be documented in this file.
   and restores `client_encoding` (prepared statements survive). MySQL calls
   `mysql_reset_connection` and evicts the statement cache. SQLite drops temp
   objects and extra attached databases, then restores busy timeout and
-  foreign-key enforcement. A failed reset drops the connection.
+  foreign-key enforcement. A failed reset drops the connection. A borrow
+  that issued no statement skips the reset round trip.
 - **`ReadWritePool` LSN / GTID wait.** `Options.lsn_wait_ms` (default 0)
   makes `noteWrite` record the primary replay position and `read()` wait
   until the replica has applied it. PostgreSQL uses WAL LSN; MySQL uses

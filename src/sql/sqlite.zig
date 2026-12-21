@@ -32,6 +32,10 @@ pub const SQLiteDriver = struct {
     /// re-applies the same choice: a borrower that opted out must not have
     /// the pragma flipped back on when the connection returns to a pool.
     enforce_foreign_keys: bool = true,
+    /// True after a statement that can change session state. The pool skips
+    /// `resetSession` when this is still false, so a borrow that only pinged
+    /// does not pay a catalog round trip on release. `ping` does not set it.
+    session_dirty: bool = false,
 
     /// How `open` / `openWithOptions` configure the connection they hand back.
     pub const OpenOptions = struct {
@@ -192,6 +196,7 @@ pub const SQLiteDriver = struct {
         _ = c.sqlite3_busy_timeout(self.db, self.default_busy_timeout);
         self.mutex.unlock();
         if (self.enforce_foreign_keys) try self.enforceForeignKeys();
+        self.session_dirty = false;
     }
 
     fn dropTempObjects(self: *SQLiteDriver) !void {
@@ -333,6 +338,7 @@ pub const SQLiteDriver = struct {
 
     /// Body of exec; assumes `self.mutex` is already held by this thread.
     fn execInner(self: *SQLiteDriver, ctx: ?*const driver.ExecutionContext, sql: []const u8, args: []const Value) !driver.Result {
+        self.session_dirty = true;
         var saved_busy: c_int = undefined;
         self.applyDeadline(ctx, &saved_busy);
         if (ctx) |cx| {
@@ -478,6 +484,7 @@ pub const SQLiteDriver = struct {
     /// On success the lock ownership transfers to the returned Rows, whose
     /// deinit() restores the deadline/progress handler and unlocks.
     fn queryInner(self: *SQLiteDriver, ctx: ?*const driver.ExecutionContext, query_sql: []const u8, args: []const Value) !driver.Rows {
+        self.session_dirty = true;
         var saved_busy: c_int = undefined;
         self.applyDeadline(ctx, &saved_busy);
         if (ctx) |cx| {
@@ -554,6 +561,7 @@ pub const SQLiteDriver = struct {
     pub fn beginTx(self: *SQLiteDriver) !driver.Tx {
         self.mutex.lock();
         errdefer self.mutex.unlock();
+        self.session_dirty = true;
         const tx_ptr = try self.allocator.create(SQLiteTx);
         errdefer self.allocator.destroy(tx_ptr);
         tx_ptr.* = SQLiteTx{
@@ -638,7 +646,23 @@ pub const SQLiteDriver = struct {
     }
 
     pub fn ping(self: *SQLiteDriver) !void {
-        _ = try self.exec("SELECT 1", &.{});
+        // Health checks must not mark the session dirty: a pool borrow that
+        // only pings has nothing to reset, and the borrow/release benchmark
+        // would otherwise pay a catalog round trip on every release.
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(self.db, "SELECT 1", -1, @ptrCast(&stmt), null);
+        if (rc != c.SQLITE_OK or stmt == null) {
+            logSqliteError(self.db, "ping");
+            return error.SqlitePrepareFailed;
+        }
+        defer _ = c.sqlite3_finalize(stmt.?);
+        const step = c.sqlite3_step(stmt.?);
+        if (step != c.SQLITE_ROW and step != c.SQLITE_DONE) {
+            logSqliteError(self.db, "ping");
+            return error.SqliteExecFailed;
+        }
     }
 
     /// Returns true if a transaction is currently active on this connection.

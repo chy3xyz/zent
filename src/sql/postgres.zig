@@ -137,6 +137,10 @@ pub const PostgresDriver = struct {
     /// only pays a `SET statement_timeout` round trip when the desired value
     /// actually differs from what the connection already has.
     current_statement_timeout_ms: ?u32 = null,
+    /// True after a statement that can change session state. The pool skips
+    /// `resetSession` when this is still false. `ping` uses `PQexec` directly
+    /// and does not set it.
+    session_dirty: bool = false,
 
     pub const SslMode = enum { disable, require, prefer, verify_full };
 
@@ -252,6 +256,7 @@ pub const PostgresDriver = struct {
         try self.execSimple("RESET ALL");
         try self.execSimple("SET client_encoding TO 'UTF8'");
         self.current_statement_timeout_ms = null;
+        self.session_dirty = false;
     }
 
     fn execSimple(self: *PostgresDriver, sql: [:0]const u8) !void {
@@ -562,6 +567,7 @@ pub const PostgresDriver = struct {
 
     pub fn exec(self: *PostgresDriver, sql: []const u8, args: []const Value) driver.Error!driver.Result {
         try self.ensureAlive();
+        self.session_dirty = true;
         const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
         defer self.allocator.free(sql_z);
 
@@ -692,6 +698,7 @@ pub const PostgresDriver = struct {
 
     pub fn query(self: *PostgresDriver, query_sql: []const u8, args: []const Value) !driver.Rows {
         try self.ensureAlive();
+        self.session_dirty = true;
         const sql_z = try self.allocator.dupeSentinel(u8, query_sql, 0);
         defer self.allocator.free(sql_z);
 
@@ -917,6 +924,7 @@ pub const PostgresDriver = struct {
 
     pub fn beginTx(self: *PostgresDriver) !driver.Tx {
         try self.ensureAlive();
+        self.session_dirty = true;
 
         const tx_ptr = try self.allocator.create(PostgresTx);
         errdefer self.allocator.destroy(tx_ptr);

@@ -188,6 +188,10 @@ pub const MySQLDriver = struct {
     /// a statement only pays a `SET SESSION` round trip when the desired value
     /// differs from what the connection already has.
     current_server_timeout_ms: ?u32 = null,
+    /// True after a statement that can change session state. The pool skips
+    /// `resetSession` when this is still false. `ping` uses `mysql_ping` and
+    /// does not set it.
+    session_dirty: bool = false,
 
     /// Fail fast when the connection has been lost (avoids segfault on the
     /// stale libmysqlclient handle).
@@ -335,6 +339,7 @@ pub const MySQLDriver = struct {
         }
         _ = c.mysql_set_character_set(self.conn, "utf8mb4");
         self.current_server_timeout_ms = null;
+        self.session_dirty = false;
         self.in_tx = false;
     }
 
@@ -643,6 +648,7 @@ pub const MySQLDriver = struct {
 
     pub fn exec(self: *MySQLDriver, sql: []const u8, args: []const Value) !driver.Result {
         try self.ensureAlive();
+        self.session_dirty = true;
         if (args.len == 0) {
             // Simple query without parameters
             const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
@@ -778,6 +784,7 @@ pub const MySQLDriver = struct {
 
     pub fn query(self: *MySQLDriver, query_sql: []const u8, args: []const Value) !driver.Rows {
         try self.ensureAlive();
+        self.session_dirty = true;
         var cache_slot: ?usize = null;
         const stmt = if (self.cache) |*cached| blk: {
             const t = try cached.takeOrPrepare(query_sql, self, prepareMySQLStmt, {}, closeStmt);
@@ -902,6 +909,7 @@ pub const MySQLDriver = struct {
 
     pub fn beginTx(self: *MySQLDriver) !driver.Tx {
         try self.ensureAlive();
+        self.session_dirty = true;
 
         const tx_ptr = try self.allocator.create(MySQLTx);
         errdefer self.allocator.destroy(tx_ptr);

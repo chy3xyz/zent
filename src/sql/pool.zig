@@ -110,7 +110,8 @@ pub fn ConnPool(comptime D: type) type {
             /// idle set (temp tables, session GUCs / user variables, leftover
             /// timeouts and advisory locks). **On by default.** A reset that
             /// fails drops the connection instead of handing the next borrower
-            /// someone else's session. PostgreSQL and SQLite keep prepared
+            /// someone else's session. Skipped when the borrower issued no
+            /// statement (`session_dirty` is still false). PostgreSQL and SQLite keep prepared
             /// statements across the reset; MySQL `mysql_reset_connection`
             /// drops them, so that connection's cache is evicted and the next
             /// statements refill it. Hold a `Lease` (or a transaction) across a
@@ -1140,7 +1141,8 @@ pub fn ConnPool(comptime D: type) type {
             // ROLLBACK: a stuck `DISCARD` / `mysql_reset_connection` must not
             // freeze every other borrower. Lifetime-evicted connections skip
             // the round trip — they are about to be closed.
-            if (!evicted and self.options.reset_session_on_release and comptime @hasDecl(D, "resetSession")) {
+            const session_dirty = if (comptime @hasField(D, "session_dirty")) conn.session_dirty else true;
+            if (!evicted and session_dirty and self.options.reset_session_on_release and comptime @hasDecl(D, "resetSession")) {
                 self.mutex.unlock(io);
                 const reset_ok = if (conn.resetSession()) |_| true else |err| blk: {
                     zent_log.warn("zent pool: session reset failed ({s}); dropping connection", .{@errorName(err)});

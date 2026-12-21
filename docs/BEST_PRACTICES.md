@@ -1295,11 +1295,13 @@ const drv = pool.asDriver();
 - **Released connections reset session state by default**
   (`Options.reset_session_on_release = true`): leftover temp tables, session
   GUCs / user variables, advisory locks and timeouts do not leak to the next
-  borrower. A reset that fails drops the connection. PostgreSQL uses
-  `RESET ALL` (not `DISCARD ALL`) so named prepared statements survive;
-  MySQL `mysql_reset_connection` drops prepared statements, so that
-  connection's cache is evicted on release — hold a `Lease` across the
-  request if MySQL cache hits between statements matter.
+  borrower. A reset that fails drops the connection. The round trip is
+  skipped when the borrower issued no statement (`session_dirty` stays
+  false after a ping-only borrow). PostgreSQL uses `RESET ALL` (not
+  `DISCARD ALL`) so named prepared statements survive; MySQL
+  `mysql_reset_connection` drops prepared statements, so that connection's
+  cache is evicted on release — hold a `Lease` across the request if MySQL
+  cache hits between statements matter.
 - **Metrics callbacks run outside the mutex** and may re-enter the pool.
 - **`deinit` requires quiescence**: no thread may be inside
   `borrow`/`release`/`asDriver`, *including threads parked waiting for a
