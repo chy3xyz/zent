@@ -4,6 +4,50 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **PostgreSQL hot-path stack binding, 1-RTT session reset, and O(1) cell reads.**
+  `exec`/`query` use stack-backed `SqlZ` (< 2048 B) and `PgBoundParams` (≤ 16 args,
+  512 B text scratch) with zero-copy binary `.bytes` binding; `resetSession` runs
+  all four cleanup commands in a single `PQexec` round trip; `PostgresRows.textOf`
+  uses O(1) `PQgetlength` instead of `std.mem.span`.
+- **Single-pass named column resolution and `Limit`-based pre-sizing.**
+  `sql.scan.NamedColumnPlan` / `resolveNamedColumns` / `scanRowWithPlan` resolve
+  column indices once on the first row for `Scan`/`ScanStrict`/`Select()` instead
+  of repeating O(fields × cols) lookups per row; `readAll` and `scanIntoList`
+  pre-size result lists from `Limit(n)` (capped at 256).
+- **Lightweight SQLite `resetSession`.** Temp-object inspection, attached-database
+  checks, busy-timeout restore, and `PRAGMA foreign_keys` read-back now run under
+  one mutex acquisition via direct `sqlite3_prepare_v2`/`sqlite3_step` with zero
+  heap allocations on the clean path and without polluting `PreparedCache`.
+- **`PreparedCache` SoA layout.** Parallel `sql_hashes`/`sql_lens`/`taken`/
+  `stmts`/`sql_bufs` arrays keep `findEntry` metadata scans in contiguous cache
+  lines instead of striding across 2 KiB inline SQL buffers.
+
+### Security
+
+- **Savepoint identifier validation across all three drivers.**
+  `execSavepointStmt` in SQLite, PostgreSQL, and MySQL now validates savepoint
+  names through `sql_ident.validateIdent` before building SQL, preventing SQL
+  injection via quotes or statement separators.
+- **PostgreSQL `resetSession` hardened against `pg_temp` shadowing.** Runs
+  `DISCARD TEMP; RESET ALL;` before `SELECT pg_catalog.pg_advisory_unlock_all();`
+  so a previous borrower cannot shadow `pg_advisory_unlock_all()` via `pg_temp`
+  or interfere via `search_path`/`role`/`statement_timeout`.
+- **EntQL recursion depth limit.** `entql.parse` bounds nesting depth to
+  `max_depth = 64` across `(...)`, `NOT`, and nested `has(edge, ...)` predicates,
+  returning `error.MaxDepthExceeded` cleanly without leaking to prevent
+  stack-overflow DoS on untrusted `WhereEntQL` input.
+- **`BulkInsertBuilder` sensitive-field log redaction.** Both the `RETURNING`
+  batch path and the MySQL per-row path now mask `.Sensitive()` field arguments
+  to `"***"` before invoking `logger.onExec`, matching single-row `Create`/`Update`.
+
+### Fixed
+
+- **`bench/pool.zig` `p99WaitMs` integer overflow.** Explicitly typed `n: usize`
+  so Zig 0.17 does not narrow `@min(usize, 256)` to a 9-bit integer that
+  overflowed `n * 99`.
+
 ## [0.99.5] - 2026-12-21
 
 ### Added
