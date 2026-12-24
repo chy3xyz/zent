@@ -116,7 +116,7 @@ pub fn translatePlaceholdersAlloc(dialect: Dialect, allocator: std.mem.Allocator
                 try out.appendSlice(try dialect.placeholder(&buf, index));
                 i += 1;
             },
-            '\'', '"', '`' => i = appendQuoted(&out, sql_text, i),
+            '\'', '"', '`' => i = try appendQuoted(&out, sql_text, i),
             '-' => {
                 if (i + 1 < sql_text.len and sql_text[i + 1] == '-') {
                     // To end of line, newline included in the copied run's
@@ -131,7 +131,7 @@ pub fn translatePlaceholdersAlloc(dialect: Dialect, allocator: std.mem.Allocator
             },
             '/' => {
                 if (i + 1 < sql_text.len and sql_text[i + 1] == '*') {
-                    i = appendBlockComment(&out, sql_text, i);
+                    i = try appendBlockComment(&out, sql_text, i);
                 } else {
                     try out.append('/');
                     i += 1;
@@ -163,18 +163,18 @@ pub fn translatePlaceholdersAlloc(dialect: Dialect, allocator: std.mem.Allocator
 /// and return the index just past it. An unterminated run copies to the end —
 /// the server rejects it either way, and inventing a closing quote would turn
 /// one error into a different one.
-fn appendQuoted(out: *std.array_list.Managed(u8), sql_text: []const u8, start: usize) usize {
+fn appendQuoted(out: *std.array_list.Managed(u8), sql_text: []const u8, start: usize) !usize {
     const quote = sql_text[start];
-    out.append(quote) catch return sql_text.len;
+    try out.append(quote);
     var i = start + 1;
     while (i < sql_text.len) {
         const c = sql_text[i];
-        out.append(c) catch return sql_text.len;
+        try out.append(c);
         i += 1;
         if (c == quote) {
             // A doubled quote is an escaped quote, not the end of the run.
             if (i < sql_text.len and sql_text[i] == quote) {
-                out.append(quote) catch return sql_text.len;
+                try out.append(quote);
                 i += 1;
             } else return i;
         }
@@ -184,24 +184,24 @@ fn appendQuoted(out: *std.array_list.Managed(u8), sql_text: []const u8, start: u
 
 /// `/* … */`, with PostgreSQL's nesting (`/* /* */ */` is one comment). An
 /// unterminated comment copies to the end, like `appendQuoted`.
-fn appendBlockComment(out: *std.array_list.Managed(u8), sql_text: []const u8, start: usize) usize {
+fn appendBlockComment(out: *std.array_list.Managed(u8), sql_text: []const u8, start: usize) !usize {
     var depth: usize = 0;
     var i = start;
     while (i < sql_text.len) {
         if (i + 1 < sql_text.len and sql_text[i] == '/' and sql_text[i + 1] == '*') {
             depth += 1;
-            out.appendSlice("/*") catch return sql_text.len;
+            try out.appendSlice("/*");
             i += 2;
             continue;
         }
         if (i + 1 < sql_text.len and sql_text[i] == '*' and sql_text[i + 1] == '/') {
             depth -= 1;
-            out.appendSlice("*/") catch return sql_text.len;
+            try out.appendSlice("*/");
             i += 2;
             if (depth == 0) return i;
             continue;
         }
-        out.append(sql_text[i]) catch return sql_text.len;
+        try out.append(sql_text[i]);
         i += 1;
     }
     return i;
@@ -300,4 +300,24 @@ test "translatePlaceholdersAlloc copies an unterminated run to the end instead o
         defer allocator.free(got);
         try std.testing.expectEqualStrings(in, got);
     }
+}
+
+test "translatePlaceholdersAlloc propagates OutOfMemory without truncating quoted or commented SQL" {
+    // Exercise growth past initial capacity inside quoted literals and nested
+    // block comments: previously `appendQuoted` / `appendBlockComment` swallowed
+    // OOM with `catch return sql_text.len`, returning silently truncated SQL.
+    const sql_text =
+        "SELECT /* outer /* ? inner ? */ ? */ 'it''s ? a quoted string' " ++
+        "FROM t WHERE a = ? AND b = ? AND c = ? AND d = ? AND e = ? AND f = ? AND g = ? AND h = ? AND i = ? AND j = ?";
+    const expected =
+        "SELECT /* outer /* ? inner ? */ ? */ 'it''s ? a quoted string' " ++
+        "FROM t WHERE a = $1 AND b = $2 AND c = $3 AND d = $4 AND e = $5 AND f = $6 AND g = $7 AND h = $8 AND i = $9 AND j = $10";
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const got = try translatePlaceholdersAlloc(Dialect.postgres, alloc, sql_text);
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(expected, got);
+        }
+    }.run, .{});
 }

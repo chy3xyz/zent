@@ -11,6 +11,7 @@ const ddl = @import("../migrate/ddl.zig");
 const sql_sqlite = @import("../sql/sqlite.zig");
 const sql_driver = @import("../sql/driver.zig");
 const shard_mod = @import("shard.zig");
+const zent_log = @import("../base/log.zig");
 
 comptime {
     if (!@hasDecl(sql_schema, "migrateSchemaWithOptions")) {
@@ -120,7 +121,9 @@ pub fn TestEnv(comptime schemas: anytype) type {
             // re-migrating so table declaration order cannot fail reset().
             if (restore_fk) _ = try driver.exec("PRAGMA foreign_keys = OFF", &.{});
             defer if (restore_fk) {
-                _ = driver.exec("PRAGMA foreign_keys = ON", &.{}) catch {};
+                _ = driver.exec("PRAGMA foreign_keys = ON", &.{}) catch |err| {
+                    zent_log.warn("TestEnv.reset: failed to re-enable PRAGMA foreign_keys ({s})", .{@errorName(err)});
+                };
             };
 
             inline for (schemas) |info| {

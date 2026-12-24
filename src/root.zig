@@ -185,7 +185,7 @@ test {
         };
         if (comptime skipped) continue;
         const nested = @field(@This(), name);
-        if (@typeInfo(@TypeOf(nested)) == .@"struct") {
+        if (@TypeOf(nested) == type and @typeInfo(nested) == .@"struct") {
             std.testing.refAllDecls(nested);
         }
     }
@@ -199,7 +199,4 @@ test {
     _ = @import("test/allocation_failures.zig");
     _ = @import("test/allocation_failures_read.zig");
     _ = @import("test/allocation_failures_plan.zig");
-    // `refAllDecls` above reaches one level, so a test inside a *nested*
-    // namespace (`runtime.log`) is only run when its file is imported here.
-    _ = @import("base/log.zig");
 }

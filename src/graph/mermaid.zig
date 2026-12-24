@@ -34,8 +34,12 @@ pub fn toMermaid(allocator: std.mem.Allocator, comptime infos: []const TypeInfo)
     // 2. Render relationships (edges)
     inline for (infos) |info| {
         inline for (info.edges) |e| {
-            // Avoid duplicate rendering for inverse edges by rendering when ref is null or matching source
-            const rel_symbol = if (e.unique) "||--||" else "||--o{";
+            const rel_symbol = switch (e.relation) {
+                .o2o => "||--||",
+                .o2m => "||--o{",
+                .m2o => "}o--||",
+                .m2m => "}o--o{",
+            };
             try buf.appendSlice("    ");
             try buf.appendSlice(info.name);
             try buf.appendSlice(" ");
@@ -61,29 +65,24 @@ test "Mermaid ER diagram generation" {
     const schema = @import("../core/schema.zig").Schema;
     const fromSchema = @import("../codegen/graph.zig").fromSchema;
 
-    const S = struct {
-        var User: type = undefined;
-        var Post: type = undefined;
-    };
-
-    S.Post = schema("Post", .{
+    const Post = schema("Post", .{
         .fields = &.{
             field.String("title"),
         },
     });
 
-    S.User = schema("User", .{
+    const User = schema("User", .{
         .fields = &.{
-            field.String("name").unique(),
+            field.String("name").Unique(),
             field.Int("age"),
         },
         .edges = &.{
-            edge.To("posts", S.Post),
+            edge.To("posts", Post),
         },
     });
 
-    const user_info = comptime fromSchema(S.User);
-    const post_info = comptime fromSchema(S.Post);
+    const user_info = comptime fromSchema(User);
+    const post_info = comptime fromSchema(Post);
 
     const diagram = try toMermaid(std.testing.allocator, &.{ user_info, post_info });
     defer std.testing.allocator.free(diagram);
@@ -92,4 +91,45 @@ test "Mermaid ER diagram generation" {
     try std.testing.expect(std.mem.indexOf(u8, diagram, "User {") != null);
     try std.testing.expect(std.mem.indexOf(u8, diagram, "Post {") != null);
     try std.testing.expect(std.mem.indexOf(u8, diagram, "User ||--o{ Post : \"posts\"") != null);
+}
+
+test "Mermaid ER diagram renders M2M and M2O relation symbols accurately" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("../codegen/graph.zig").buildGraph;
+
+    const AuthorBase = schema("Author", .{ .fields = &.{field.String("name")} });
+    const BookBase = schema("Book", .{ .fields = &.{field.String("title")} });
+    const TagBase = schema("Tag", .{ .fields = &.{field.String("name")} });
+
+    const Author = struct {
+        pub const schema_name = AuthorBase.schema_name;
+        pub const fields = AuthorBase.fields;
+        pub const edges = &.{edge.To("books", BookBase)};
+        pub const indexes = AuthorBase.indexes;
+    };
+    const Book = struct {
+        pub const schema_name = BookBase.schema_name;
+        pub const fields = BookBase.fields;
+        pub const edges = &.{
+            edge.From("author", AuthorBase).Ref("books").Unique(),
+            edge.To("tags", TagBase),
+        };
+        pub const indexes = BookBase.indexes;
+    };
+    const Tag = struct {
+        pub const schema_name = TagBase.schema_name;
+        pub const fields = TagBase.fields;
+        pub const edges = &.{edge.To("books", BookBase)};
+        pub const indexes = TagBase.indexes;
+    };
+
+    const graph = comptime buildGraph(&.{ Author, Book, Tag });
+    const diagram = try toMermaid(std.testing.allocator, graph.types);
+    defer std.testing.allocator.free(diagram);
+
+    try std.testing.expect(std.mem.indexOf(u8, diagram, "Author ||--o{ Book : \"books\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagram, "Book }o--|| Author : \"author\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagram, "Book }o--o{ Tag : \"tags\"") != null);
 }

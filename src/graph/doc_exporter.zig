@@ -50,7 +50,12 @@ pub fn toMarkdownDoc(allocator: std.mem.Allocator, comptime infos: []const TypeI
             try buf.appendSlice("| :--- | :--- | :--- | :---: |\n");
 
             inline for (info.edges) |e| {
-                const edge_t = if (e.unique) "One-to-One" else "One-to-Many";
+                const edge_t = switch (e.relation) {
+                    .o2o => "One-to-One",
+                    .o2m => "One-to-Many",
+                    .m2o => "Many-to-One",
+                    .m2m => "Many-to-Many",
+                };
                 const req_str = if (e.required) "Yes" else "No";
 
                 try buf.print("| `{s}` | `{s}` | {s} | {s} |\n", .{
@@ -79,30 +84,25 @@ test "Markdown data dictionary generation" {
     const schema = @import("../core/schema.zig").Schema;
     const fromSchema = @import("../codegen/graph.zig").fromSchema;
 
-    const S = struct {
-        var User: type = undefined;
-        var Order: type = undefined;
-    };
-
-    S.Order = schema("Order", .{
+    const Order = schema("Order", .{
         .fields = &.{
-            field.String("order_number").unique(),
+            field.String("order_number").Unique(),
             field.Int("amount"),
         },
     });
 
-    S.User = schema("User", .{
+    const User = schema("User", .{
         .fields = &.{
-            field.String("email").unique(),
-            field.String("password").sensitive(),
+            field.String("email").Unique(),
+            field.String("password").Sensitive(),
         },
         .edges = &.{
-            edge.To("orders", S.Order),
+            edge.To("orders", Order),
         },
     });
 
-    const user_info = comptime fromSchema(S.User);
-    const order_info = comptime fromSchema(S.Order);
+    const user_info = comptime fromSchema(User);
+    const order_info = comptime fromSchema(Order);
 
     const doc = try toMarkdownDoc(std.testing.allocator, &.{ user_info, order_info }, .{});
     defer std.testing.allocator.free(doc);
@@ -112,4 +112,45 @@ test "Markdown data dictionary generation" {
     try std.testing.expect(std.mem.indexOf(u8, doc, "| `email` | `string` |") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "| `password` | `string` |") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "### Edges (Relationships)") != null);
+}
+
+test "Markdown data dictionary labels M2O and M2M relations accurately" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("../codegen/graph.zig").buildGraph;
+
+    const AuthorBase = schema("Author", .{ .fields = &.{field.String("name")} });
+    const BookBase = schema("Book", .{ .fields = &.{field.String("title")} });
+    const TagBase = schema("Tag", .{ .fields = &.{field.String("name")} });
+
+    const Author = struct {
+        pub const schema_name = AuthorBase.schema_name;
+        pub const fields = AuthorBase.fields;
+        pub const edges = &.{edge.To("books", BookBase)};
+        pub const indexes = AuthorBase.indexes;
+    };
+    const Book = struct {
+        pub const schema_name = BookBase.schema_name;
+        pub const fields = BookBase.fields;
+        pub const edges = &.{
+            edge.From("author", AuthorBase).Ref("books").Unique(),
+            edge.To("tags", TagBase),
+        };
+        pub const indexes = BookBase.indexes;
+    };
+    const Tag = struct {
+        pub const schema_name = TagBase.schema_name;
+        pub const fields = TagBase.fields;
+        pub const edges = &.{edge.To("books", BookBase)};
+        pub const indexes = TagBase.indexes;
+    };
+
+    const graph = comptime buildGraph(&.{ Author, Book, Tag });
+    const doc = try toMarkdownDoc(std.testing.allocator, graph.types, .{});
+    defer std.testing.allocator.free(doc);
+
+    try std.testing.expect(std.mem.indexOf(u8, doc, "| `books` | `Book` | One-to-Many |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "| `author` | `Author` | Many-to-One |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "| `tags` | `Tag` | Many-to-Many |") != null);
 }
