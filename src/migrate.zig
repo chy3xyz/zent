@@ -2677,9 +2677,16 @@ test "a declared VarChar width compares type-matched against the database's varc
 test "parseCharLength and declaredCharLength read MySQL VARCHAR widths" {
     try std.testing.expectEqual(@as(?i64, 120), parseCharLength("VARCHAR(120)"));
     try std.testing.expectEqual(@as(?i64, 255), parseCharLength("varchar(255)"));
+    try std.testing.expectEqual(@as(?i64, 36), parseCharLength("CHAR(36)"));
+    try std.testing.expectEqual(@as(?i64, 64), parseCharLength("CHARACTER VARYING(64)"));
     try std.testing.expectEqual(@as(?i64, null), parseCharLength("TEXT"));
     try std.testing.expectEqual(@as(?i64, null), parseCharLength("varchar"));
     try std.testing.expectEqual(@as(?i64, null), parseCharLength("DECIMAL(10,2)"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("DECIMAL(10)"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("INT(11)"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("TINYINT(1)"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("DATETIME(6)"));
+    try std.testing.expectEqual(@as(?i64, null), parseCharLength("BINARY(16)"));
 
     const declared: ColumnDef = .{
         .name = "bio",

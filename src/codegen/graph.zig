@@ -102,7 +102,7 @@ pub fn fromSchemaDialect(comptime S: type, comptime dialect: Dialect) TypeInfo {
 
         var edges: []const EdgeInfo = &.{};
         for (schema_edges) |e| {
-            edges = edges ++ &[_]EdgeInfo{toEdgeInfo(e)};
+            edges = edges ++ &[_]EdgeInfo{toEdgeInfo(e, name)};
         }
 
         var indexes: []const IndexInfo = &.{};
@@ -188,7 +188,7 @@ pub fn throughTableName(comptime t: type) []const u8 {
     }
 }
 
-fn toEdgeInfo(comptime e: edge_mod.Edge) EdgeInfo {
+fn toEdgeInfo(comptime e: edge_mod.Edge, comptime source_name: []const u8) EdgeInfo {
     comptime {
         @setEvalBranchQuota(budget.flat);
         var relation: edge_mod.Relation = .m2m;
@@ -211,7 +211,7 @@ fn toEdgeInfo(comptime e: edge_mod.Edge) EdgeInfo {
         } else {
             // To edge: look for a From edge in the target that references us.
             const target_edges = e.target.edges;
-            if (findInverse(target_edges, e.name)) |inv| {
+            if (findInverse(target_edges, e.name, source_name)) |inv| {
                 relation = edge_mod.resolveRelation(e, inv);
                 inverse_name = inv.name;
             } else {
@@ -250,9 +250,9 @@ fn findEdge(comptime edges: []const edge_mod.Edge, name: []const u8) ?edge_mod.E
     return null;
 }
 
-fn findInverse(comptime edges: []const edge_mod.Edge, edge_name: []const u8) ?edge_mod.Edge {
+fn findInverse(comptime edges: []const edge_mod.Edge, edge_name: []const u8, source_name: []const u8) ?edge_mod.Edge {
     inline for (edges) |e| {
-        if (e.kind == .from) {
+        if (e.kind == .from and std.mem.eql(u8, e.target.schema_name, source_name)) {
             if (e.ref) |ref| {
                 if (std.mem.eql(u8, ref, edge_name)) return e;
             }
@@ -385,24 +385,45 @@ pub fn resolveGraphEdges(comptime infos: []const TypeInfo) []const TypeInfo {
                     if (!std.mem.eql(u8, target_info.name, e.target_name)) continue;
 
                     if (e.kind == .to) {
-                        // Look for inverse From edge in target
+                        // Look for inverse From edge in target pointing back to us
+                        var found_from_inverse = false;
                         for (target_info.edges) |target_edge| {
-                            if (target_edge.kind == .from) {
+                            if (target_edge.kind == .from and std.mem.eql(u8, target_edge.target_name, info.name)) {
                                 if (target_edge.ref) |ref| {
                                     if (std.mem.eql(u8, ref, e.name)) {
                                         const edge_dummy = makeEdgeForResolve(e.kind, e.unique);
                                         const inv_dummy = makeEdgeForResolve(target_edge.kind, target_edge.unique);
                                         re.relation = edge_mod.resolveRelation(edge_dummy, inv_dummy);
                                         re.inverse_name = target_edge.name;
+                                        found_from_inverse = true;
                                     }
                                 }
                             }
                         }
-                        // Detect M2M: if target also has a To edge pointing back to us
-                        for (target_info.edges) |target_edge| {
-                            if (target_edge.kind == .to and std.mem.eql(u8, target_edge.target_name, info.name)) {
-                                re.relation = .m2m;
-                                re.inverse_name = target_edge.name;
+                        // Detect M2M: only when this To edge has no explicit From inverse,
+                        // and the target has a To edge pointing back to us that itself has
+                        // no explicit From inverse on us. Without both guards, two entities
+                        // sharing both an O2M edge and an M2M edge overwrite the O2M edge
+                        // into .m2m.
+                        if (!found_from_inverse) {
+                            for (target_info.edges) |target_edge| {
+                                if (target_edge.kind == .to and std.mem.eql(u8, target_edge.target_name, info.name)) {
+                                    var target_has_from_inverse = false;
+                                    for (info.edges) |my_edge| {
+                                        if (my_edge.kind == .from and
+                                            std.mem.eql(u8, my_edge.target_name, target_info.name) and
+                                            my_edge.ref != null and
+                                            std.mem.eql(u8, my_edge.ref.?, target_edge.name))
+                                        {
+                                            target_has_from_inverse = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!target_has_from_inverse) {
+                                        re.relation = .m2m;
+                                        re.inverse_name = target_edge.name;
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -622,20 +643,25 @@ fn addEdgeFieldsToAll(comptime infos: []const TypeInfo) []const TypeInfo {
 fn getEdgeFKColumn(comptime edge: EdgeInfo, comptime source_info: TypeInfo, comptime target_info: TypeInfo) []const u8 {
     comptime {
         @setEvalBranchQuota(budget.flat);
-        if (edge.field_name) |fn_| return fn_;
+        if (edge.field_name) |fn_| {
+            // Resolve through `columnName` on the FK-owning table so a field
+            // carrying `.StorageKey(...)` maps to its physical SQL column.
+            return if (edge.kind == .to) columnName(target_info, fn_) else columnName(source_info, fn_);
+        }
         if (edge.kind == .to) {
             for (target_info.edges) |target_edge| {
-                if (target_edge.kind == .from) {
+                if (target_edge.kind == .from and std.mem.eql(u8, target_edge.target_name, source_info.name)) {
                     if (target_edge.ref) |ref| {
                         if (std.mem.eql(u8, ref, edge.name)) {
-                            return target_edge.name ++ "_id";
+                            const fk = target_edge.field_name orelse (target_edge.name ++ "_id");
+                            return columnName(target_info, fk);
                         }
                     }
                 }
             }
-            return toSnakeCase(source_info.name) ++ "_id";
+            return columnName(target_info, toSnakeCase(source_info.name) ++ "_id");
         } else {
-            return edge.name ++ "_id";
+            return columnName(source_info, edge.name ++ "_id");
         }
     }
 }
@@ -1279,4 +1305,81 @@ test "generateIndexName fixed-buffer rewrite matches the concat reference byte-f
     }
     try std.testing.expectEqualStrings("Rich0_name", comptime generateIndexName("Rich0", &.{"name"}));
     try std.testing.expectEqualStrings("t", comptime generateIndexName("t", &.{}));
+}
+
+test "resolveGraphEdges and getEdgeFKColumn preserve O2M alongside M2M and honor From.Field + target_name + StorageKey" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+
+    const UserBase = schema("GraphUser", .{ .fields = &.{field.String("name")} });
+    const CatBase = schema("GraphCat", .{ .fields = &.{field.String("title")} });
+    const PostBase = schema("GraphPost", .{
+        .fields = &.{
+            field.String("body"),
+            field.Int("author_fk").StorageKey("author_col"),
+            field.Int("cat_fk"),
+        },
+    });
+
+    // User and Post share BOTH an O2M edge (authored_posts <-> author) AND a
+    // separate M2M edge (liked_posts <-> likers). Meanwhile both User and Cat
+    // declare a To("items", Post) edge whose inverse From edges on Post both
+    // carry .Ref("items") and custom .Field(...) names.
+    const User = struct {
+        pub const schema_name = UserBase.schema_name;
+        pub const fields = UserBase.fields;
+        pub const edges = &.{
+            edge.To("items", PostBase),
+            edge.To("liked_posts", PostBase),
+        };
+        pub const indexes = UserBase.indexes;
+    };
+    const Cat = struct {
+        pub const schema_name = CatBase.schema_name;
+        pub const fields = CatBase.fields;
+        pub const edges = &.{
+            edge.To("items", PostBase),
+        };
+        pub const indexes = CatBase.indexes;
+    };
+    const Post = struct {
+        pub const schema_name = PostBase.schema_name;
+        pub const fields = PostBase.fields;
+        pub const edges = &.{
+            edge.From("author", UserBase).Ref("items").Field("author_fk").Unique(),
+            edge.From("category", CatBase).Ref("items").Field("cat_fk").Unique(),
+            edge.To("likers", UserBase),
+        };
+        pub const indexes = PostBase.indexes;
+    };
+
+    const g = comptime buildGraph(&.{ User, Cat, Post });
+    const user_info = g.types[0];
+    const cat_info = g.types[1];
+    const post_info = g.types[2];
+
+    // User.items has an explicit From inverse (Post.author) -> MUST stay O2M
+    // rather than being overwritten to M2M by Post.likers!
+    try std.testing.expectEqual(edge_mod.Relation.o2m, user_info.edges[0].relation);
+    try std.testing.expectEqualStrings("author", user_info.edges[0].inverse_name.?);
+    // User.liked_posts <-> Post.likers has no From inverse -> M2M.
+    try std.testing.expectEqual(edge_mod.Relation.m2m, user_info.edges[1].relation);
+    try std.testing.expectEqualStrings("likers", user_info.edges[1].inverse_name.?);
+    try std.testing.expectEqual(edge_mod.Relation.m2m, post_info.edges[2].relation);
+    try std.testing.expectEqualStrings("liked_posts", post_info.edges[2].inverse_name.?);
+
+    // Cat.items matches Post.category (not Post.author even though both Ref("items"))!
+    try std.testing.expectEqual(edge_mod.Relation.o2m, cat_info.edges[0].relation);
+    try std.testing.expectEqualStrings("category", cat_info.edges[0].inverse_name.?);
+
+    // buildEdgeStep resolves FK columns through From.Field(...) AND StorageKey!
+    const user_items_step = comptime buildEdgeStep(user_info.edges[0], user_info, post_info);
+    try std.testing.expectEqualStrings("author_col", user_items_step.edge_columns[0]);
+
+    const cat_items_step = comptime buildEdgeStep(cat_info.edges[0], cat_info, post_info);
+    try std.testing.expectEqualStrings("cat_fk", cat_items_step.edge_columns[0]);
+
+    const post_author_step = comptime buildEdgeStep(post_info.edges[0], post_info, user_info);
+    try std.testing.expectEqualStrings("author_col", post_author_step.edge_columns[0]);
 }

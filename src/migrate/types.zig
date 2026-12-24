@@ -331,10 +331,19 @@ pub fn declaredCharLength(column: ColumnDef, dialect: Dialect) ?i64 {
 }
 
 /// Extract `n` from a `VARCHAR(n)` / `CHAR(n)` / `CHARACTER VARYING(n)`
-/// spelling. Returns null when there is no parenthesized integer length
-/// (`TEXT`, bare `varchar`, `DECIMAL(10,2)`).
+/// spelling. Returns null for non-character types (`INT(11)`, `TINYINT(1)`,
+/// `DATETIME(6)`, `BINARY(16)`, `DECIMAL(10,2)`) or when there is no
+/// parenthesized integer length (`TEXT`, bare `varchar`).
 pub fn parseCharLength(sql_type: []const u8) ?i64 {
     const open = std.mem.indexOfScalar(u8, sql_type, '(') orelse return null;
+    const base = std.mem.trim(u8, sql_type[0..open], " \t");
+    if (!std.ascii.eqlIgnoreCase(base, "varchar") and
+        !std.ascii.eqlIgnoreCase(base, "char") and
+        !std.ascii.eqlIgnoreCase(base, "character") and
+        !std.ascii.eqlIgnoreCase(base, "character varying"))
+    {
+        return null;
+    }
     const close_rel = std.mem.indexOfScalar(u8, sql_type[open + 1 ..], ')') orelse return null;
     const digits = std.mem.trim(u8, sql_type[open + 1 ..][0..close_rel], " \t");
     // Precision,scale (`DECIMAL(10,2)`) is not a character length.

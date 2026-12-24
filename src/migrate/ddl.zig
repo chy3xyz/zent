@@ -17,6 +17,7 @@ const FieldInfo = @import("../codegen/graph.zig").FieldInfo;
 const EdgeInfo = @import("../codegen/graph.zig").EdgeInfo;
 const IndexInfo = @import("../codegen/graph.zig").IndexInfo;
 const pkColumn = @import("../codegen/graph.zig").pkColumn;
+const columnName = @import("../codegen/graph.zig").columnName;
 const toSnakeCase = @import("../codegen/graph.zig").toSnakeCase;
 const types = @import("types.zig");
 const field_mod = @import("../core/field.zig");
@@ -292,7 +293,7 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
                 // `<edge>_id` otherwise — matching `tableFromTypeInfoCrossRef`
                 // and `graph.getEdgeFKColumn`. Skip adding a duplicate column
                 // if it was already declared explicitly in `info.fields`.
-                const fk_col_name = e.field_name orelse (e.name ++ "_id");
+                const fk_col_name = columnName(info, e.field_name orelse (e.name ++ "_id"));
                 var col_exists = false;
                 for (columns) |c| {
                     if (std.mem.eql(u8, c.name, fk_col_name)) {
@@ -975,7 +976,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                 // the query side. Deriving `<edge>_id` unconditionally put the FK
                 // on a column nothing reads, while the column the queries use held
                 // the reference with no constraint on it.
-                const fk_col_name = e.field_name orelse (e.name ++ "_id");
+                const fk_col_name = columnName(info, e.field_name orelse (e.name ++ "_id"));
                 // Skip adding the column definition if it was already added via info.fields
                 // (e.g., from addEdgeFields), but still add the FK constraint.
                 var col_exists = false;
@@ -990,7 +991,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                         .name = fk_col_name,
                         .sql_type = "INTEGER",
                         .not_null = e.required,
-                        .unique = e.unique,
+                        .unique = e.relation == .o2o or e.unique,
                     };
                     columns = columns ++ &[_]ColumnDef{col};
                 }
@@ -1312,4 +1313,38 @@ pub fn quoteIdentToBuffer(dialect: Dialect, buf: *std.array_list.Managed(u8), na
         if (c == quote) try buf.append(c);
     }
     try buf.append(quote);
+}
+
+test "ddl: From edge with StorageKey on explicit FK field emits no duplicate column and attaches FK to physical column" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("../codegen/graph.zig").buildGraph;
+
+    const Owner = schema("DdlSkOwner", .{
+        .fields = &.{field.String("name")},
+    });
+    const Item = schema("DdlSkItem", .{
+        .fields = &.{
+            field.String("label"),
+            field.Int("owner_id").StorageKey("owner_fk_col"),
+        },
+        .edges = &.{
+            edge.From("owner", Owner).Field("owner_id").Unique(),
+        },
+    });
+
+    const g = comptime buildGraph(&.{ Owner, Item });
+    const item_info = g.types[1];
+
+    const lone = comptime tableFromTypeInfo(item_info);
+    try std.testing.expectEqual(@as(usize, 3), lone.columns.len);
+    try std.testing.expectEqualStrings("owner_fk_col", lone.columns[2].name);
+
+    const cross = comptime tableFromTypeInfoCrossRef(item_info, g.types);
+    try std.testing.expectEqual(@as(usize, 3), cross.columns.len);
+    try std.testing.expectEqualStrings("owner_fk_col", cross.columns[2].name);
+    try std.testing.expectEqual(@as(usize, 1), cross.foreign_keys.len);
+    try std.testing.expectEqualStrings("owner_fk_col", cross.foreign_keys[0].columns[0]);
+    try std.testing.expectEqualStrings("ddl_sk_owner", cross.foreign_keys[0].ref_table);
 }

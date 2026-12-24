@@ -23,7 +23,10 @@ pub fn Meta(comptime info: TypeInfo) type {
             @setEvalBranchQuota(budget.flat);
             var edges: [info.edges.len][]const u8 = undefined;
             for (info.edges, 0..) |e, i| edges[i] = e.name;
-            break :blk &edges;
+            // Lift into comptime constant storage so runtime callers can
+            // read/iterate `Meta.Edges` without referencing a comptime var.
+            const edges_const = edges;
+            break :blk &edges_const;
         };
 
         // Helper to check if a column is valid
@@ -60,4 +63,27 @@ test "Meta constants" {
     try std.testing.expectEqual(@as(usize, 3), UserMeta.Columns.len);
     try std.testing.expect(UserMeta.ValidColumn("name"));
     try std.testing.expect(!UserMeta.ValidColumn("invalid"));
+}
+
+test "Meta.Edges is readable at runtime without comptime-var reference error" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+
+    const Pet = schema("MetaPet", .{ .fields = &.{field.String("name")} });
+    const Owner = schema("MetaOwner", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("pets", Pet)},
+    });
+
+    const info = comptime fromSchema(Owner);
+    const OwnerMeta = comptime Meta(info);
+
+    // Force runtime indexing and iteration over `OwnerMeta.Edges`.
+    var idx: usize = 0;
+    _ = &idx;
+    const edges: []const []const u8 = OwnerMeta.Edges;
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("pets", edges[idx]);
 }
