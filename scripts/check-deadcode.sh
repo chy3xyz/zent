@@ -35,11 +35,16 @@ python3 - <<'EOF'
 import json, subprocess, sys
 
 baseline = json.load(open('scripts/deadcode-baseline.json'))['items']
-out = subprocess.run(
+res = subprocess.run(
     [__import__('os').environ.get('ZMODU', '../zigmodu/zig-out/bin/zmodu'), 'deadcode', '-j', 'src'],
     capture_output=True, text=True,
-).stdout
-current = json.loads(out)['dead_declarations']
+)
+if res.returncode != 0:
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    print(f'FAIL: zmodu deadcode exited with status {res.returncode}', file=sys.stderr)
+    sys.exit(res.returncode)
+current = json.loads(res.stdout)['dead_declarations']
 
 def key(x):
     return (x['file'], x['kind'], x['name'], x.get('parent'))

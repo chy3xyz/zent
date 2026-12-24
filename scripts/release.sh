@@ -28,7 +28,7 @@ case "$VERSION" in
         ;;
 esac
 
-if ! git diff --quiet; then
+if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "FAIL: working tree has uncommitted changes:"
     git status --short | head -10
     exit 1
@@ -100,7 +100,7 @@ zig fmt --check src examples tests build.zig
 zig build test --summary all
 
 # 4. Commit + tag.
-git add -A
+git add build.zig.zon src/version.zig README.md README_CN.md AGENTS.md CHANGELOG.md
 git commit -m "chore(release): v$VERSION"
 git tag -a "v$VERSION" -m "v$VERSION"
 

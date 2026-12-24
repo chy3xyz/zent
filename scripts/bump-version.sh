@@ -37,6 +37,9 @@ for f in README.md README_CN.md; do
     sed -i '' "s/$OLD/$NEW/g" "$f"
   fi
 done
+if [[ -f AGENTS.md ]]; then
+  sed -i '' "s/^- Version: \*\*v$OLD\*\*/- Version: **v$NEW**/" AGENTS.md
+fi
 
 # 3) CHANGELOG: rename [Unreleased] to the new release section and open a
 #    fresh [Unreleased] above it (Keep a Changelog flow). Creates the file

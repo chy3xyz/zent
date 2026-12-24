@@ -136,8 +136,9 @@ const StubDriver = struct {
 const StubPool = ConnPool(StubDriver);
 
 fn holdMs(ms: i64) void {
-    const start = zent.walltime.nowMilli();
-    while (zent.walltime.nowMilli() - start < ms) {
+    const start = driver.monotonicNs();
+    const target_ns: i64 = ms * std.time.ns_per_ms;
+    while (driver.monotonicNs() - start < target_ns) {
         std.Thread.yield() catch {};
     }
 }
@@ -151,7 +152,7 @@ const ConcurrentStats = struct {
     wait_ms_max: std.atomic.Value(u64) = .init(0),
     /// Fixed sample for a crude p99 (last N successful waits).
     sample_i: std.atomic.Value(usize) = .init(0),
-    sample: [256]u32 = undefined,
+    sample: [256]std.atomic.Value(u32) = @splat(.init(0)),
 
     fn onBorrow(ctx: ?*anyopaque, wait_ms: u32) void {
         const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -164,7 +165,7 @@ const ConcurrentStats = struct {
             } else break;
         }
         const i = self.sample_i.fetchAdd(1, .monotonic) % self.sample.len;
-        self.sample[i] = wait_ms;
+        self.sample[i].store(wait_ms, .monotonic);
     }
 
     fn onError(ctx: ?*anyopaque, err: anyerror) void {
@@ -184,7 +185,7 @@ const ConcurrentStats = struct {
         const n: usize = @min(self.sample_i.load(.monotonic), self.sample.len);
         if (n == 0) return 0;
         var tmp: [256]u32 = undefined;
-        @memcpy(tmp[0..n], self.sample[0..n]);
+        for (0..n) |i| tmp[i] = self.sample[i].load(.monotonic);
         std.mem.sort(u32, tmp[0..n], {}, std.sort.asc(u32));
         const idx = @min(n - 1, (n * 99) / 100);
         return tmp[idx];
@@ -211,8 +212,6 @@ const Worker = struct {
 fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
     _ = io;
     var stats = ConcurrentStats{};
-    // sample starts undefined; only slots written by onBorrow are read via n.
-    @memset(&stats.sample, 0);
 
     var pool = try StubPool.init(allocator, .{
         .connect_ctx = null,
@@ -230,7 +229,7 @@ fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
     });
     defer pool.deinit();
 
-    const started = zent.walltime.nowMilli();
+    const started_ns = driver.monotonicNs();
     var workers: [concurrent_workers]Worker = undefined;
     var threads: [concurrent_workers]std.Thread = undefined;
     for (&workers, &threads) |*w, *t| {
@@ -242,7 +241,8 @@ fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
         t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
     }
     for (&threads) |*t| t.join();
-    const elapsed_ms = zent.walltime.nowMilli() - started;
+    const elapsed_ns_raw = @max(driver.monotonicNs() - started_ns, 1);
+    const elapsed_ms = @divTrunc(elapsed_ns_raw, std.time.ns_per_ms);
 
     const exhausted = stats.exhausted.load(.monotonic);
     const wait_timeout = stats.wait_timeout.load(.monotonic);
@@ -263,10 +263,9 @@ fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
     if (ok != concurrent_workers * concurrent_rounds) return error.MissingSuccessfulBorrows;
     if (max_wait > concurrent_wait_ms) return error.WaitExceededBudget;
 
-    const elapsed_ns: u64 = @intCast(@max(elapsed_ms, 1) * std.time.ns_per_ms);
     return .{
         .iterations = ok,
-        .elapsed_ns = elapsed_ns,
+        .elapsed_ns = @intCast(elapsed_ns_raw),
     };
 }
 
@@ -275,7 +274,6 @@ fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
 fn benchConcurrentNoblockCliff(allocator: std.mem.Allocator, io: std.Io) !Result {
     _ = io;
     var stats = ConcurrentStats{};
-    @memset(&stats.sample, 0);
 
     var pool = try StubPool.init(allocator, .{
         .connect_ctx = null,
@@ -306,7 +304,7 @@ fn benchConcurrentNoblockCliff(allocator: std.mem.Allocator, io: std.Io) !Result
         .onError = ConcurrentStats.onError,
     };
 
-    const started = zent.walltime.nowMilli();
+    const started_ns = driver.monotonicNs();
     var workers: [concurrent_workers]Worker = undefined;
     var threads: [concurrent_workers]std.Thread = undefined;
     for (&workers, &threads) |*w, *t| {
@@ -315,7 +313,8 @@ fn benchConcurrentNoblockCliff(allocator: std.mem.Allocator, io: std.Io) !Result
         t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
     }
     for (&threads) |*t| t.join();
-    const elapsed_ms = zent.walltime.nowMilli() - started;
+    const elapsed_ns_raw = @max(driver.monotonicNs() - started_ns, 1);
+    const elapsed_ms = @divTrunc(elapsed_ns_raw, std.time.ns_per_ms);
 
     for (held) |c| pool.release(c);
 
@@ -330,10 +329,9 @@ fn benchConcurrentNoblockCliff(allocator: std.mem.Allocator, io: std.Io) !Result
     if (exhausted < concurrent_workers) return error.ExpectedPoolExhausted;
     if (ok != 0) return error.UnexpectedBorrowSuccess;
 
-    const elapsed_ns: u64 = @intCast(@max(elapsed_ms, 1) * std.time.ns_per_ms);
     return .{
         .iterations = exhausted,
-        .elapsed_ns = elapsed_ns,
+        .elapsed_ns = @intCast(elapsed_ns_raw),
     };
 }
 

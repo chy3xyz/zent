@@ -70,7 +70,7 @@ if git rev-parse -q --verify "refs/tags/$NAME" >/dev/null; then
     exit 1
 fi
 
-if ! git diff --quiet; then
+if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "FAIL: working tree has uncommitted changes:"
     git status --short | head -10
     exit 1
@@ -155,14 +155,17 @@ if [ -n "$PREV" ]; then
 else
     BODY="$(git log --oneline -40)"
 fi
+tag_body="$(mktemp)"
+trap 'rm -f "$tag_body"' EXIT
 {
     printf '%s\n\n' "$NAME"
     printf 'Snapshot tag — not a release. Package version stays at %s.\n\n' \
         "$(sed -n 's/^    \.version = "\([0-9.]*\)",$/\1/p' build.zig.zon | head -1)"
     printf 'Since %s:\n%s\n' "${PREV:-the beginning}" "$BODY"
-} > /tmp/zent-tag-body.$$
-git tag -a "$NAME" -F /tmp/zent-tag-body.$$
-rm -f /tmp/zent-tag-body.$$
+} > "$tag_body"
+git tag -a "$NAME" -F "$tag_body"
+rm -f "$tag_body"
+trap - EXIT
 
 echo "tagged $NAME -> $(git rev-parse --short HEAD)"
 

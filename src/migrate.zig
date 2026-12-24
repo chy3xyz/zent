@@ -353,16 +353,26 @@ pub const MigrateOptions = struct {
 };
 
 /// CREATE TABLE statement for the migration history table.
-/// Works on SQLite, PostgreSQL, and MySQL.
-const migrationsTableSQL =
-    "CREATE TABLE IF NOT EXISTS zent_schema_migrations (" ++
-    "version INTEGER PRIMARY KEY, " ++
-    "applied_at INTEGER NOT NULL, " ++
-    "checksum TEXT)";
+/// SQLite's `INTEGER PRIMARY KEY` is already 64-bit signed (and rowid-aliased).
+/// PostgreSQL and MySQL use `BIGINT` so 64-bit timestamp versions (e.g.
+/// `20261224215500_add_users.up.sql`) and post-2038 `applied_at` epoch
+/// timestamps do not overflow 32-bit `INTEGER`.
+fn migrationsTableSQLForDialect(dialect: Dialect) []const u8 {
+    return switch (dialect.kind()) {
+        .postgres, .mysql => "CREATE TABLE IF NOT EXISTS zent_schema_migrations (" ++
+            "version BIGINT PRIMARY KEY, " ++
+            "applied_at BIGINT NOT NULL, " ++
+            "checksum TEXT)",
+        .sqlite, .unknown => "CREATE TABLE IF NOT EXISTS zent_schema_migrations (" ++
+            "version INTEGER PRIMARY KEY, " ++
+            "applied_at INTEGER NOT NULL, " ++
+            "checksum TEXT)",
+    };
+}
 
 /// Ensure the migration history table exists. Idempotent at the SQL level.
 fn ensureMigrationsTable(drv: sql_driver.Driver) !void {
-    _ = try drv.exec(migrationsTableSQL, &.{});
+    _ = try drv.exec(migrationsTableSQLForDialect(drv.dialect()), &.{});
 }
 
 /// Build the dialect-appropriate INSERT statement for recording a migration.
@@ -482,6 +492,13 @@ fn sleepMs(ms: u32) void {
     _ = nanosleep(&ts, null);
 }
 
+/// Convert a millisecond lock timeout into MySQL `GET_LOCK`'s whole-second
+/// argument, rounding up so sub-second and fractional budgets never truncate
+/// down (and 0 never becomes "wait forever").
+fn mysqlLockTimeoutSeconds(timeout_ms: u32) u32 {
+    return @max(@as(u32, 1), @as(u32, @intCast((@as(u64, timeout_ms) + 999) / 1000)));
+}
+
 /// Acquire the cross-process migration lock, returning true when it is held
 /// (the caller must then call `unlockMigration`). `timeout_ms == 0` disables
 /// locking.
@@ -515,35 +532,49 @@ fn lockMigration(drv: sql_driver.Driver, timeout_ms: u32) MigrationLockError!boo
             var sql_buf: [128]u8 = undefined;
             const sql = std.fmt.bufPrint(&sql_buf, "SELECT pg_try_advisory_lock({d})", .{advisory_lock_key}) catch return false;
             const poll_ms: u32 = 25;
-            var waited: u32 = 0;
+            const deadline_ns: i64 = sql_driver.monotonicNs() + @as(i64, timeout_ms) * std.time.ns_per_ms;
             while (true) {
-                const acquired = blk: {
+                const outcome: enum { acquired, busy, unavailable } = blk: {
                     var rows = drv.query(sql, &.{}) catch |err| {
                         zent_log.warn("zent migrations: pg advisory lock unavailable ({s}); continuing without lock", .{@errorName(err)});
-                        return false;
+                        break :blk .unavailable;
                     };
                     defer rows.deinit();
-                    break :blk if (rows.next()) |row| (row.getBool(0) orelse false) else false;
+                    if (rows.next()) |row| {
+                        break :blk if (row.getBool(0) orelse false) .acquired else .busy;
+                    }
+                    if (rows.nextError()) |err| {
+                        zent_log.warn("zent migrations: pg advisory lock fetch failed ({s}); continuing without lock", .{@errorName(err)});
+                        break :blk .unavailable;
+                    }
+                    break :blk .busy;
                 };
-                if (acquired) return true;
-                if (waited >= timeout_ms) return error.MigrationLockTimeout;
-                const step = @min(poll_ms, timeout_ms - waited);
-                sleepMs(step);
-                waited += step;
+                switch (outcome) {
+                    .acquired => return true,
+                    .unavailable => return false,
+                    .busy => {},
+                }
+                const remaining_ns = deadline_ns - sql_driver.monotonicNs();
+                if (remaining_ns <= 0) return error.MigrationLockTimeout;
+                const remaining_ms: u32 = @intCast(@max(@as(i64, 1), @divTrunc(remaining_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+                sleepMs(@min(poll_ms, remaining_ms));
             }
         },
         .mysql => {
             var sql_buf: [160]u8 = undefined;
-            // GET_LOCK timeouts are whole seconds; a sub-second request rounds up
-            // to 1 so a small test timeout does not become "wait forever".
-            const secs: u32 = @max(1, timeout_ms / 1000);
+            const secs: u32 = mysqlLockTimeoutSeconds(timeout_ms);
             const sql = std.fmt.bufPrint(&sql_buf, "SELECT GET_LOCK('{s}', {d})", .{ mysql_lock_name, secs }) catch return false;
             var rows = drv.query(sql, &.{}) catch |err| {
                 zent_log.warn("zent migrations: MySQL GET_LOCK unavailable ({s}); continuing without lock", .{@errorName(err)});
                 return false;
             };
             defer rows.deinit();
-            const row = rows.next() orelse return false;
+            const row = rows.next() orelse {
+                if (rows.nextError()) |err| {
+                    zent_log.warn("zent migrations: MySQL GET_LOCK fetch failed ({s}); continuing without lock", .{@errorName(err)});
+                }
+                return false;
+            };
             if (row.getInt(0)) |v| {
                 if (v == 1) return true;
                 if (v == 0) return error.MigrationLockTimeout;
@@ -8173,4 +8204,21 @@ test "rollbackFilesWithOptions honors dry_run without executing down SQL" {
     const applied = try appliedMigrations(allocator, drv.asDriver());
     defer freeAppliedMigrations(allocator, applied);
     try std.testing.expectEqual(@as(usize, 1), applied.len);
+}
+
+test "migrationsTableSQLForDialect uses BIGINT on PostgreSQL and MySQL" {
+    try std.testing.expect(std.mem.indexOf(u8, migrationsTableSQLForDialect(Dialect.sqlite), "version INTEGER PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrationsTableSQLForDialect(Dialect.postgres), "version BIGINT PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrationsTableSQLForDialect(Dialect.postgres), "applied_at BIGINT NOT NULL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrationsTableSQLForDialect(Dialect.mysql), "version BIGINT PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, migrationsTableSQLForDialect(Dialect.mysql), "applied_at BIGINT NOT NULL") != null);
+}
+
+test "mysqlLockTimeoutSeconds rounds up without overflow" {
+    try std.testing.expectEqual(@as(u32, 1), mysqlLockTimeoutSeconds(1));
+    try std.testing.expectEqual(@as(u32, 1), mysqlLockTimeoutSeconds(999));
+    try std.testing.expectEqual(@as(u32, 1), mysqlLockTimeoutSeconds(1000));
+    try std.testing.expectEqual(@as(u32, 2), mysqlLockTimeoutSeconds(1001));
+    try std.testing.expectEqual(@as(u32, 2), mysqlLockTimeoutSeconds(1500));
+    try std.testing.expectEqual(@as(u32, 4_294_968), mysqlLockTimeoutSeconds(std.math.maxInt(u32)));
 }
