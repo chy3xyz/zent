@@ -906,8 +906,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // API-name ident onto its physical column (StorageKey).
             try validateEntqlFields(infos, info, &parsed);
             try lowerHasEdge(infos, info, self.allocator, &parsed);
-            try self.predicates.append(parsed);
-            try self.entql_owned.append(parsed);
+            // Reserve both slots before moving `parsed` so an OOM on the second
+            // append cannot leave a freed predicate tree inside `predicates`.
+            try self.entql_owned.ensureUnusedCapacity(1);
+            try self.predicates.ensureUnusedCapacity(1);
+            self.predicates.appendAssumeCapacity(parsed);
+            self.entql_owned.appendAssumeCapacity(parsed);
             return self;
         }
 
@@ -928,8 +932,13 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 chunks[i] = values[start..end];
                 i += 1;
             }
-            try self.or_in_chunks.append(self.allocator, chunks);
-            try self.predicates.append(sql.OrIn(columnName(info, column), chunks));
+            // Reserve both slots before transferring ownership of `chunks` so
+            // an OOM on `predicates` cannot trigger `errdefer free(chunks)`
+            // while `chunks` is already registered in `or_in_chunks`.
+            try self.or_in_chunks.ensureUnusedCapacity(self.allocator, 1);
+            try self.predicates.ensureUnusedCapacity(1);
+            self.or_in_chunks.appendAssumeCapacity(chunks);
+            self.predicates.appendAssumeCapacity(sql.OrIn(columnName(info, column), chunks));
             return self;
         }
 
@@ -2593,6 +2602,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     if (key == .bytes) self.allocator.free(key.bytes);
                 }
                 const value = try readAggValue(row, 1, self.allocator);
+                errdefer {
+                    if (value == .string) self.allocator.free(value.string);
+                    if (value == .bytes) self.allocator.free(value.bytes);
+                }
                 try result.append(.{ .key = key, .value = value });
             }
             if (rows.nextError()) |e| return e;
@@ -2686,6 +2699,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// non-null `first_col` also disables join assembly: an IDs page has
         /// no place to put a joined target.
         fn buildQueryWithFirst(self: *Self, comptime column_count: usize, comptime first_col: ?[]const u8) !sql.OwnedQuery {
+            // Reset per-execution column-index cache in case the caller reuses
+            // the same QueryBuilder after modifying its projection/joins.
+            for (self.join_edges.items) |*je| je.cached_pk_idx = null;
             // Join assembly for entity reads and for Aggregate+Scan reports.
             // When Aggregate replaces the SELECT, target columns are not
             // projected (project_join_cols); the JOINs still run for filter/scope.

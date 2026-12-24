@@ -445,248 +445,7 @@ pub const Predicate = union(enum) {
     /// back into (`appendHasNeighborsWith`), which would otherwise each be
     /// inferring the other's error set.
     pub fn appendTo(self: Predicate, b: *Builder) anyerror!void {
-        switch (self) {
-            .eq => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" = ");
-                try b.arg(p.value);
-            },
-            .ne => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" <> ");
-                try b.arg(p.value);
-            },
-            .gt => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" > ");
-                try b.arg(p.value);
-            },
-            .lt => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" < ");
-                try b.arg(p.value);
-            },
-            .gte => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" >= ");
-                try b.arg(p.value);
-            },
-            .lte => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" <= ");
-                try b.arg(p.value);
-            },
-            .like => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" LIKE ");
-                try b.arg(p.value);
-            },
-            .like_escaped => |p| {
-                // Inline literal with full escaping of the escape char,
-                // LIKE wildcards, quotes, and (on MySQL/MariaDB) backslashes.
-                // MySQL/MariaDB default sql_mode (`NO_BACKSLASH_ESCAPES` off)
-                // treats `\` as a string-literal escape character, so using `!`
-                // as the LIKE escape without also doubling `\` let `\'` escape
-                // the closing quote and break out of the literal.
-                const is_mysql = b.dialect.kind() == .mysql;
-                const escape: u8 = if (is_mysql)
-                    '!'
-                else if (p.escape == '\'')
-                    '\\'
-                else
-                    p.escape;
-                if (p.fold) try b.writeString("LOWER(");
-                try b.qualifiedIdent(p.column);
-                if (p.fold) try b.writeByte(')');
-                try b.writeString(" LIKE ");
-                if (p.fold) try b.writeString("LOWER(");
-                try b.writeByte('\'');
-                if (p.mode == .contains or p.mode == .suffix) try b.writeByte('%');
-                try writeLikeEscaped(b, p.needle, escape, is_mysql);
-                if (p.mode == .contains or p.mode == .prefix) try b.writeByte('%');
-                try b.writeByte('\'');
-                if (p.fold) try b.writeByte(')');
-                try b.writeString(" ESCAPE '");
-                try b.writeByte(escape);
-                try b.writeByte('\'');
-            },
-            // `"col" <-> $1 < $2`. No parentheses: PostgreSQL gives a
-            // user-defined operator like `<->` higher precedence than a
-            // comparison, so this parses as `(col <-> $1) < $2` — verified
-            // against a real server rather than assumed, since the alternative
-            // reading (`col <-> ($1 < $2)`) is a type error and would make the
-            // parenthesis-free form fail loudly instead of silently.
-            //
-            // Deliberately ungated by dialect: see the union member's doc.
-            .vector_distance => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeByte(' ');
-                try b.writeString(p.op.symbol());
-                try b.writeByte(' ');
-                try b.arg(p.value);
-                try b.writeByte(' ');
-                try b.writeString(p.cmp.symbol());
-                try b.writeByte(' ');
-                try b.arg(p.threshold);
-            },
-            .in => |p| {
-                if (p.values.len == 0) {
-                    try b.writeString("1 = 0");
-                    return;
-                }
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" IN ");
-                try b.writeByte('(');
-                for (p.values, 0..) |v, i| {
-                    if (i > 0) try b.writeString(", ");
-                    try b.arg(v);
-                }
-                try b.writeByte(')');
-            },
-            .not_in => |p| {
-                if (p.values.len == 0) {
-                    try b.writeString("1 = 1");
-                    return;
-                }
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" NOT IN ");
-                try b.writeByte('(');
-                for (p.values, 0..) |v, i| {
-                    if (i > 0) try b.writeString(", ");
-                    try b.arg(v);
-                }
-                try b.writeByte(')');
-            },
-            // Parenthesised when split into >1 chunk: WHERE clauses are joined
-            // with `AND`, which binds tighter than `OR`. Without outer parens,
-            // `col IN (c1) OR col IN (c2) AND tenant_id = ?` binds `AND` only to
-            // the final chunk, bypassing tenant/privacy/soft-delete predicates
-            // for every earlier chunk.
-            .or_in => |p| {
-                if (p.chunks.len == 0) {
-                    try b.writeString("1 = 0");
-                    return;
-                }
-                if (p.chunks.len > 1) try b.writeByte('(');
-                for (p.chunks, 0..) |chunk, ci| {
-                    if (ci > 0) try b.writeString(" OR ");
-                    if (chunk.len == 0) {
-                        try b.writeString("1 = 0");
-                        continue;
-                    }
-                    try b.qualifiedIdent(p.column);
-                    try b.writeString(" IN (");
-                    for (chunk, 0..) |v, i| {
-                        if (i > 0) try b.writeString(", ");
-                        try b.arg(v);
-                    }
-                    try b.writeByte(')');
-                }
-                if (p.chunks.len > 1) try b.writeByte(')');
-            },
-            .eq_fold => |p| {
-                try b.writeString("LOWER(");
-                try b.qualifiedIdent(p.column);
-                try b.writeString(") = LOWER(");
-                try b.arg(p.value);
-                try b.writeByte(')');
-            },
-            .is_null => |col| {
-                try b.qualifiedIdent(col);
-                try b.writeString(" IS NULL");
-            },
-            .is_not_null => |col| {
-                try b.qualifiedIdent(col);
-                try b.writeString(" IS NOT NULL");
-            },
-            // Parenthesised: a raw fragment may contain `OR`, and the WHERE list
-            // is joined with a bare `" AND "`. Unparenthesised, `WHERE a = 1 OR
-            // b = 2` plus an injected `AND app_id = ?` binds the `AND` to the
-            // second operand only — the `a = 1` branch escapes the scope
-            // predicate entirely, which is how an interceptor's tenant filter
-            // gets bypassed by a raw predicate written in good faith.
-            .raw => |sql_text| {
-                try b.writeByte('(');
-                try b.writeString(sql_text);
-                try b.writeByte(')');
-            },
-            // Parenthesised for the same reason as `.raw` above.
-            .raw_args => |p| {
-                try b.writeByte('(');
-                var rest = p.sql;
-                var n: usize = 0;
-                while (std.mem.indexOfScalar(u8, rest, '?')) |q| {
-                    if (n >= p.args.len) return error.RawArgCountMismatch;
-                    try b.writeString(rest[0..q]);
-                    try b.arg(p.args[n]);
-                    n += 1;
-                    rest = rest[q + 1 ..];
-                }
-                if (n != p.args.len) return error.RawArgCountMismatch;
-                try b.writeString(rest);
-                try b.writeByte(')');
-            },
-            .in_subquery => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" IN (");
-                try b.writeString(p.sql);
-                try b.writeByte(')');
-            },
-            .in_select => |p| {
-                try b.qualifiedIdent(p.column);
-                try b.writeString(" IN (SELECT ");
-                try b.qualifiedIdent(p.select_column);
-                try b.writeString(" FROM ");
-                try b.ident(p.table);
-                if (p.preds.len > 0) {
-                    try b.writeString(" WHERE ");
-                    for (p.preds, 0..) |pred, i| {
-                        if (i > 0) try b.writeString(" AND ");
-                        try pred.appendTo(b);
-                    }
-                }
-                try b.writeByte(')');
-            },
-            .exists_subquery => |sql_text| {
-                try b.writeString("EXISTS (");
-                try b.writeString(sql_text);
-                try b.writeByte(')');
-            },
-            .exists_fn => |f| {
-                try b.writeString("EXISTS (");
-                try f(b);
-                try b.writeByte(')');
-            },
-            .not_exists_fn => |f| {
-                try b.writeString("NOT EXISTS (");
-                try f(b);
-                try b.writeByte(')');
-            },
-            .has_neighbors_with => |h| {
-                try b.writeString("EXISTS (");
-                try h.render(b, h.step, h.preds, h.soft_delete);
-                try b.writeByte(')');
-            },
-            .has_edge, .not_has_edge => return error.UnimplementedHasEdge,
-            .and_ => |p| {
-                try b.writeByte('(');
-                try p.left.appendTo(b);
-                try b.writeString(" AND ");
-                try p.right.appendTo(b);
-                try b.writeByte(')');
-            },
-            .or_ => |p| {
-                try b.writeByte('(');
-                try p.left.appendTo(b);
-                try b.writeString(" OR ");
-                try p.right.appendTo(b);
-                try b.writeByte(')');
-            },
-            .not_ => |p| {
-                try b.writeString("NOT ");
-                try p.appendTo(b);
-            },
-        }
+        return appendQualifiedPred(b, self, null);
     }
 };
 
@@ -806,36 +565,272 @@ pub fn appendPredicates(list: *std.array_list.Managed(Predicate), predicates: an
     }
 }
 
-/// Append `pred`, qualifying a bare column with `qualifier` when the predicate
-/// has one. Used wherever a predicate is emitted into a statement that may
-/// join another table owning the same column — an unqualified tenant column is
-/// then rejected by the database as ambiguous, which is how a scoping
-/// predicate fails *loudly* instead of silently filtering the wrong table.
+/// Append `pred`, qualifying bare columns with `qualifier` when non-null.
+/// Used wherever a predicate is emitted into a statement that may join another
+/// table owning the same column — an unqualified tenant, data-scope (`IN`),
+/// soft-delete, or caller filter column would otherwise be rejected as
+/// ambiguous by the database.
 ///
-/// Only the shapes whose column is a plain name are rewritten (`eq`,
-/// `is_null`, `is_not_null`); everything else — raw fragments, subqueries,
-/// policy filters carrying their own SQL — is appended verbatim, because
-/// rewriting arbitrary SQL text is not something this library can do safely.
-/// Predicates that already carry a qualifier (`t.col`) are left alone.
+/// Every column-bearing predicate shape is qualified (`eq`, `ne`, `gt`, `lt`,
+/// `gte`, `lte`, `like`, `like_escaped`, `vector_distance`, `in`, `not_in`,
+/// `or_in`, `eq_fold`, `is_null`, `is_not_null`, `in_subquery`, `in_select`),
+/// and compound trees (`and_`, `or_`, `not_`) recurse with the same qualifier.
+/// Raw fragments (`raw`, `raw_args`) and subqueries carrying their own FROM
+/// scope (`exists_*`, `has_neighbors_with`, and the inner WHERE of `in_select`)
+/// are left untouched because rewriting arbitrary SQL text is unsafe.
+/// Columns that already carry a qualifier (`t.col`) are left alone.
 ///
-/// `qualifier == null` is the identity: the predicate is appended as-is.
-pub fn appendQualifiedPred(b: *Builder, pred: Predicate, qualifier: ?[]const u8) !void {
-    const q = qualifier orelse return pred.appendTo(b);
+/// `qualifier == null` is the identity (`Predicate.appendTo`).
+pub fn appendQualifiedPred(b: *Builder, pred: Predicate, qualifier: ?[]const u8) anyerror!void {
     switch (pred) {
         .eq => |p| {
-            try writeQualifiedColumn(b, q, p.column);
+            try writeColumn(b, qualifier, p.column);
             try b.writeString(" = ");
             try b.arg(p.value);
         },
+        .ne => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" <> ");
+            try b.arg(p.value);
+        },
+        .gt => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" > ");
+            try b.arg(p.value);
+        },
+        .lt => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" < ");
+            try b.arg(p.value);
+        },
+        .gte => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" >= ");
+            try b.arg(p.value);
+        },
+        .lte => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" <= ");
+            try b.arg(p.value);
+        },
+        .like => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" LIKE ");
+            try b.arg(p.value);
+        },
+        .like_escaped => |p| {
+            // Inline literal with full escaping of the escape char,
+            // LIKE wildcards, quotes, and (on MySQL/MariaDB) backslashes.
+            // MySQL/MariaDB default sql_mode (`NO_BACKSLASH_ESCAPES` off)
+            // treats `\` as a string-literal escape character, so using `!`
+            // as the LIKE escape without also doubling `\` let `\'` escape
+            // the closing quote and break out of the literal.
+            const is_mysql = b.dialect.kind() == .mysql;
+            const escape: u8 = if (is_mysql)
+                '!'
+            else if (p.escape == '\'')
+                '\\'
+            else
+                p.escape;
+            if (p.fold) try b.writeString("LOWER(");
+            try writeColumn(b, qualifier, p.column);
+            if (p.fold) try b.writeByte(')');
+            try b.writeString(" LIKE ");
+            if (p.fold) try b.writeString("LOWER(");
+            try b.writeByte('\'');
+            if (p.mode == .contains or p.mode == .suffix) try b.writeByte('%');
+            try writeLikeEscaped(b, p.needle, escape, is_mysql);
+            if (p.mode == .contains or p.mode == .prefix) try b.writeByte('%');
+            try b.writeByte('\'');
+            if (p.fold) try b.writeByte(')');
+            try b.writeString(" ESCAPE '");
+            try b.writeByte(escape);
+            try b.writeByte('\'');
+        },
+        // `"col" <-> $1 < $2`. No parentheses: PostgreSQL gives a
+        // user-defined operator like `<->` higher precedence than a
+        // comparison, so this parses as `(col <-> $1) < $2` — verified
+        // against a real server rather than assumed, since the alternative
+        // reading (`col <-> ($1 < $2)`) is a type error and would make the
+        // parenthesis-free form fail loudly instead of silently.
+        //
+        // Deliberately ungated by dialect: see the union member's doc.
+        .vector_distance => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeByte(' ');
+            try b.writeString(p.op.symbol());
+            try b.writeByte(' ');
+            try b.arg(p.value);
+            try b.writeByte(' ');
+            try b.writeString(p.cmp.symbol());
+            try b.writeByte(' ');
+            try b.arg(p.threshold);
+        },
+        .in => |p| {
+            if (p.values.len == 0) {
+                try b.writeString("1 = 0");
+                return;
+            }
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" IN ");
+            try b.writeByte('(');
+            for (p.values, 0..) |v, i| {
+                if (i > 0) try b.writeString(", ");
+                try b.arg(v);
+            }
+            try b.writeByte(')');
+        },
+        .not_in => |p| {
+            if (p.values.len == 0) {
+                try b.writeString("1 = 1");
+                return;
+            }
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" NOT IN ");
+            try b.writeByte('(');
+            for (p.values, 0..) |v, i| {
+                if (i > 0) try b.writeString(", ");
+                try b.arg(v);
+            }
+            try b.writeByte(')');
+        },
+        // Parenthesised when split into >1 chunk: WHERE clauses are joined
+        // with `AND`, which binds tighter than `OR`. Without outer parens,
+        // `col IN (c1) OR col IN (c2) AND tenant_id = ?` binds `AND` only to
+        // the final chunk, bypassing tenant/privacy/soft-delete predicates
+        // for every earlier chunk.
+        .or_in => |p| {
+            if (p.chunks.len == 0) {
+                try b.writeString("1 = 0");
+                return;
+            }
+            if (p.chunks.len > 1) try b.writeByte('(');
+            for (p.chunks, 0..) |chunk, ci| {
+                if (ci > 0) try b.writeString(" OR ");
+                if (chunk.len == 0) {
+                    try b.writeString("1 = 0");
+                    continue;
+                }
+                try writeColumn(b, qualifier, p.column);
+                try b.writeString(" IN (");
+                for (chunk, 0..) |v, i| {
+                    if (i > 0) try b.writeString(", ");
+                    try b.arg(v);
+                }
+                try b.writeByte(')');
+            }
+            if (p.chunks.len > 1) try b.writeByte(')');
+        },
+        .eq_fold => |p| {
+            try b.writeString("LOWER(");
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(") = LOWER(");
+            try b.arg(p.value);
+            try b.writeByte(')');
+        },
         .is_null => |column| {
-            try writeQualifiedColumn(b, q, column);
+            try writeColumn(b, qualifier, column);
             try b.writeString(" IS NULL");
         },
         .is_not_null => |column| {
-            try writeQualifiedColumn(b, q, column);
+            try writeColumn(b, qualifier, column);
             try b.writeString(" IS NOT NULL");
         },
-        else => try pred.appendTo(b),
+        // Parenthesised: a raw fragment may contain `OR`, and the WHERE list
+        // is joined with a bare `" AND "`. Unparenthesised, `WHERE a = 1 OR
+        // b = 2` plus an injected `AND app_id = ?` binds the `AND` to the
+        // second operand only — the `a = 1` branch escapes the scope
+        // predicate entirely, which is how an interceptor's tenant filter
+        // gets bypassed by a raw predicate written in good faith.
+        .raw => |sql_text| {
+            try b.writeByte('(');
+            try b.writeString(sql_text);
+            try b.writeByte(')');
+        },
+        // Parenthesised for the same reason as `.raw` above.
+        .raw_args => |p| {
+            try b.writeByte('(');
+            var rest = p.sql;
+            var n: usize = 0;
+            while (std.mem.indexOfScalar(u8, rest, '?')) |q| {
+                if (n >= p.args.len) return error.RawArgCountMismatch;
+                try b.writeString(rest[0..q]);
+                try b.arg(p.args[n]);
+                n += 1;
+                rest = rest[q + 1 ..];
+            }
+            if (n != p.args.len) return error.RawArgCountMismatch;
+            try b.writeString(rest);
+            try b.writeByte(')');
+        },
+        .in_subquery => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" IN (");
+            try b.writeString(p.sql);
+            try b.writeByte(')');
+        },
+        .in_select => |p| {
+            try writeColumn(b, qualifier, p.column);
+            try b.writeString(" IN (SELECT ");
+            try b.qualifiedIdent(p.select_column);
+            try b.writeString(" FROM ");
+            try b.ident(p.table);
+            if (p.preds.len > 0) {
+                try b.writeString(" WHERE ");
+                for (p.preds, 0..) |inner, i| {
+                    if (i > 0) try b.writeString(" AND ");
+                    try inner.appendTo(b);
+                }
+            }
+            try b.writeByte(')');
+        },
+        .exists_subquery => |sql_text| {
+            try b.writeString("EXISTS (");
+            try b.writeString(sql_text);
+            try b.writeByte(')');
+        },
+        .exists_fn => |f| {
+            try b.writeString("EXISTS (");
+            try f(b);
+            try b.writeByte(')');
+        },
+        .not_exists_fn => |f| {
+            try b.writeString("NOT EXISTS (");
+            try f(b);
+            try b.writeByte(')');
+        },
+        .has_neighbors_with => |h| {
+            try b.writeString("EXISTS (");
+            try h.render(b, h.step, h.preds, h.soft_delete);
+            try b.writeByte(')');
+        },
+        .has_edge, .not_has_edge => return error.UnimplementedHasEdge,
+        .and_ => |p| {
+            try b.writeByte('(');
+            try appendQualifiedPred(b, p.left.*, qualifier);
+            try b.writeString(" AND ");
+            try appendQualifiedPred(b, p.right.*, qualifier);
+            try b.writeByte(')');
+        },
+        .or_ => |p| {
+            try b.writeByte('(');
+            try appendQualifiedPred(b, p.left.*, qualifier);
+            try b.writeString(" OR ");
+            try appendQualifiedPred(b, p.right.*, qualifier);
+            try b.writeByte(')');
+        },
+        .not_ => |p| {
+            try b.writeString("NOT ");
+            try appendQualifiedPred(b, p.*, qualifier);
+        },
+    }
+}
+
+fn writeColumn(b: *Builder, qualifier: ?[]const u8, column: []const u8) !void {
+    if (qualifier) |q| {
+        try writeQualifiedColumn(b, q, column);
+    } else {
+        try b.qualifiedIdent(column);
     }
 }
 
@@ -1366,6 +1361,9 @@ pub const CTE = struct {
 };
 
 /// Append a SQL string, rebasing PostgreSQL $N placeholders by `offset`.
+/// Skips single-quoted string literals (`'...'`) and double-quoted identifiers
+/// (`"..."`) so literal `$1` text (e.g. inside `ContainsEscaped`) is never
+/// rewritten, and parses placeholder indices with overflow protection.
 /// For non-PostgreSQL dialects or offset == 0, this is a direct copy.
 fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
     if ((b.dialect).kind() != .postgres or offset == 0) {
@@ -1373,22 +1371,50 @@ fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
     }
     var i: usize = 0;
     while (i < sql.len) {
-        if (sql[i] == '$') {
+        const ch = sql[i];
+        if (ch == '\'' or ch == '"') {
+            const quote = ch;
+            try b.writeByte(ch);
+            i += 1;
+            while (i < sql.len) {
+                const c = sql[i];
+                try b.writeByte(c);
+                i += 1;
+                if (c == quote) {
+                    if (i < sql.len and sql[i] == quote) {
+                        try b.writeByte(sql[i]);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (ch == '$') {
             const j = i + 1;
             if (j < sql.len and std.ascii.isDigit(sql[j])) {
-                var num: usize = 0;
                 var k = j;
-                while (k < sql.len and std.ascii.isDigit(sql[k])) : (k += 1) {
-                    num = num * 10 + (sql[k] - '0');
+                while (k < sql.len and std.ascii.isDigit(sql[k])) : (k += 1) {}
+                if (std.fmt.parseInt(usize, sql[j..k], 10)) |num| {
+                    const sum = std.math.add(usize, num, offset) catch {
+                        try b.writeString(sql[i..k]);
+                        i = k;
+                        continue;
+                    };
+                    var buf: [32]u8 = undefined;
+                    const rebased = try std.fmt.bufPrint(&buf, "${d}", .{sum});
+                    try b.writeString(rebased);
+                    i = k;
+                    continue;
+                } else |_| {
+                    try b.writeString(sql[i..k]);
+                    i = k;
+                    continue;
                 }
-                var buf: [16]u8 = undefined;
-                const rebased = try std.fmt.bufPrint(&buf, "${d}", .{num + offset});
-                try b.writeString(rebased);
-                i = k;
-                continue;
             }
         }
-        try b.writeByte(sql[i]);
+        try b.writeByte(ch);
         i += 1;
     }
 }
@@ -1596,11 +1622,14 @@ pub const Selector = struct {
     /// the main query at build time. Caller transfers ownership of the subquery.
     /// Rejects mixed-dialect CTE composition.
     pub fn with(s: *Selector, name: []const u8, subquery: OwnedQuery) !void {
+        if (subquery.dialect.kind() != s.b.dialect.kind()) {
+            return error.DialectMismatch;
+        }
         if (s.cte_dialect != null and !std.mem.eql(u8, subquery.dialect.name, s.cte_dialect.?.name)) {
             return error.DialectMismatch;
         }
-        s.cte_dialect = subquery.dialect;
         try s.ctes.append(.{ .name = name, .columns = null, .query = subquery });
+        s.cte_dialect = subquery.dialect;
     }
 
     /// Shared WHERE writer for `query` / `takeQuery`: plain predicates first,
@@ -3667,5 +3696,96 @@ test "OrIn parenthesizes multi-chunk OR chains and empty In/NotIn/OrIn emit vali
         defer b.deinit();
         try OrIn("id", &.{}).appendTo(&b);
         try std.testing.expectEqualStrings("1 = 0", b.query().sql);
+    }
+}
+
+test "appendQualifiedPred qualifies IN, comparisons, LIKE, vector distance, and compound trees" {
+    const allocator = std.testing.allocator;
+
+    // DataScopeFilter (.dept_custom / .dept_and_child) emits `.in`, which
+    // must qualify on joins so tables sharing `dept_id` do not collide.
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        const vals = [_]Value{ .{ .int = 3 }, .{ .int = 4 } };
+        try appendQualifiedPred(&b, In("dept_id", &vals), "d");
+        try std.testing.expectEqualStrings("\"d\".\"dept_id\" IN ($1, $2)", b.query().sql);
+    }
+
+    // Compound AND / OR / NOT and comparison / LIKE / EQFold shapes recurse.
+    {
+        var b = Builder.init(allocator, Dialect.sqlite);
+        defer b.deinit();
+        const lhs = GT("age", .{ .int = 18 });
+        const rhs = ContainsEscaped("name", "ali");
+        const neg = NE("status", .{ .string = "banned" });
+        const not_neg = Not(&neg);
+        const or_node = Or(&lhs, &rhs);
+        const combined = And(&or_node, &not_neg);
+        try appendQualifiedPred(&b, combined, "t");
+        try std.testing.expectEqualStrings(
+            "((\"t\".\"age\" > ? OR \"t\".\"name\" LIKE '%ali%' ESCAPE '\\') AND NOT \"t\".\"status\" <> ?)",
+            b.query().sql,
+        );
+    }
+
+    // Already-qualified columns stay untouched, and `in_select` qualifies only
+    // the outer column while keeping inner subquery predicates on the inner table.
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        const inner_preds = [_]Predicate{EQ("active", .{ .bool = true })};
+        try appendQualifiedPred(&b, InSelect("org_id", "orgs", "id", &inner_preds), "o");
+        try std.testing.expectEqualStrings(
+            "\"o\".\"org_id\" IN (SELECT \"id\" FROM \"orgs\" WHERE \"active\" = $1)",
+            b.query().sql,
+        );
+    }
+}
+
+test "Selector.with rejects outer dialect mismatch and appendRebasedSql skips quoted $N literals" {
+    const allocator = std.testing.allocator;
+
+    // 1. Mismatched CTE dialect vs outer Selector dialect is rejected.
+    {
+        var inner = try Select(allocator, Dialect.sqlite, &.{.{ .table = null, .name = "id" }});
+        defer inner.deinit();
+        _ = inner.from(Table("users"));
+        const inner_q = try inner.takeQuery();
+        errdefer inner_q.deinit();
+
+        var outer = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer outer.deinit();
+        try std.testing.expectError(error.DialectMismatch, outer.with("u", inner_q));
+        inner_q.deinit();
+    }
+
+    // 2. Two PostgreSQL CTEs where the second contains `$1` inside a quoted
+    //    string literal (`ContainsEscaped`) alongside a real `$1` parameter.
+    {
+        var c1 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer c1.deinit();
+        _ = c1.from(Table("a"));
+        _ = try c1.where(EQ("x", .{ .int = 10 }));
+        const q1 = try c1.takeQuery();
+
+        var c2 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer c2.deinit();
+        _ = c2.from(Table("b"));
+        _ = try c2.where(ContainsEscaped("note", "costs $10"));
+        _ = try c2.where(EQ("y", .{ .int = 20 }));
+        const q2 = try c2.takeQuery();
+
+        var outer = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer outer.deinit();
+        try outer.with("c1", q1);
+        try outer.with("c2", q2);
+        _ = outer.from(Table("c2"));
+        const full = try outer.query();
+
+        // Real `$1` in c2 rebases to `$2`; literal `'$10'` inside LIKE stays untouched.
+        try std.testing.expect(std.mem.indexOf(u8, full.sql, "'%costs $10%'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, full.sql, "\"y\" = $2") != null);
+        try std.testing.expectEqual(@as(usize, 2), full.args.len);
     }
 }

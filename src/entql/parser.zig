@@ -910,9 +910,8 @@ pub fn parseOrder(allocator: std.mem.Allocator, input: []const u8) ![]const sql.
         const term = std.mem.trim(u8, raw_term, " \t\r\n");
         if (term.len == 0) continue;
 
-        var parts_iter = std.mem.splitScalar(u8, term, ' ');
+        var parts_iter = std.mem.tokenizeAny(u8, term, " \t\r\n");
         const name_part = parts_iter.next() orelse continue;
-        if (name_part.len == 0) continue;
         // Refuse before the dupe: a nonsense name never becomes an owned term
         // the errdefer would have to free.
         try sql_ident.validateIdent(name_part);
@@ -1001,14 +1000,16 @@ test "EntQL: parseOrder refuses a bad column name and trailing junk" {
         try std.testing.expectError(ParseError.UnexpectedToken, parseOrder(allocator, input));
     }
 
-    // Controls: bare name, ASC, DESC, and mixed case still parse.
-    const ok = try parseOrder(allocator, "age desc, created_at Asc");
+    // Controls: bare name, ASC, DESC, tabs/newlines, and mixed case still parse.
+    const ok = try parseOrder(allocator, "age\tdesc, created_at\nAsc");
     defer {
         for (ok) |o| allocator.free(o.column.name);
         allocator.free(ok);
     }
     try std.testing.expectEqual(@as(usize, 2), ok.len);
+    try std.testing.expectEqualStrings("age", ok[0].column.name);
     try std.testing.expect(ok[0].column.desc);
+    try std.testing.expectEqualStrings("created_at", ok[1].column.name);
     try std.testing.expect(!ok[1].column.desc);
 }
 

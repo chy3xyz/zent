@@ -829,3 +829,118 @@ test "Predicates: Contains binds the pattern, ContainsEscaped wraps it" {
         try std.testing.expectEqual(@as(usize, 0), q.args.len);
     }
 }
+
+test "Predicates: Has<Edge>() and NotHas<Edge>() exclude soft-deleted M2M targets end-to-end" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const mixin = @import("../core/mixin.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const MemberBase = schema("SoftM2mMember", .{
+        .fields = &.{field.String("name")},
+    });
+    const Group = schema("SoftM2mGroup", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("members", MemberBase)},
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const Member = schema("SoftM2mMember", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("groups", Group)},
+    });
+    const graph = comptime buildGraph(&.{ Member, Group });
+    const infos = graph.types;
+    comptime std.debug.assert(infos[0].edges[0].relation == .m2m);
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    const member_cli = client_mod.EntityClient(infos, infos[0]).init(allocator, drv.asDriver());
+    const group_cli = client_mod.EntityClient(infos, infos[1]).init(allocator, drv.asDriver());
+
+    const live_gid = blk: {
+        var b = try group_cli.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "live");
+        var g = try b.Save();
+        defer group_cli.deinitRow(&g);
+        break :blk g.id;
+    };
+    const dead_gid = blk: {
+        var b = try group_cli.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "trashed");
+        var g = try b.Save();
+        defer group_cli.deinitRow(&g);
+        break :blk g.id;
+    };
+
+    const alice_id = blk: {
+        var b = try member_cli.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        var m = try b.Save();
+        defer member_cli.deinitRow(&m);
+        break :blk m.id;
+    };
+    const bob_id = blk: {
+        var b = try member_cli.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "bob");
+        var m = try b.Save();
+        defer member_cli.deinitRow(&m);
+        break :blk m.id;
+    };
+
+    // Link alice -> live group, bob -> trashed group.
+    {
+        var u = member_cli.Update();
+        defer u.deinit();
+        _ = try u.Where(.{member_cli.predicates.idEQ(.{ .int = alice_id })});
+        _ = try u.AddEdgeIDs("groups", &.{live_gid});
+        _ = try u.Save();
+    }
+    {
+        var u = member_cli.Update();
+        defer u.deinit();
+        _ = try u.Where(.{member_cli.predicates.idEQ(.{ .int = bob_id })});
+        _ = try u.AddEdgeIDs("groups", &.{dead_gid});
+        _ = try u.Save();
+    }
+    // Soft-delete bob's group.
+    {
+        var d = group_cli.Delete();
+        defer d.deinit();
+        _ = try d.Where(.{group_cli.predicates.idEQ(.{ .int = dead_gid })});
+        _ = try d.Exec();
+    }
+
+    // HasGroups() must execute cleanly (joining target `t`) and return only alice.
+    {
+        var q = member_cli.Query();
+        defer q.deinit();
+        _ = try q.Where(.{member_cli.predicates.HasGroups()});
+        var rows = try q.All();
+        defer member_cli.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("alice", rows.items[0].name);
+    }
+
+    // NotHasGroups() must return only bob (whose linked group is soft-deleted).
+    {
+        var q = member_cli.Query();
+        defer q.deinit();
+        _ = try q.Where(.{member_cli.predicates.NotHasGroups()});
+        var rows = try q.All();
+        defer member_cli.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("bob", rows.items[0].name);
+    }
+}

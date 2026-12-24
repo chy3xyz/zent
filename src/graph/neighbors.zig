@@ -289,16 +289,35 @@ pub fn appendHasNeighbors(b: *sql.Builder, step: Step, soft_delete: bool) anyerr
             try b.ident(step.edge_columns[0]);
         },
         .m2m => {
-            try b.writeString("SELECT 1 FROM ");
-            try b.ident(step.edge_table);
-            try b.writeString(" WHERE ");
-            try b.ident(step.edge_table);
-            try b.writeByte('.');
-            try b.ident(step.sourcePK());
-            try b.writeString(" = ");
-            try b.ident(step.from_table);
-            try b.writeByte('.');
-            try b.ident(step.from_column);
+            if (soft_delete) {
+                // Soft-delete lives on the target table, not the junction, so
+                // join the target as `t` to match `writeHasSoftDelete`.
+                try b.writeString("SELECT 1 FROM ");
+                try b.ident(step.edge_table);
+                try b.writeString(" j INNER JOIN ");
+                try b.ident(step.to_table);
+                try b.writeString(" t ON j.");
+                try b.ident(step.targetPK());
+                try b.writeString(" = t.");
+                try b.ident(step.to_column);
+                try b.writeString(" WHERE j.");
+                try b.ident(step.sourcePK());
+                try b.writeString(" = ");
+                try b.ident(step.from_table);
+                try b.writeByte('.');
+                try b.ident(step.from_column);
+            } else {
+                try b.writeString("SELECT 1 FROM ");
+                try b.ident(step.edge_table);
+                try b.writeString(" WHERE ");
+                try b.ident(step.edge_table);
+                try b.writeByte('.');
+                try b.ident(step.sourcePK());
+                try b.writeString(" = ");
+                try b.ident(step.from_table);
+                try b.writeByte('.');
+                try b.ident(step.from_column);
+            }
         },
     }
     if (soft_delete) try writeHasSoftDelete(b, step);
@@ -883,4 +902,26 @@ test "appendSetNeighborsFiltered parenthesizes multi-chunk parent_ids and step.f
     // trailing AND filter + tenant/soft-delete predicates constrain ALL chunks.
     try testing.expect(std.mem.indexOf(u8, result.sql, "WHERE (\"author_id\" IN (") != null);
     try testing.expect(std.mem.indexOf(u8, result.sql, ")) AND (status = $502 OR priority = $503) AND \"post\".\"tenant_id\" = $504 AND \"post\".\"deleted_at\" IS NULL") != null);
+}
+
+test "appendHasNeighbors M2M with soft_delete joins target table t" {
+    const step = Step{
+        .from_table = "user",
+        .from_column = "id",
+        .to_table = "group",
+        .to_column = "id",
+        .edge_rel = .m2m,
+        .edge_table = "user_group",
+        .edge_columns = &[_][]const u8{ "group_id", "user_id" },
+        .inverse = false,
+    };
+    var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+    defer b.deinit();
+    try appendHasNeighbors(&b, step, true);
+    const result = b.query();
+
+    try testing.expectEqualStrings(
+        "SELECT 1 FROM \"user_group\" j INNER JOIN \"group\" t ON j.\"group_id\" = t.\"id\" WHERE j.\"user_id\" = \"user\".\"id\" AND t.\"deleted_at\" IS NULL",
+        result.sql,
+    );
 }
