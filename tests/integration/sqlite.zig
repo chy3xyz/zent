@@ -6367,10 +6367,19 @@ test "SQLite: a changed view definition is rebuilt, and an unchanged one is left
         try testing.expectEqual(@as(i64, 2), row.getInt(0).?);
     }
 
-    // Third run, same schema: the definition matches, so nothing is emitted and
-    // the history table does not grow (a drop+create on every run would be the
-    // other way to get this wrong).
+    // Third run, same schema: the definition matches, so nothing is planned or
+    // emitted and the history table does not grow.
     const before = try migrationRowCount(&drv);
+    const ver: i64 = blk: {
+        var rows = try drv.query("SELECT version FROM zent_schema_migrations LIMIT 1", &.{});
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        break :blk row.getInt(0).?;
+    };
+    const applied = [_]migrate.AppliedMigration{.{ .version = ver, .checksum = null }};
+    var plan = try migrate.planMigrateStatements(allocator, drv.asDriver(), graph_b.types, .{}, &applied);
+    defer migrate.freePlannedStatements(allocator, &plan);
+    try testing.expectEqual(@as(usize, 0), plan.items.len);
     try migrate.migrateSchema(allocator, drv.asDriver(), graph_b.types);
     try testing.expectEqual(before, try migrationRowCount(&drv));
 }

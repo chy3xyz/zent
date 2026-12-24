@@ -529,28 +529,55 @@ fn lockMigration(drv: sql_driver.Driver, timeout_ms: u32) MigrationLockError!boo
         // `false`, but by accident rather than by intent.
         .sqlite, .unknown => return false,
         .postgres => {
+            const in_tx = drv.inTransaction();
             var sql_buf: [128]u8 = undefined;
-            const sql = std.fmt.bufPrint(&sql_buf, "SELECT pg_try_advisory_lock({d})", .{advisory_lock_key}) catch return false;
+            const sql = (if (in_tx)
+                std.fmt.bufPrint(&sql_buf, "SELECT pg_try_advisory_xact_lock({d})", .{advisory_lock_key})
+            else
+                std.fmt.bufPrint(&sql_buf, "SELECT pg_try_advisory_lock({d})", .{advisory_lock_key})) catch return false;
             const poll_ms: u32 = 25;
             const deadline_ns: i64 = sql_driver.monotonicNs() + @as(i64, timeout_ms) * std.time.ns_per_ms;
+            const ProbeOutcome = enum { acquired, busy, unavailable };
             while (true) {
-                const outcome: enum { acquired, busy, unavailable } = blk: {
-                    var rows = drv.query(sql, &.{}) catch |err| {
-                        zent_log.warn("zent migrations: pg advisory lock unavailable ({s}); continuing without lock", .{@errorName(err)});
-                        break :blk .unavailable;
+                const outcome: ProbeOutcome = blk: {
+                    // Inside a caller transaction on PostgreSQL, protect the
+                    // lock probe with a savepoint so a denied/unsupported
+                    // `pg_try_advisory_xact_lock` never poisons the outer
+                    // transaction with SQLSTATE 25P02.
+                    var sp = if (in_tx) drv.beginSavepoint("zent_mig_lock") catch null else null;
+                    defer if (sp) |*s| s.deinit();
+
+                    const res: ProbeOutcome = inner: {
+                        var rows = drv.query(sql, &.{}) catch |err| {
+                            zent_log.warn("zent migrations: pg advisory lock unavailable ({s}); continuing without lock", .{@errorName(err)});
+                            break :inner .unavailable;
+                        };
+                        defer rows.deinit();
+                        if (rows.next()) |row| {
+                            break :inner if (row.getBool(0) orelse false) .acquired else .busy;
+                        }
+                        if (rows.nextError()) |err| {
+                            zent_log.warn("zent migrations: pg advisory lock fetch failed ({s}); continuing without lock", .{@errorName(err)});
+                            break :inner .unavailable;
+                        }
+                        break :inner .busy;
                     };
-                    defer rows.deinit();
-                    if (rows.next()) |row| {
-                        break :blk if (row.getBool(0) orelse false) .acquired else .busy;
+
+                    if (sp) |*s| {
+                        if (res == .unavailable) {
+                            s.rollback() catch {};
+                        } else {
+                            s.commit() catch {};
+                        }
                     }
-                    if (rows.nextError()) |err| {
-                        zent_log.warn("zent migrations: pg advisory lock fetch failed ({s}); continuing without lock", .{@errorName(err)});
-                        break :blk .unavailable;
-                    }
-                    break :blk .busy;
+                    break :blk res;
                 };
                 switch (outcome) {
-                    .acquired => return true,
+                    // An xact lock is automatically released by PostgreSQL on
+                    // COMMIT/ROLLBACK, so return `false` to skip session-level
+                    // `pg_advisory_unlock` (which cannot unlock xact locks and
+                    // would leak/warn on rollback).
+                    .acquired => return !in_tx,
                     .unavailable => return false,
                     .busy => {},
                 }
@@ -871,7 +898,15 @@ fn alterTableAddColumnSQL(
     try buf.print(" {s}", .{columnSQLType(col, dialect)});
 
     // For ALTER ADD COLUMN, avoid NOT NULL without a default to keep SQLite happy.
-    const backfill = col.default_value orelse auditTimestampDefault(col, dialect);
+    // SQLite rejects parenthesized / non-constant expression defaults such as
+    // `DEFAULT (unixepoch())` in `ALTER TABLE ... ADD COLUMN` ("Cannot add a
+    // column with non-constant default"), so audit timestamps fall back to the
+    // constant epoch literal `0` on SQLite ALTER while CREATE TABLE keeps
+    // `DEFAULT (unixepoch())`.
+    const backfill = col.default_value orelse blk: {
+        const audit = auditTimestampDefault(col, dialect) orelse break :blk null;
+        break :blk if (dialect.kind() == .sqlite) "0" else audit;
+    };
 
     if (converge_not_null and col.not_null) {
         // SQLite rejects `ADD COLUMN … NOT NULL` with no DEFAULT outright, and
@@ -1192,7 +1227,10 @@ test "ALTER ADD COLUMN is NOT NULL only when nullability convergence is asked fo
         strict,
     );
 
-    // An audit timestamp column's epoch default is a backfill like any other.
+    // An audit timestamp column's default is a backfill like any other: SQLite
+    // rejects non-constant expression defaults in ALTER TABLE ADD COLUMN, so it
+    // emits the constant epoch `0`, while PostgreSQL/MySQL keep their epoch
+    // expressions.
     const audit = ColumnDef{
         .name = "created_at",
         .sql_type = "INTEGER",
@@ -1202,8 +1240,14 @@ test "ALTER ADD COLUMN is NOT NULL only when nullability convergence is asked fo
     const audit_sql = try alterTableAddColumnSQL(alloc, "t", audit, Dialect.sqlite, true, .mysql);
     defer alloc.free(audit_sql);
     try std.testing.expectEqualStrings(
-        "ALTER TABLE \"t\" ADD COLUMN \"created_at\" BIGINT NOT NULL DEFAULT (unixepoch())",
+        "ALTER TABLE \"t\" ADD COLUMN \"created_at\" BIGINT NOT NULL DEFAULT 0",
         audit_sql,
+    );
+    const audit_pg_sql = try alterTableAddColumnSQL(alloc, "t", audit, Dialect.postgres, true, .mysql);
+    defer alloc.free(audit_pg_sql);
+    try std.testing.expectEqualStrings(
+        "ALTER TABLE \"t\" ADD COLUMN \"created_at\" BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM now())::bigint)",
+        audit_pg_sql,
     );
 
     // An optional column has nothing to converge: no NOT NULL, no backfill.
@@ -1324,12 +1368,33 @@ pub fn freePlannedStatements(allocator: std.mem.Allocator, plan: *std.array_list
 /// `;` or newline the render does not have. Nothing inside the statement is
 /// touched, because a `' '` inside a string literal is data, and collapsing it
 /// would make a changed view look unchanged.
+/// Strip leading `CREATE VIEW [IF NOT EXISTS]` prefix (case-insensitive ASCII)
+/// after outer whitespace/semicolon trimming, leaving the view name and `AS ...`
+/// body untouched. SQLite strips `IF NOT EXISTS` when persisting to
+/// `sqlite_master.sql`, so without normalizing this prefix every unchanged view
+/// would compare unequal to `createViewSQLAlloc`'s output and be dropped +
+/// recreated on every migrate.
+fn stripCreateViewPrefix(s: []const u8) []const u8 {
+    const ws = " \t\r\n";
+    const trimmed = std.mem.trim(u8, s, " \t\r\n;");
+    const cv = "CREATE VIEW";
+    if (trimmed.len < cv.len or !std.ascii.eqlIgnoreCase(trimmed[0..cv.len], cv)) return trimmed;
+    var rest = std.mem.trimStart(u8, trimmed[cv.len..], ws);
+    const ine = "IF NOT EXISTS";
+    if (rest.len >= ine.len and std.ascii.eqlIgnoreCase(rest[0..ine.len], ine)) {
+        const after = rest[ine.len..];
+        if (after.len > 0 and std.mem.indexOfScalar(u8, ws, after[0]) != null) {
+            rest = std.mem.trimStart(u8, after, ws);
+        }
+    }
+    return rest;
+}
+
 fn viewDefinitionMatches(stored: []const u8, rendered: []const u8) bool {
-    const trim = " \t\r\n;";
     return std.mem.eql(
         u8,
-        std.mem.trim(u8, stored, trim),
-        std.mem.trim(u8, rendered, trim),
+        stripCreateViewPrefix(stored),
+        stripCreateViewPrefix(rendered),
     );
 }
 
@@ -1403,7 +1468,17 @@ pub fn planMigrateStatements(
     var created: [infos.len]bool = @splat(false);
     inline for (infos, 0..) |info, i| {
         if (info.is_view) {
-            const version = computeMigrationVersion(info.table_name, "create_view", "");
+            // Non-SQLite dialects use `CREATE OR REPLACE VIEW`, so hashing
+            // `info.view_sql` into the version makes an updated view definition
+            // re-emit and converge automatically. SQLite keeps the empty-detail
+            // version because its `CREATE VIEW IF NOT EXISTS` cannot replace in
+            // place; changes on SQLite go through the `else` branch below
+            // (compare `sqlite_master.sql` -> `DROP VIEW` + `CREATE VIEW`).
+            const version = computeMigrationVersion(
+                info.table_name,
+                "create_view",
+                if (dialect.kind() == .sqlite) "" else (info.view_sql orelse ""),
+            );
             if (!versionContains(applied, version)) {
                 try appendPlanned(allocator, &plan, try createViewSQLAlloc(allocator, info, dialect), version);
             } else {
@@ -1607,15 +1682,19 @@ pub fn planMigrateStatements(
                         // is passed through so that function refuses it *by name*
                         // rather than being skipped silently here.
                         if (dialect.kind() != .sqlite) {
-                            const version = computeMigrationVersion(info.table_name, "alter_type", col.name);
-                            if (!versionContains(applied, version)) {
-                                try appendPlanned(
-                                    allocator,
-                                    &plan,
-                                    try alterColumnTypeSQL(allocator, table.name, col.name, schema_type, dialect),
-                                    version,
-                                );
-                            }
+                            // Live catalog introspection (`!columnTypesAgree`)
+                            // is already the convergence gate; hashing the
+                            // target `schema_type` into the version records the
+                            // transition without blocking subsequent type
+                            // changes on the same column (including reverting
+                            // to an earlier type).
+                            const version = computeMigrationVersion(info.table_name, "alter_type", schema_type);
+                            try appendPlanned(
+                                allocator,
+                                &plan,
+                                try alterColumnTypeSQL(allocator, table.name, col.name, schema_type, dialect),
+                                version,
+                            );
                         }
                     }
                 }
@@ -1737,7 +1816,7 @@ fn planUniqueColumnIndex(
     }
 
     const uniq_def = IndexDef{ .name = idx_name, .columns = &[_][]const u8{col.name}, .unique = true };
-    if (findMySqlTextRestrictionWithServer(table, &.{uniq_def}, dialect, server)) |_| {
+    if (ddl_mod.findMySqlIndexTextRestriction(table, &.{uniq_def}, dialect)) |_| {
         // MySQL cannot index a BLOB/TEXT/JSON key without a key length, and a
         // prefix would change what the UNIQUE index means. The create-table
         // path warns for the same column; skipping keeps the migration alive
@@ -2192,14 +2271,14 @@ fn runPlannedStatement(tx_drv: sql_driver.Driver, sql_text: []const u8) !void {
         };
     };
     // RELEASE SAVEPOINT. Failure leaves the savepoint active so
-    // `defer sp.deinit()` will ROLLBACK TO it — same outcome as before the
-    // warn, but a silent RELEASE failure used to hide a connection that can
-    // no longer clean up.
+    // `defer sp.deinit()` will ROLLBACK TO it — propagate the error so
+    // `applyMigrationPlan` never records an undone DDL as applied.
     sp.commit() catch |err| {
         zent_log.warn(
-            "zent: migration savepoint release failed ({s}); the statement ran, but the savepoint stays open for deinit: {s}",
+            "zent: migration savepoint release failed ({s}); rolling back statement: {s}",
             .{ @errorName(err), sql_text },
         );
+        return err;
     };
 }
 
@@ -2558,8 +2637,34 @@ pub fn migrateFromFilesWithOptions(
     if (opts.dry_run) {
         const files = try readMigrationDir(io, allocator, dir_path);
         defer freeMigrationFiles(allocator, files);
-        std.debug.print("-- Dry-run: would apply {d} migration(s) from {s}\n", .{ files.len, dir_path });
+
+        // Read-only history probe (same pattern as `rollbackFilesWithOptions`)
+        // so dry-run validates checksums of already-applied files and prints
+        // only pending migrations without executing any DDL/DML.
+        const has_history = blk: {
+            var history_cols = getExistingColumns(allocator, driver, "zent_schema_migrations") catch |err| switch (err) {
+                error.UnsupportedDialect => break :blk true,
+                error.InvalidTableName, error.IndexCatalogUnavailable, error.ForeignKeyCatalogUnavailable => unreachable,
+                else => |e| return e,
+            };
+            defer freeExistingColumns(allocator, &history_cols);
+            break :blk history_cols.items.len > 0;
+        };
+        var applied: []AppliedMigration = &.{};
+        if (has_history) {
+            applied = try appliedMigrations(allocator, driver);
+        }
+        defer if (has_history) freeAppliedMigrations(allocator, applied);
+
+        try verifyFileChecksums(applied, files);
+
+        var pending: usize = 0;
         for (files) |f| {
+            if (!versionContains(applied, f.version)) pending += 1;
+        }
+        std.debug.print("-- Dry-run: would apply {d} pending migration(s) from {s}\n", .{ pending, dir_path });
+        for (files) |f| {
+            if (versionContains(applied, f.version)) continue;
             std.debug.print("-- {s} (version {d}, checksum {s})\n", .{ f.name, f.version, f.checksum });
         }
         return;
@@ -8221,4 +8326,165 @@ test "mysqlLockTimeoutSeconds rounds up without overflow" {
     try std.testing.expectEqual(@as(u32, 2), mysqlLockTimeoutSeconds(1001));
     try std.testing.expectEqual(@as(u32, 2), mysqlLockTimeoutSeconds(1500));
     try std.testing.expectEqual(@as(u32, 4_294_968), mysqlLockTimeoutSeconds(std.math.maxInt(u32)));
+}
+
+test "viewDefinitionMatches normalizes SQLite stripped IF NOT EXISTS and avoids re-creating unchanged views" {
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const Schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    try std.testing.expect(viewDefinitionMatches(
+        "CREATE VIEW \"v\" AS SELECT 1 AS one",
+        "CREATE VIEW IF NOT EXISTS \"v\" AS SELECT 1 AS one",
+    ));
+    try std.testing.expect(!viewDefinitionMatches(
+        "CREATE VIEW \"v\" AS SELECT 1 AS one",
+        "CREATE VIEW IF NOT EXISTS \"v\" AS SELECT 2 AS one",
+    ));
+
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    const ViewA = Schema("Pass20View", .{
+        .table_name = "p20_view",
+        .view = true,
+        .view_sql = "SELECT 1 AS one",
+    });
+    const graph_a = comptime buildGraph(&.{ViewA});
+    try migrateSchema(allocator, drv.asDriver(), graph_a.types);
+
+    const applied = try appliedMigrations(allocator, drv.asDriver());
+    defer freeAppliedMigrations(allocator, applied);
+
+    var plan = try planMigrateStatements(allocator, drv.asDriver(), graph_a.types, .{}, applied);
+    defer freePlannedStatements(allocator, &plan);
+    try std.testing.expectEqual(@as(usize, 0), plan.items.len);
+}
+
+test "SQLite ALTER ADD COLUMN for audit timestamp succeeds on non-empty table" {
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const Schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    const V1 = Schema("P20Audit", .{
+        .table_name = "p20_audit",
+        .fields = &.{field_mod.String("name")},
+    });
+    const V2 = Schema("P20Audit", .{
+        .table_name = "p20_audit",
+        .fields = &.{
+            field_mod.String("name"),
+            field_mod.Time("created_at"),
+        },
+    });
+    try migrateSchema(allocator, drv.asDriver(), comptime buildGraph(&.{V1}).types);
+    _ = try drv.exec("INSERT INTO p20_audit (name) VALUES ('alice')", &.{});
+
+    try migrateSchemaWithOptions(allocator, drv.asDriver(), comptime buildGraph(&.{V2}).types, .{
+        .allow_nullability_change = true,
+    });
+
+    var rows = try drv.query("SELECT created_at FROM p20_audit WHERE name = 'alice'", &.{});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 0), row.getInt(0).?);
+}
+
+test "MySQL createIndexSQLForTableAlloc ignores unrelated TEXT column restrictions" {
+    const allocator = std.testing.allocator;
+    const table = TableDef{
+        .name = "articles",
+        .columns = &.{
+            .{ .name = "id", .sql_type = "INTEGER", .logical_type = .int, .primary_key = true },
+            .{ .name = "slug", .sql_type = "TEXT", .logical_type = .string },
+            .{ .name = "body", .sql_type = "TEXT", .logical_type = .text, .default_value = "'hello'" },
+        },
+        .primary_keys = &.{"id"},
+    };
+    const slug_idx = IndexDef{ .name = "idx_articles_slug", .columns = &.{"slug"} };
+    const sql = try createIndexSQLForTableAlloc(allocator, slug_idx, table, Dialect.mysql);
+    defer allocator.free(sql);
+    try std.testing.expect(std.mem.indexOf(u8, sql, "idx_articles_slug") != null);
+
+    const body_idx = IndexDef{ .name = "idx_articles_body", .columns = &.{"body"} };
+    try std.testing.expectError(
+        error.MySQLTextColumnCannotBeIndexed,
+        createIndexSQLForTableAlloc(allocator, body_idx, table, Dialect.mysql),
+    );
+}
+
+test "tableFromTypeInfoCrossRef emits FK for unidirectional To O2M and O2O edges after buildGraph" {
+    const Schema = @import("./core/schema.zig").Schema;
+    const edge_mod = @import("./core/edge.zig");
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const Car = Schema("P20Car", .{
+        .fields = &.{field_mod.String("model")},
+    });
+    const Profile = Schema("P20Profile", .{
+        .fields = &.{field_mod.String("bio")},
+    });
+    const User = Schema("P20User", .{
+        .fields = &.{field_mod.String("name")},
+        .edges = &.{
+            edge_mod.To("cars", Car),
+            edge_mod.To("profile", Profile).Unique(),
+        },
+    });
+    const g = comptime buildGraph(&.{ User, Car, Profile });
+    const car_table = comptime tableFromTypeInfoCrossRef(g.types[1], g.types);
+    try std.testing.expectEqual(@as(usize, 1), car_table.foreign_keys.len);
+    try std.testing.expectEqualStrings("p20_user_id", car_table.foreign_keys[0].columns[0]);
+    try std.testing.expectEqualStrings("p20_user", car_table.foreign_keys[0].ref_table);
+
+    const profile_table = comptime tableFromTypeInfoCrossRef(g.types[2], g.types);
+    try std.testing.expectEqual(@as(usize, 1), profile_table.foreign_keys.len);
+    try std.testing.expectEqualStrings("p20_user_id", profile_table.foreign_keys[0].columns[0]);
+    var found_unique_fk = false;
+    for (profile_table.columns) |c| {
+        if (std.mem.eql(u8, c.name, "p20_user_id")) {
+            found_unique_fk = c.unique;
+        }
+    }
+    try std.testing.expect(found_unique_fk);
+}
+
+test "migrateFromFilesWithOptions dry_run validates checksums of applied migrations" {
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(dir_path);
+
+    const up_path = try allocator.print("{s}/0001_init.up.sql", .{dir_path});
+    defer allocator.free(up_path);
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = up_path,
+        .data = "CREATE TABLE dry_chk_items (id INTEGER PRIMARY KEY);",
+    });
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    // Dry-run on fresh DB without history table succeeds.
+    try migrateFromFilesWithOptions(std.testing.io, allocator, drv.asDriver(), dir_path, .{ .dry_run = true });
+    try migrateFromFiles(std.testing.io, allocator, drv.asDriver(), dir_path);
+
+    // Mutate already-applied file: dry-run must catch ChecksumMismatch.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = up_path,
+        .data = "CREATE TABLE dry_chk_items (id INTEGER PRIMARY KEY, extra TEXT);",
+    });
+    try std.testing.expectError(
+        error.MigrationChecksumMismatch,
+        migrateFromFilesWithOptions(std.testing.io, allocator, drv.asDriver(), dir_path, .{ .dry_run = true }),
+    );
 }

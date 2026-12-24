@@ -62,6 +62,34 @@ pub fn findMySqlTextRestriction(table: TableDef, indexes: []const IndexDef, dial
     return findMySqlTextRestrictionWithServer(table, indexes, dialect, .mysql);
 }
 
+/// Check only the columns referenced by `indexes` against MySQL's BLOB/TEXT/JSON
+/// index-key restriction (errno 1170), without inspecting unrelated columns of
+/// `table` for defaults/unique/PK. Used by index-only DDL paths so an unrelated
+/// TEXT column on the same table never rejects a valid index on a VARCHAR column.
+pub fn findMySqlIndexTextRestriction(
+    table: TableDef,
+    indexes: []const IndexDef,
+    dialect: Dialect,
+) ?MySqlTextRestriction {
+    if (dialect.kind() != .mysql) return null;
+    for (indexes) |idx| {
+        for (idx.columns) |index_column| {
+            const col = columnDefByName(table, index_column) orelse continue;
+            const sql_type = columnSQLType(col, dialect);
+            if (isMySqlBlobTextJsonType(sql_type)) {
+                return .{
+                    .table = table.name,
+                    .column = index_column,
+                    .sql_type = sql_type,
+                    .kind = .index,
+                    .index_name = idx.name,
+                };
+            }
+        }
+    }
+    return null;
+}
+
 /// `findMySqlTextRestriction`, told which server the statement is for.
 ///
 /// `server` is consulted for exactly one kind: `.default_value`. MariaDB has
@@ -92,22 +120,7 @@ pub fn findMySqlTextRestrictionWithServer(
         return .{ .table = table.name, .column = col.name, .sql_type = sql_type, .kind = kind };
     }
 
-    for (indexes) |idx| {
-        for (idx.columns) |index_column| {
-            const col = columnDefByName(table, index_column) orelse continue;
-            const sql_type = columnSQLType(col, dialect);
-            if (isMySqlBlobTextJsonType(sql_type)) {
-                return .{
-                    .table = table.name,
-                    .column = index_column,
-                    .sql_type = sql_type,
-                    .kind = .index,
-                    .index_name = idx.name,
-                };
-            }
-        }
-    }
-    return null;
+    return findMySqlIndexTextRestriction(table, indexes, dialect);
 }
 
 /// Identify the server behind a `.mysql`-kind connection from
@@ -748,7 +761,8 @@ pub fn createIndexSQLForTableAllocWithServer(
     dialect: Dialect,
     server: MySqlServer,
 ) ![]const u8 {
-    if (findMySqlTextRestrictionWithServer(table, &.{index}, dialect, server)) |restriction| {
+    _ = server;
+    if (findMySqlIndexTextRestriction(table, &.{index}, dialect)) |restriction| {
         return reportMySqlTextRestriction(restriction);
     }
     return createIndexSQLAlloc(allocator, index, table.name, dialect);
@@ -1049,10 +1063,12 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                     }
                     if (has_from_inverse) continue;
 
-                    if (e.relation == .o2m) {
-                        // O2M: "one User has many Cars" → Car table gets FK column
-                        const fk_col_name = e.field_name orelse toSnakeCase(other_info.name) ++ "_id";
-                        // Check if this column already exists
+                    if (e.relation == .o2m or e.relation == .o2o) {
+                        // O2M/O2O: "one User has many Cars / one Profile" → child table gets FK column.
+                        // Resolve through `columnName` so an explicit StorageKey on the target's FK field
+                        // matches the physical column, and emit the FK constraint even when `addEdgeFields`
+                        // has already injected the column into `info.fields`.
+                        const fk_col_name = columnName(info, e.field_name orelse (toSnakeCase(other_info.name) ++ "_id"));
                         var exists = false;
                         for (columns) |c| {
                             if (std.mem.eql(u8, c.name, fk_col_name)) {
@@ -1065,10 +1081,22 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                                 .name = fk_col_name,
                                 .sql_type = "INTEGER",
                                 .not_null = true,
-                                .unique = false,
+                                .unique = e.relation == .o2o or e.unique,
                             };
                             columns = columns ++ &[_]ColumnDef{col};
+                        }
 
+                        var fk_exists = false;
+                        for (foreign_keys) |existing_fk| {
+                            if (existing_fk.columns.len == 1 and
+                                std.mem.eql(u8, existing_fk.columns[0], fk_col_name) and
+                                std.mem.eql(u8, existing_fk.ref_table, other_info.table_name))
+                            {
+                                fk_exists = true;
+                                break;
+                            }
+                        }
+                        if (!fk_exists) {
                             const fk = ForeignKeyDef{
                                 .columns = &[_][]const u8{fk_col_name},
                                 .ref_table = other_info.table_name,

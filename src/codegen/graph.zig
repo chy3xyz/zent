@@ -579,7 +579,7 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
             }
             if (has_from_inverse) continue;
 
-            if (e.relation == .o2m) {
+            if (e.relation == .o2m or e.relation == .o2o) {
                 const fk_col_name = e.field_name orelse toSnakeCase(other_info.name) ++ "_id";
                 var exists = false;
                 for (fields) |f| {
@@ -597,7 +597,7 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
                         .sql_type = "INTEGER",
                         .optional = false,
                         .nillable = false,
-                        .unique = false,
+                        .unique = e.relation == .o2o or e.unique,
                         .immutable = false,
                         .default = .none,
                         .validators = &.{},
