@@ -189,6 +189,7 @@ pub fn vectorTextAlloc(allocator: std.mem.Allocator, v: anytype, dims: usize) er
             // call.
             if (ptr.size == .slice and ptr.child == f32) {
                 if (v.len != dims) return error.ValidationFailed;
+                for (v) |elem| if (!std.math.isFinite(elem)) return error.ValidationFailed;
                 return try field_mod.encodeVector(allocator, v);
             }
             if (ptr.size == .one) {
@@ -196,6 +197,7 @@ pub fn vectorTextAlloc(allocator: std.mem.Allocator, v: anytype, dims: usize) er
                     if (@typeInfo(ptr.child).array.child == f32) {
                         const values: []const f32 = v;
                         if (values.len != dims) return error.ValidationFailed;
+                        for (values) |elem| if (!std.math.isFinite(elem)) return error.ValidationFailed;
                         return try field_mod.encodeVector(allocator, values);
                     }
                 }

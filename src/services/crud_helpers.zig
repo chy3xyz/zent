@@ -124,7 +124,7 @@ pub fn update(accessor: anytype, values: anytype, predicates: anytype) !usize {
     }
     _ = try upd.Where(predicates);
     const affected = try upd.Save();
-    if (affected == 0) {
+    if (affected == 0 and accessor.driver.dialect().kind() == .mysql) {
         // Distinguish "predicate matched nothing" from "matched but nothing
         // changed", which only MySQL's changed-rows count cannot tell apart.
         const matched = try count(accessor, predicates);
@@ -480,12 +480,10 @@ fn getInfos(comptime T: type) []const graph_mod.TypeInfo {
 fn RootClientType(comptime T: type) type {
     if (@typeInfo(T) == .pointer) {
         const Child = @typeInfo(T).pointer.child;
-        if (@hasField(Child, "client")) {
-            return @TypeOf(@as(Child, undefined).client);
-        }
+        return RootClientType(Child);
     }
     if (@hasField(T, "client")) {
-        return @TypeOf(@as(T, undefined).client);
+        return @FieldType(T, "client");
     }
     if (!@hasDecl(T, "entity_info") and @hasField(T, "driver") and @hasField(T, "allocator")) {
         return T;
@@ -499,10 +497,7 @@ fn RootClientType(comptime T: type) type {
 fn getRootClient(client_or_accessor: anytype) RootClientType(@TypeOf(client_or_accessor)) {
     const T = @TypeOf(client_or_accessor);
     if (@typeInfo(T) == .pointer) {
-        const Child = @typeInfo(T).pointer.child;
-        if (@hasField(Child, "client")) {
-            return client_or_accessor.client;
-        }
+        return getRootClient(client_or_accessor.*);
     }
     if (@hasField(T, "client")) {
         return client_or_accessor.client;
@@ -562,7 +557,7 @@ pub fn withTx(
     client_or_accessor: anytype,
     tx_fn: anytype,
 ) anyerror!void {
-    const infos = comptime getInfos(@TypeOf(client_or_accessor));
+    const infos = comptime getInfos(RootClientType(@TypeOf(client_or_accessor)));
     const root_client = getRootClient(client_or_accessor);
 
     var tx = try client_mod.beginTx(infos, root_client);
@@ -626,7 +621,7 @@ pub fn increment(
     _ = try upd.setExprArgs(field_name, expr, &.{.{ .int = delta }});
     _ = try upd.Where(predicates);
     const affected = try upd.Save();
-    if (affected == 0) {
+    if (affected == 0 and accessor.driver.dialect().kind() == .mysql) {
         // `SET col = col + 0` changes nothing, so MySQL counts 0 while SQLite
         // and PostgreSQL count the matched row. Report what `update` reports.
         const matched = try count(accessor, predicates);
@@ -947,6 +942,8 @@ pub fn get(accessor: anytype, id_val: i64) !@typeInfo(FirstResult(@TypeOf(access
 /// Query entities matching a list of integer IDs.
 /// Returns owned Managed list of entities — caller frees with `deinitRows`.
 pub fn findByIds(accessor: anytype, allocator: std.mem.Allocator, ids: []const i64) !@typeInfo(AllResult(@TypeOf(accessor))).error_union.payload {
+    const ResultList = @typeInfo(AllResult(@TypeOf(accessor))).error_union.payload;
+    if (ids.len == 0) return ResultList.init(accessor.allocator);
     const val_buf = try allocator.alloc(Value, ids.len);
     defer allocator.free(val_buf);
     for (ids, 0..) |id, i| {
@@ -1012,17 +1009,18 @@ pub fn updateWithVersion(
     comptime version_field: []const u8,
     expected_version: i64,
 ) !usize {
-    if (!isValidField(@TypeOf(accessor).entity_info, version_field)) {
+    if (comptime !isValidField(@TypeOf(accessor).entity_info, version_field)) {
         return error.InvalidVersionColumn;
     }
     var upd = accessor.Update();
     defer upd.deinit();
 
+    const col = comptime graph_mod.columnName(@TypeOf(accessor).entity_info, version_field);
     inline for (@typeInfo(@TypeOf(values)).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, version_field) or std.mem.eql(u8, name, col)) continue;
         _ = try upd.setFieldValue(name, @field(values, name));
     }
 
-    const col = comptime graph_mod.columnName(@TypeOf(accessor).entity_info, version_field);
     const expr = try quotedAddExprAlloc(accessor.allocator, accessor.driver.dialect(), col);
     defer accessor.allocator.free(expr);
     _ = try upd.setExprArgs(version_field, expr, &.{.{ .int = 1 }});
@@ -2692,4 +2690,29 @@ test "crud_helpers: increment and updateWithVersion quote SQL reserved-word colu
     defer deinitEntity(infos, info, &fetched, allocator);
     try std.testing.expectEqual(@as(i64, 20), fetched.order);
     try std.testing.expectEqual(@as(i64, 2), fetched.check);
+
+    // Passing `version_field` inside `values` must not emit a duplicate SET,
+    // and an invalid `version_field` returns `error.InvalidVersionColumn`
+    // rather than failing to compile.
+    try std.testing.expectEqual(@as(usize, 1), try updateWithVersion(client.reserved_item, .{ .order = 25, .check = 2 }, .{id_pred}, "check", 2));
+    try std.testing.expectError(error.InvalidVersionColumn, updateWithVersion(client.reserved_item, .{ .order = 30 }, .{id_pred}, "no_such_col", 1));
+
+    // Empty `findByIds` short-circuits to an empty list rather than `EmptyInValues`.
+    var empty = try findByIds(client.reserved_item, allocator, &.{});
+    defer client.reserved_item.deinitRows(&empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+
+    // `withTx` accepts wrapper structs carrying `.client` (like StoreEnv/PooledEnv)
+    // and pointers to them.
+    const Wrapper = struct { client: @TypeOf(client) };
+    var wrap = Wrapper{ .client = client };
+    var ran = false;
+    const Cb = struct {
+        ran: *bool,
+        pub fn exec(self: @This(), _: anytype) !void {
+            self.ran.* = true;
+        }
+    };
+    try withTx(&wrap, Cb{ .ran = &ran });
+    try std.testing.expect(ran);
 }

@@ -254,7 +254,6 @@ pub fn PoolSet(comptime D: type) type {
             if (n >= self.options.circuit_failures) {
                 const until = nowMonoMs() +| @as(i64, @intCast(self.options.circuit_cooldown_ms));
                 _ = self.unhealthy_until_ms[index].rmw(.Max, until, .release);
-                _ = self.shard_unhealthy_total.fetchAdd(1, .monotonic);
             }
         }
 
@@ -675,4 +674,7 @@ test "PoolSet.noteShardFailure saturates at maxInt(u32) without overflow" {
     set.noteShardFailure(0);
     try testing.expectEqual(std.math.maxInt(u32), set.fail_counts[0].load(.monotonic));
     try testing.expect(set.isShardUnhealthy(0));
+    // `shard_unhealthy_total` counts routed requests hitting an open circuit,
+    // not `noteShardFailure` probes.
+    try testing.expectEqual(@as(u64, 0), set.shard_unhealthy_total.load(.monotonic));
 }

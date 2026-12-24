@@ -685,7 +685,10 @@ pub fn vectorElementCount(text: []const u8) ?usize {
     while (it.next()) |raw| {
         const token = std.mem.trim(u8, raw, " \t\r\n");
         if (token.len == 0) return null;
-        _ = std.fmt.parseFloat(f32, token) catch return null;
+        const v = std.fmt.parseFloat(f32, token) catch return null;
+        // pgvector's `vector_in` rejects NaN and +/-Infinity; reject non-finite
+        // values (including decimal literals that overflow f32 to inf) here too.
+        if (!std.math.isFinite(v)) return null;
         count += 1;
     }
     return count;
@@ -713,7 +716,9 @@ pub fn parseVectorAlloc(allocator: std.mem.Allocator, text: []const u8, expected
     var it = std.mem.splitScalar(u8, inner, ',');
     var i: usize = 0;
     while (it.next()) |raw| : (i += 1) {
-        out[i] = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t\r\n")) catch return error.TypeMismatch;
+        const v = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t\r\n")) catch return error.TypeMismatch;
+        if (!std.math.isFinite(v)) return error.TypeMismatch;
+        out[i] = v;
     }
     return out;
 }
@@ -1089,4 +1094,13 @@ test "Vector: encodeVector renders the shortest f32 that round-trips" {
     const back = try parseVectorAlloc(a, text, 1);
     defer a.free(back);
     try std.testing.expectEqual(@as(f32, 0.1), back[0]);
+}
+
+test "Vector: vectorElementCount and parseVectorAlloc reject NaN, Inf, and f32 overflow" {
+    const a = std.testing.allocator;
+    const bad = [_][]const u8{ "[nan]", "[inf]", "[-inf]", "[1, NaN]", "[1e40]" };
+    for (bad) |case| {
+        try std.testing.expectEqual(@as(?usize, null), vectorElementCount(case));
+        try std.testing.expectError(error.TypeMismatch, parseVectorAlloc(a, case, null));
+    }
 }

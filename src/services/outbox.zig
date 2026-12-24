@@ -39,7 +39,9 @@ pub const OutboxMessage = Schema("OutboxMessage", .{
         field.String("aggregate_type"),
         field.Int("aggregate_id"),
         field.String("event_type"),
-        field.String("payload"),
+        // Unbounded TEXT (not VARCHAR(255) on MySQL) so JSON event payloads
+        // longer than 255 bytes are never truncated or rejected on MySQL.
+        field.Text("payload"),
         field.String("status"),
         field.Int("attempts"),
         field.Time("created_at"),
