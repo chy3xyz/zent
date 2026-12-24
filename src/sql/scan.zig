@@ -50,7 +50,7 @@ pub fn scanRowWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row
     @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
-        .int, .float, .bool, .pointer, .optional, .@"enum" => {
+        .int, .float, .bool, .pointer, .optional, .@"enum", .@"union" => {
             try requireColumns(row, 0, 1);
             return try scanColumn(T, allocator, row, 0, json_arena);
         },
@@ -219,10 +219,20 @@ pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, r
         },
         else => {
             try requireColumns(row, 0, 1);
-            if (row.isNull(0)) return std.mem.zeroes(T);
-            return scanRowWithArena(T, allocator, row, json_arena);
+            if (row.isNull(0)) return zeroScalar(T);
+            return scanColumn(T, allocator, row, 0, json_arena) catch |err|
+                if (err == error.TypeMismatch) zeroScalar(T) else return err;
         },
     }
+}
+
+/// Zero/empty fallback for a lenient scalar scan (`NULL` or `TypeMismatch`).
+/// `std.mem.zeroes` forbids `std.json.Value` and non-optional slices need an
+/// explicit empty slice rather than a zeroed pointer.
+fn zeroScalar(comptime T: type) T {
+    if (comptime T == std.json.Value) return .null;
+    if (comptime @typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .slice) return &.{};
+    return std.mem.zeroes(T);
 }
 
 /// Number of result-set columns a positional scan of `T` consumes: the struct
@@ -297,12 +307,26 @@ inline fn requireColumns(row: Row, index: usize, need: usize) error{ColumnCountM
 /// agree on which fields are owned, and on `field.Vector`'s `[]const f32` they
 /// did not: `freeDtoValue` would have released a caller's literal while
 /// `ownDefault` had handed it back unchanged.
+/// True for slice types that `scanColumn` allocates directly on the backing
+/// `allocator` (`[]const u8`/`[]u8` strings/bytes and `[]const f32`/`[]f32`
+/// vectors). Every other slice type (`[]const i64`, `[]const []const u8`, ...)
+/// is a slice-typed `field.JSON` parsed into `json_arena` via
+/// `std.json.parseFromSliceLeaky`, so `freeDtoValue` must NOT pass it to
+/// `allocator.free` (which would invalid-free arena memory on scan error or
+/// `freeDto`), and `ownDefault` stays symmetric with `freeDtoValue`.
+fn isAllocatorOwnedSlice(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.size == .slice and (ptr.child == u8 or ptr.child == f32),
+        else => false,
+    };
+}
+
 fn ownDefault(comptime T: type, allocator: std.mem.Allocator, value: T) error{OutOfMemory}!T {
     @setEvalBranchQuota(budget.flat);
     switch (@typeInfo(T)) {
         .pointer => |ptr| {
-            if (ptr.size == .slice and value.len > 0) {
-                return try allocator.dupe(ptr.child, value);
+            if (comptime isAllocatorOwnedSlice(T)) {
+                if (value.len > 0) return try allocator.dupe(ptr.child, value);
             }
         },
         .optional => |opt| {
@@ -598,7 +622,7 @@ fn scanRowInner(comptime T: type, allocator: std.mem.Allocator, row: Row, compti
     @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
-        .int, .float, .bool, .pointer, .optional, .@"enum" => {
+        .int, .float, .bool, .pointer, .optional, .@"enum", .@"union" => {
             try requireColumns(row, offset, 1);
             return try scanColumn(T, allocator, row, offset, json_arena);
         },
@@ -850,8 +874,10 @@ fn queryAllImpl(
         for (list.items) |*item| freeDto(T, allocator, item);
         list.deinit();
     }
+    var plan: ?NamedColumnPlan(T) = null;
     while (rows.next()) |row| {
-        const item = if (lenient) try scanRowNamedLenient(T, allocator, row) else try scanRowNamed(T, allocator, row);
+        if (plan == null) plan = resolveNamedColumns(T, row, &.{});
+        const item = try scanRowWithPlan(T, allocator, row, &plan.?, null, lenient, false);
         // Ownership passes to `list` on the next line: if the append itself
         // fails, the item is still this frame's to release — the caller gets an
         // error, not a short page. The same shape as the entity readers in
@@ -914,24 +940,21 @@ pub fn freeDto(comptime T: type, allocator: std.mem.Allocator, dto: *const T) vo
     @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |field_name, field_type| {
+        if (comptime isSyntheticField(field_name)) continue;
         freeDtoValue(field_type, allocator, @field(dto, field_name));
     }
 }
 
 fn freeDtoValue(comptime T: type, allocator: std.mem.Allocator, value: T) void {
     switch (@typeInfo(T)) {
-        .pointer => |ptr| {
-            // Length-guarded so a default that never allocated ("" from
-            // `zeroInit`) is harmless to release; a *non-empty* default is
-            // the scanner's responsibility to hand back owned memory (see
-            // `ownDefault`).
-            //
-            // Every slice child, not just `u8`: `field.Vector` is a
-            // `[]const f32` and `scanVectorColumn` hands it back owned, so a
-            // `u8`-only free here leaked one allocation per vector field per
-            // scanned row. The guard is unchanged, and a zero-length slice
-            // frees as a no-op either way.
-            if (ptr.size == .slice and value.len > 0) allocator.free(value);
+        .pointer => {
+            // Only string/bytes (`[]u8`) and vector (`[]f32`) slices are owned
+            // by the backing `allocator`. Slice-typed JSON fields (e.g.
+            // `[]const i64`, `[]const []const u8`) are parsed into `json_arena`
+            // and must never be handed to `allocator.free`.
+            if (comptime isAllocatorOwnedSlice(T)) {
+                if (value.len > 0) allocator.free(value);
+            }
         },
         .optional => |opt| {
             if (value) |v| freeDtoValue(opt.child, allocator, v);
@@ -1948,4 +1971,90 @@ test "scan: scalar bounds/offset/bool, no-alloc bounds, narrow int overflow, and
     };
     const bad_enum_row = Row{ .ptr = @ptrCast(@constCast(&bad_enum_data)), .vtable = &mock_vtable };
     try std.testing.expectError(error.TypeMismatch, scanRow(Status, allocator, bad_enum_row));
+}
+
+test "scanRowWithArena error after slice-typed JSON field does not invalid-free arena memory" {
+    const allocator = std.testing.allocator;
+    const EntityWithJsonSlice = struct {
+        label: []const u8,
+        ids: []const i64,
+        tags: []const []const u8,
+        count: i64,
+        json_arena: ?*std.heap.ArenaAllocator,
+    };
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Columns 0..2 succeed (`label` on `allocator`, `ids` & `tags` on `arena`);
+    // column 3 (`count`) fails with TypeMismatch. `errdefer freeScannedFields`
+    // must free `label` on `allocator` and leave `ids`/`tags` for `arena.deinit()`.
+    const data = MockRowData{
+        .ints = &.{ null, null, null, null },
+        .floats = &.{ null, null, null, null },
+        .texts = &.{ "hello", "[1,2,3]", "[\"a\",\"b\"]", "not-an-int" },
+        .bools = &.{ null, null, null, null },
+        .nulls = &.{ false, false, false, false },
+    };
+    const row = Row{ .ptr = @ptrCast(@constCast(&data)), .vtable = &mock_vtable };
+    try std.testing.expectError(
+        error.TypeMismatch,
+        scanRowWithArena(EntityWithJsonSlice, allocator, row, &arena),
+    );
+
+    // Also pin freeDto on a DTO carrying an arena-owned JSON slice.
+    const ok_data = MockRowData{
+        .ints = &.{ null, null, null, 42 },
+        .floats = &.{ null, null, null, null },
+        .texts = &.{ "ok", "[7,8]", "[\"x\"]", null },
+        .bools = &.{ null, null, null, null },
+        .nulls = &.{ false, false, false, false },
+    };
+    const ok_row = Row{ .ptr = @ptrCast(@constCast(&ok_data)), .vtable = &mock_vtable };
+    const dto = try scanRowWithArena(EntityWithJsonSlice, allocator, ok_row, &arena);
+    defer freeDto(EntityWithJsonSlice, allocator, &dto);
+    try std.testing.expectEqualStrings("ok", dto.label);
+    try std.testing.expectEqualSlices(i64, &.{ 7, 8 }, dto.ids);
+    try std.testing.expectEqual(@as(i64, 42), dto.count);
+}
+
+test "scanRowLenient scalars fall back to zero on NULL and TypeMismatch, including std.json.Value" {
+    const allocator = std.testing.allocator;
+
+    const mismatch_data = MockRowData{
+        .ints = &.{null},
+        .floats = &.{null},
+        .texts = &.{"not-a-number-or-json"},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const mismatch_row = Row{ .ptr = @ptrCast(@constCast(&mismatch_data)), .vtable = &mock_vtable };
+    try std.testing.expectEqual(@as(i64, 0), try scanRowLenient(i64, allocator, mismatch_row));
+
+    const null_data = MockRowData{
+        .ints = &.{null},
+        .floats = &.{null},
+        .texts = &.{null},
+        .bools = &.{null},
+        .nulls = &.{true},
+    };
+    const null_row = Row{ .ptr = @ptrCast(@constCast(&null_data)), .vtable = &mock_vtable };
+    const empty_str = try scanRowLenient([]const u8, allocator, null_row);
+    try std.testing.expectEqualStrings("", empty_str);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(std.json.Value.null, try scanRowLenientWithArena(std.json.Value, allocator, null_row, &arena));
+    try std.testing.expectEqual(std.json.Value.null, try scanRowLenientWithArena(std.json.Value, allocator, mismatch_row, &arena));
+
+    const json_data = MockRowData{
+        .ints = &.{null},
+        .floats = &.{null},
+        .texts = &.{"{\"k\":1}"},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const json_row = Row{ .ptr = @ptrCast(@constCast(&json_data)), .vtable = &mock_vtable };
+    const val = try scanRowWithArena(std.json.Value, allocator, json_row, &arena);
+    try std.testing.expectEqual(@as(i64, 1), val.object.get("k").?.integer);
 }

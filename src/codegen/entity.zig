@@ -514,14 +514,16 @@ pub fn toMaskedJson(
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try buf.append(allocator, '{');
-    inline for (info.fields, 0..) |f, i| {
+    var emitted = false;
+    inline for (info.fields) |f| {
         // json_arena is an injected bookkeeping field (entity struct only),
         // never business data — skip it defensively in case TypeInfo ever
         // carries injected fields (serializing it would walk into
         // std.mem.Allocator's fn-pointer vtable, rejected as comptime-only
         // by newer zig dev). Must be skipped before the comma logic.
         if (comptime std.mem.eql(u8, f.name, "json_arena")) continue;
-        if (i > 0) try buf.appendSlice(allocator, ",");
+        if (emitted) try buf.append(allocator, ',');
+        emitted = true;
         try buf.appendSlice(allocator, "\"");
         try buf.appendSlice(allocator, f.name);
         try buf.appendSlice(allocator, "\":");
