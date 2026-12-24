@@ -530,6 +530,10 @@ pub const Predicate = union(enum) {
                 try b.arg(p.threshold);
             },
             .in => |p| {
+                if (p.values.len == 0) {
+                    try b.writeString("1 = 0");
+                    return;
+                }
                 try b.qualifiedIdent(p.column);
                 try b.writeString(" IN ");
                 try b.writeByte('(');
@@ -540,6 +544,10 @@ pub const Predicate = union(enum) {
                 try b.writeByte(')');
             },
             .not_in => |p| {
+                if (p.values.len == 0) {
+                    try b.writeString("1 = 1");
+                    return;
+                }
                 try b.qualifiedIdent(p.column);
                 try b.writeString(" NOT IN ");
                 try b.writeByte('(');
@@ -549,9 +557,23 @@ pub const Predicate = union(enum) {
                 }
                 try b.writeByte(')');
             },
+            // Parenthesised when split into >1 chunk: WHERE clauses are joined
+            // with `AND`, which binds tighter than `OR`. Without outer parens,
+            // `col IN (c1) OR col IN (c2) AND tenant_id = ?` binds `AND` only to
+            // the final chunk, bypassing tenant/privacy/soft-delete predicates
+            // for every earlier chunk.
             .or_in => |p| {
+                if (p.chunks.len == 0) {
+                    try b.writeString("1 = 0");
+                    return;
+                }
+                if (p.chunks.len > 1) try b.writeByte('(');
                 for (p.chunks, 0..) |chunk, ci| {
                     if (ci > 0) try b.writeString(" OR ");
+                    if (chunk.len == 0) {
+                        try b.writeString("1 = 0");
+                        continue;
+                    }
                     try b.qualifiedIdent(p.column);
                     try b.writeString(" IN (");
                     for (chunk, 0..) |v, i| {
@@ -560,6 +582,7 @@ pub const Predicate = union(enum) {
                     }
                     try b.writeByte(')');
                 }
+                if (p.chunks.len > 1) try b.writeByte(')');
             },
             .eq_fold => |p| {
                 try b.writeString("LOWER(");
@@ -3601,5 +3624,46 @@ test "MySQL like_escaped doubles backslashes and escapes quote escape char" {
             "\"name\" LIKE '%\\\\''%' ESCAPE '\\'",
             b.query().sql,
         );
+    }
+}
+
+test "OrIn parenthesizes multi-chunk OR chains and empty In/NotIn/OrIn emit valid SQL" {
+    const allocator = std.testing.allocator;
+
+    // 1. Multi-chunk OrIn combined with AND tenant_id = ? MUST wrap the OR
+    //    chunks in parens so earlier chunks cannot bypass tenant scoping.
+    var s = try Select(allocator, Dialect.sqlite, &.{.{ .table = null, .name = "id" }});
+    defer s.deinit();
+    _ = s.from(Table("orders"));
+    const c1 = [_]Value{ .{ .int = 1 }, .{ .int = 2 } };
+    const c2 = [_]Value{ .{ .int = 3 }, .{ .int = 4 } };
+    const chunks = [_][]const Value{ &c1, &c2 };
+    _ = try s.where(OrIn("id", &chunks));
+    _ = try s.where(EQ("tenant_id", .{ .int = 99 }));
+    const q = try s.query();
+    try std.testing.expectEqualStrings(
+        "SELECT \"id\" FROM \"orders\" WHERE (\"id\" IN (?, ?) OR \"id\" IN (?, ?)) AND \"tenant_id\" = ?",
+        q.sql,
+    );
+    try std.testing.expectEqual(@as(usize, 5), q.args.len);
+
+    // 2. Empty In / NotIn / OrIn emit valid portable boolean constants (never `IN ()`).
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        try In("id", &.{}).appendTo(&b);
+        try std.testing.expectEqualStrings("1 = 0", b.query().sql);
+    }
+    {
+        var b = Builder.init(allocator, Dialect.mysql);
+        defer b.deinit();
+        try NotIn("id", &.{}).appendTo(&b);
+        try std.testing.expectEqualStrings("1 = 1", b.query().sql);
+    }
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        try OrIn("id", &.{}).appendTo(&b);
+        try std.testing.expectEqualStrings("1 = 0", b.query().sql);
     }
 }

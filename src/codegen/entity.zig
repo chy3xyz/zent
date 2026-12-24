@@ -267,15 +267,18 @@ fn FreeField(comptime FieldType: type, field_ptr: *FieldType, allocator: std.mem
                 // leaf cases the `== u8` test was standing in for.
                 if (comptime isOwningField(p.child)) {
                     for (field_ptr.*) |item| {
-                        FreeField(p.child, &item, allocator);
+                        var elem = item;
+                        FreeField(p.child, &elem, allocator);
                     }
                 }
-                allocator.free(field_ptr.*);
+                if (field_ptr.*.len > 0) allocator.free(field_ptr.*);
+                field_ptr.* = emptyOwnedValue(FieldType);
             }
         },
         .optional => |opt| {
             if (field_ptr.*) |*p| {
                 FreeField(opt.child, p, allocator);
+                field_ptr.* = null;
             }
         },
         else => {},
@@ -394,6 +397,10 @@ pub fn deinitEntity(comptime infos: []const TypeInfo, comptime info: TypeInfo, s
     }
 
     inline for (info.fields) |f| {
+        // `.json` payloads (including slice-typed JSON like `field.JSON("tags", []const u8)`)
+        // live in `json_arena` and were already released above — never free them
+        // a second time through the entity allocator.
+        if (f.field_type == .json) continue;
         if (!comptime isOwningField(f.zig_type)) continue;
         const field_type = if (f.optional) ?f.zig_type else f.zig_type;
         const fp: *field_type = &@field(self, f.name);
@@ -417,6 +424,7 @@ fn deinitEntityEdges(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
         if (edges_ptr.*) |arr| {
             for (arr) |*item| deinitEagerTarget(infos, target_info, item, allocator);
             allocator.free(arr);
+            edges_ptr.* = null;
         }
     }
 }
@@ -442,6 +450,7 @@ pub fn deinitEagerTarget(comptime infos: []const TypeInfo, comptime info: TypeIn
         }
     }
     inline for (info.fields) |tf| {
+        if (tf.field_type == .json) continue;
         if (!comptime isOwningField(tf.zig_type)) continue;
         const field_type = if (tf.optional) ?tf.zig_type else tf.zig_type;
         const fp: *field_type = &@field(self, tf.name);
@@ -1294,4 +1303,42 @@ test "fromSchema annotations default to empty" {
 
     const info = comptime fromSchema(Pet);
     try std.testing.expectEqual(@as(usize, 0), info.annotations.len);
+}
+
+test "deinitEntity skips arena-owned slice-typed JSON fields and is idempotent" {
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+
+    const Doc = schema("JsonSliceDoc", .{
+        .fields = &.{
+            field.String("title"),
+            field.JSON("tags", []const []const u8),
+        },
+    });
+    const info = comptime fromSchema(Doc);
+    const infos = &[_]TypeInfo{info};
+    const allocator = std.testing.allocator;
+
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    const parsed = try std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena.allocator(),
+        "[\"alpha\",\"beta\"]",
+        .{ .allocate = .alloc_always },
+    );
+
+    var e: Entity(infos, info) = .{
+        .id = 1,
+        .title = try allocator.dupe(u8, "hello"),
+        .tags = parsed,
+        .json_arena = arena,
+    };
+
+    // Previously deinitEntity freed `json_arena` AND then called FreeField on
+    // `e.tags` with `allocator`, causing a double-free / invalid-free crash.
+    deinitEntity(infos, info, &e, allocator);
+    // Second call must be a safe no-op.
+    deinitEntity(infos, info, &e, allocator);
 }

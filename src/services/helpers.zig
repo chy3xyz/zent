@@ -7,6 +7,7 @@ const std = @import("std");
 const codegen = @import("../codegen/client.zig");
 const sql_pool = @import("../sql/pool.zig");
 const sql_schema = @import("../migrate.zig");
+const ddl = @import("../migrate/ddl.zig");
 const sql_sqlite = @import("../sql/sqlite.zig");
 const sql_driver = @import("../sql/driver.zig");
 const shard_mod = @import("shard.zig");
@@ -109,14 +110,44 @@ pub fn TestEnv(comptime schemas: anytype) type {
             return .{ .allocator = allocator, .store = store };
         }
 
-        /// Drop every schema table and the migration history, then migrate.
+        /// Drop every schema view, M2M junction table, entity table, and the
+        /// migration history, then re-migrate.
         pub fn reset(self: *Self) !void {
             const driver = self.store.driver_ptr.asDriver();
+            const restore_fk = self.store.driver_ptr.enforce_foreign_keys;
+            // SQLite enforces FK constraints on DROP TABLE (implicit DELETE);
+            // disable them around the full schema teardown and restore before
+            // re-migrating so table declaration order cannot fail reset().
+            if (restore_fk) _ = try driver.exec("PRAGMA foreign_keys = OFF", &.{});
+            defer if (restore_fk) {
+                _ = driver.exec("PRAGMA foreign_keys = ON", &.{}) catch {};
+            };
+
             inline for (schemas) |info| {
-                const drop_sql = "DROP TABLE IF EXISTS \"" ++ info.table_name ++ "\"";
-                _ = try driver.exec(drop_sql, &.{});
+                if (info.is_view) {
+                    const drop_view = "DROP VIEW IF EXISTS \"" ++ info.table_name ++ "\"";
+                    _ = try driver.exec(drop_view, &.{});
+                }
+            }
+            inline for (schemas) |info| {
+                if (!info.is_view) {
+                    inline for (info.edges) |e| {
+                        if (e.relation == .m2m and e.through == null) {
+                            const jt = comptime ddl.junctionTableForEdge(e, info, schemas);
+                            const drop_jt = "DROP TABLE IF EXISTS \"" ++ jt.name ++ "\"";
+                            _ = try driver.exec(drop_jt, &.{});
+                        }
+                    }
+                }
+            }
+            inline for (schemas) |info| {
+                if (!info.is_view) {
+                    const drop_sql = "DROP TABLE IF EXISTS \"" ++ info.table_name ++ "\"";
+                    _ = try driver.exec(drop_sql, &.{});
+                }
             }
             _ = try driver.exec("DROP TABLE IF EXISTS \"zent_schema_migrations\"", &.{});
+            if (restore_fk) _ = try driver.exec("PRAGMA foreign_keys = ON", &.{});
             try sql_schema.migrateSchema(self.allocator, driver, schemas);
         }
 
@@ -311,6 +342,7 @@ pub fn ShardedEnv(comptime Driver: type, comptime Infos: anytype) type {
 const testing = std.testing;
 
 const field = @import("../core/field.zig");
+const edge = @import("../core/edge.zig");
 const Schema = @import("../core/schema.zig").Schema;
 const buildGraph = @import("../codegen/graph.zig").buildGraph;
 const deinitEntity = @import("../codegen/entity.zig").deinitEntity;
@@ -492,4 +524,93 @@ test "ShardedEnv.open cleans up earlier shards when a later shard fails to open"
     // per-iteration errdefer, and std.testing.allocator fails the run at
     // scope exit. The sqlite handle itself is not allocator-tracked, so
     // close-correctness rests on the errdefer structure, not this test.
+}
+
+test "TestEnv.reset handles foreign keys, views, and M2M junction tables cleanly" {
+    const allocator = testing.allocator;
+
+    const S = struct {
+        const OwnerBase = Schema("ResetOwner", .{
+            .fields = &.{field.String("name")},
+        });
+        const TagBase = Schema("ResetTag", .{
+            .fields = &.{field.String("label")},
+        });
+        const Owner = struct {
+            pub const schema_name = OwnerBase.schema_name;
+            pub const fields = OwnerBase.fields;
+            pub const edges = &.{edge.To("tags", TagBase)};
+            pub const indexes = OwnerBase.indexes;
+        };
+        const Pet = Schema("ResetPet", .{
+            .fields = &.{ field.String("name"), field.Int("reset_owner_id") },
+            .edges = &.{
+                edge.From("owner", OwnerBase).Unique().Field("reset_owner_id"),
+            },
+        });
+        const Tag = struct {
+            pub const schema_name = TagBase.schema_name;
+            pub const fields = TagBase.fields;
+            pub const edges = &.{edge.To("owners", OwnerBase)};
+            pub const indexes = TagBase.indexes;
+        };
+        const OwnerView = Schema("ResetOwnerView", .{
+            .view = true,
+            .view_sql = "SELECT id, name FROM reset_owner",
+            .fields = &.{field.String("name")},
+        });
+    };
+    const reset_graph = comptime buildGraph(&.{ S.Owner, S.Pet, S.Tag, S.OwnerView });
+    const ResetInfos = reset_graph.types;
+    comptime std.debug.assert(ResetInfos[0].edges[0].relation == .m2m and ResetInfos[0].edges[0].through == null);
+
+    var env = try TestEnv(ResetInfos).init(allocator);
+    defer env.deinit();
+
+    // Populate parent + FK child + M2M junction row so FK checks are active on DROP.
+    const owner_id = blk: {
+        var b = try env.store.client.reset_owner.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        var row = try b.Save();
+        defer deinitEntity(ResetInfos, ResetInfos[0], &row, allocator);
+        break :blk row.id;
+    };
+    {
+        var b = try env.store.client.reset_pet.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "fido");
+        _ = try b.setFieldValue("reset_owner_id", owner_id);
+        var row = try b.Save();
+        defer deinitEntity(ResetInfos, ResetInfos[1], &row, allocator);
+    }
+    const tag_id = blk: {
+        var b = try env.store.client.reset_tag.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("label", "vip");
+        var row = try b.Save();
+        defer deinitEntity(ResetInfos, ResetInfos[2], &row, allocator);
+        break :blk row.id;
+    };
+    _ = try env.store.driver().exec(
+        "INSERT INTO \"reset_owner_reset_tag\" (\"reset_owner_id\", \"reset_tag_id\") VALUES (?, ?)",
+        &.{ .{ .int = owner_id }, .{ .int = tag_id } },
+    );
+
+    // Must drop view, junction table, and FK-linked tables without ForeignKeyViolation,
+    // then re-migrate and restore PRAGMA foreign_keys = ON.
+    try env.reset();
+
+    var q = env.store.client.reset_owner.Query();
+    defer q.deinit();
+    try testing.expectEqual(@as(i64, 0), try q.Count());
+
+    // Foreign keys must still be enforced after reset().
+    {
+        var b = try env.store.client.reset_pet.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "orphan");
+        _ = try b.setFieldValue("reset_owner_id", @as(i64, 9999));
+        try testing.expectError(error.ForeignKeyViolation, b.Save());
+    }
 }

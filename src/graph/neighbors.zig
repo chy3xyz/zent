@@ -28,6 +28,13 @@ fn writeInClauseChunked(
     parent_ids: []const sql.Value,
 ) !void {
     const chunk_size: usize = 500;
+    const multi_chunk = parent_ids.len > chunk_size;
+    // Parenthesise multi-chunk OR chains: callers append `AND <scope>` (soft
+    // delete, privacy policy, tenant interceptor) and `AND (<filter>)` right
+    // after this clause. Because `AND` binds tighter than `OR`, an unwrapped
+    // `col IN (c1) OR col IN (c2) AND tenant_id = ?` applies the scope only to
+    // the final chunk and leaks unscoped rows for all earlier chunks.
+    if (multi_chunk) try b.writeByte('(');
     var start: usize = 0;
     var first = true;
     while (start < parent_ids.len) {
@@ -49,6 +56,7 @@ fn writeInClauseChunked(
         start = end;
         first = false;
     }
+    if (multi_chunk) try b.writeByte(')');
 }
 
 fn writeEagerLoadColumns(b: *sql.Builder, step: Step, include_select: bool) !void {
@@ -203,8 +211,11 @@ pub fn appendSetNeighborsFiltered(
 
     if (step.filter) |*pred| {
         // Inner WHERE (before any window/order), so limits rank filtered rows.
-        try b.writeString(" AND ");
+        // Parenthesised so an `OR` inside the caller's filter cannot break
+        // precedence with the `AND <scope>` predicates appended below.
+        try b.writeString(" AND (");
         try sql.appendExprWithArgs(b, pred.sql, pred.args);
+        try b.writeByte(')');
     }
 
     for (extra_preds) |pred| {
@@ -221,7 +232,8 @@ pub fn appendSetNeighborsFiltered(
     if (use_window) {
         var num_buf: [32]u8 = undefined;
         const n = try std.fmt.bufPrint(&num_buf, "{d}", .{step.limit.?});
-        try b.writeString(") WHERE __rn <= ");
+        // Derived table alias is required by PostgreSQL (42601) and MySQL/MariaDB (1248).
+        try b.writeString(") AS __w WHERE __rn <= ");
         try b.writeString(n);
     } else if (step.order_by) |col| {
         try b.writeString(" ORDER BY ");
@@ -522,7 +534,7 @@ test "appendSetNeighbors order + per-parent limit uses window function" {
     const result = b.query();
     try testing.expect(std.mem.indexOf(u8, result.sql, "SELECT * FROM (SELECT") != null);
     try testing.expect(std.mem.indexOf(u8, result.sql, "ROW_NUMBER() OVER (PARTITION BY \"author_id\" ORDER BY \"post\".\"created_at\" DESC) AS __rn") != null);
-    try testing.expect(std.mem.indexOf(u8, result.sql, ") WHERE __rn <= 2") != null);
+    try testing.expect(std.mem.indexOf(u8, result.sql, ") AS __w WHERE __rn <= 2") != null);
 }
 
 test "appendSetNeighborsFiltered qualifies interceptor EQ with the target table (m2o join)" {
@@ -609,7 +621,7 @@ test "appendSetNeighborsFiltered applies extra predicates before the window rank
     // when both sides of the join are soft-deletable, a bare `deleted_at`
     // is exactly as ambiguous as a bare tenant column.
     const filter_idx = std.mem.indexOf(u8, result.sql, "AND \"post\".\"deleted_at\" IS NULL");
-    const rank_idx = std.mem.indexOf(u8, result.sql, ") WHERE __rn <=");
+    const rank_idx = std.mem.indexOf(u8, result.sql, ") AS __w WHERE __rn <=");
     try testing.expect(filter_idx != null);
     try testing.expect(rank_idx != null);
     // The filter must run inside the derived table, before the per-parent
@@ -711,7 +723,7 @@ test "appendSetNeighbors applies filter fragment with args" {
     defer b.deinit();
     try appendSetNeighbors(&b, step, &[_]sql.Value{.{ .int = 1 }});
     const result = b.query();
-    try testing.expect(std.mem.indexOf(u8, result.sql, "AND \"status\" = ?") != null);
+    try testing.expect(std.mem.indexOf(u8, result.sql, "AND (\"status\" = ?)") != null);
     try testing.expectEqual(@as(usize, 2), result.args.len);
     try testing.expectEqualStrings("visible", result.args[1].string);
 }
@@ -837,4 +849,38 @@ test "appendEdgeCount M2O" {
 
     try testing.expect(std.mem.indexOf(u8, result.sql, "SELECT COUNT(*)") != null);
     try testing.expect(std.mem.indexOf(u8, result.sql, "\"user\".\"id\" = \"car\".\"owner_id\"") != null);
+}
+
+test "appendSetNeighborsFiltered parenthesizes multi-chunk parent_ids and step.filter against tenant scope" {
+    const allocator = testing.allocator;
+    const filter_args = [_]sql.Value{ .{ .int = 1 }, .{ .int = 2 } };
+    const step = Step{
+        .from_table = "user",
+        .from_column = "id",
+        .to_table = "post",
+        .to_column = "id",
+        .edge_rel = .o2m,
+        .edge_table = "post",
+        .edge_columns = &[_][]const u8{"author_id"},
+        .inverse = false,
+        .filter = .{
+            .sql = "status = ? OR priority = ?",
+            .args = &filter_args,
+        },
+    };
+
+    const ids = try allocator.alloc(sql.Value, 501);
+    defer allocator.free(ids);
+    for (ids, 0..) |*v, i| v.* = .{ .int = @intCast(i + 1) };
+
+    var b = sql.Builder.init(allocator, Dialect.postgres);
+    defer b.deinit();
+    const extra = [_]sql.Predicate{ sql.EQ("tenant_id", .{ .int = 7 }), sql.IsNull("deleted_at") };
+    try appendSetNeighborsFiltered(&b, step, ids, &extra);
+    const result = b.query();
+
+    // Multi-chunk OR chain must be parenthesised right after WHERE so the
+    // trailing AND filter + tenant/soft-delete predicates constrain ALL chunks.
+    try testing.expect(std.mem.indexOf(u8, result.sql, "WHERE (\"author_id\" IN (") != null);
+    try testing.expect(std.mem.indexOf(u8, result.sql, ")) AND (status = $502 OR priority = $503) AND \"post\".\"tenant_id\" = $504 AND \"post\".\"deleted_at\" IS NULL") != null);
 }
