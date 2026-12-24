@@ -732,10 +732,11 @@ fn sleepBackoffMs(ms: u64) void {
 var backoff_jitter_seq: std.atomic.Value(u64) = .init(1);
 
 fn backoffDelay(attempt: u32, opts: RetryOpts) u64 {
-    var delay: u64 = opts.base_backoff_ms;
+    const cap: u64 = opts.max_backoff_ms;
+    var delay: u64 = @min(@as(u64, opts.base_backoff_ms), cap);
     var i: u32 = 1;
     while (i < attempt) : (i += 1) {
-        delay = @min(delay *| 2, @as(u64, opts.max_backoff_ms));
+        delay = @min(delay *| 2, cap);
     }
     return equalJitter(delay);
 }
@@ -1179,4 +1180,18 @@ test "textDup and blobDup unwind cleanly when any single allocation fails" {
             try std.testing.expectEqualStrings("xy", blob);
         }
     }.run, .{});
+}
+
+test "backoffDelay caps attempt 1 to max_backoff_ms when base exceeds max" {
+    const opts = RetryOpts{
+        .max_attempts = 4,
+        .base_backoff_ms = 500,
+        .max_backoff_ms = 100,
+    };
+    for (1..5) |attempt| {
+        const d = backoffDelay(@intCast(attempt), opts);
+        try std.testing.expect(d >= 50);
+        try std.testing.expect(d <= 100);
+    }
+    try std.testing.expectEqual(@as(u64, 0), backoffDelay(1, .{ .base_backoff_ms = 500, .max_backoff_ms = 0 }));
 }

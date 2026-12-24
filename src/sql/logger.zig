@@ -86,7 +86,9 @@ pub fn debugLogger() Logger {
 /// for one stores microseconds since boot, which is what v0.83 changed without
 /// a public replacement.
 pub fn nowUs() u64 {
-    return @intCast(@divTrunc(driver.monotonicNs(), std.time.ns_per_us));
+    const ns = driver.monotonicNs();
+    if (ns <= 0) return 0;
+    return @intCast(@divTrunc(ns, std.time.ns_per_us));
 }
 
 test "an unknown row count is not rendered as zero" {

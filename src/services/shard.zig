@@ -238,7 +238,16 @@ pub fn PoolSet(comptime D: type) type {
 
         pub fn noteShardFailure(self: *Self, index: usize) void {
             if (index >= self.pools.len) return;
-            const n = self.fail_counts[index].fetchAdd(1, .monotonic) + 1;
+            // Saturate at maxInt(u32) so sustained outages cannot panic on u32
+            // overflow or wrap the failure counter back to 0.
+            var cur = self.fail_counts[index].load(.monotonic);
+            const n = while (true) {
+                const next = cur +| 1;
+                if (next == cur) break cur;
+                if (self.fail_counts[index].cmpxchgWeak(cur, next, .monotonic, .monotonic)) |actual| {
+                    cur = actual;
+                } else break next;
+            };
             if (n >= self.options.circuit_failures) {
                 const until = walltime.nowMilli() + @as(i64, @intCast(self.options.circuit_cooldown_ms));
                 self.unhealthy_until_ms[index].store(until, .release);
@@ -631,4 +640,36 @@ test "StringShardRouter.assign updating an existing key keeps owned key without 
     // Overwrite again via `move` and string literal.
     try testing.expect(try router.move("conv_1", 3));
     try testing.expectEqual(@as(usize, 3), try router.route("conv_1"));
+}
+
+test "PoolSet.noteShardFailure saturates at maxInt(u32) without overflow" {
+    const allocator = testing.allocator;
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const Pool = pool_mod.ConnPool(SQLiteDriver);
+
+    const open = struct {
+        fn f(a: std.mem.Allocator) !SQLiteDriver {
+            return SQLiteDriver.open(a, ":memory:");
+        }
+    }.f;
+    var p0 = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer p0.deinit();
+
+    const pools_arr = [_]*Pool{&p0};
+    var set = try PoolSet(SQLiteDriver).init(allocator, 1, &pools_arr, .{
+        .circuit_failures = 3,
+        .circuit_cooldown_ms = 60_000,
+    });
+    defer set.deinit();
+
+    set.fail_counts[0].store(std.math.maxInt(u32), .monotonic);
+    set.noteShardFailure(0);
+    try testing.expectEqual(std.math.maxInt(u32), set.fail_counts[0].load(.monotonic));
+    try testing.expect(set.isShardUnhealthy(0));
 }

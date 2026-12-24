@@ -327,6 +327,8 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
 
             // SQLite and PostgreSQL select and flip the rows in one statement,
             // so the claim is atomic without an explicit transaction.
+            const limit_i64: i64 = @intCast(@min(limit, @as(usize, std.math.maxInt(i64))));
+
             // PostgreSQL adds FOR UPDATE SKIP LOCKED so a concurrent claimer
             // skips locked rows instead of blocking.
             switch (dialect.kind()) {
@@ -343,7 +345,7 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                         .{ .string = Status.processing },
                         .{ .int = now },
                         .{ .string = Status.pending },
-                        .{ .int = @intCast(limit) },
+                        .{ .int = limit_i64 },
                     });
                     defer rows.deinit();
                     return try collectRows(allocator, rows);
@@ -361,7 +363,7 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                         .{ .string = Status.processing },
                         .{ .int = now },
                         .{ .string = Status.pending },
-                        .{ .int = @intCast(limit) },
+                        .{ .int = limit_i64 },
                     });
                     defer rows.deinit();
                     return try collectRows(allocator, rows);
@@ -404,12 +406,18 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                 );
             };
 
-            var rows = try tx.query(select_sql, &.{
-                .{ .string = Status.pending },
-                .{ .int = @intCast(limit) },
-            });
-            defer rows.deinit();
-            const claimed = try collectRows(allocator, rows);
+            // Close the SELECT result set before issuing UPDATE / COMMIT on the
+            // same connection; holding a Rows handle open across subsequent
+            // statements on MySQL/MariaDB risks Commands out of sync or keeps a
+            // prepared-cache slot checked out unnecessarily.
+            const claimed = blk: {
+                var rows = try tx.query(select_sql, &.{
+                    .{ .string = Status.pending },
+                    .{ .int = limit_i64 },
+                });
+                defer rows.deinit();
+                break :blk try collectRows(allocator, rows);
+            };
             errdefer freeEntries(allocator, claimed);
 
             for (claimed) |e| {
@@ -499,7 +507,7 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
             var dispatched: usize = 0;
             for (entries) |e| {
                 publisher.call(publisher.ctx, e) catch |err| {
-                    const next = e.attempts + 1;
+                    const next = e.attempts +| 1;
                     if (next >= max_attempts) {
                         try markFailed(allocator, client, e.id, next);
                     } else {
@@ -1538,4 +1546,246 @@ test "outbox stress: concurrent dispatchers on a shared connection never double-
     for (&threads) |*t| t.join();
 
     try expectOutboxStressInvariants(&registry, root, infos, row_count);
+}
+
+test "outbox claim clamps oversized limit and closes MySQL Rows before exec and commit" {
+    const allocator = testing.allocator;
+    const graph = comptime @import("../codegen/graph.zig").buildGraph(&.{ TestSchema.Product, OutboxMessage });
+    const infos = graph.types;
+    const OutboxOps = Outbox(infos, info);
+    const Value = @import("../sql/builder.zig").Value;
+    const Dialect = @import("../base/dialect.zig").Dialect;
+
+    // 1. SQLite path: oversized limit clamps to maxInt(i64) without @intCast panic.
+    {
+        var drv = try stress_sqlite.SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try stress_migrate.migrateSchema(allocator, drv.asDriver(), infos);
+        const root = stress_client.makeClient(infos, allocator, drv.asDriver());
+
+        _ = try OutboxOps.enqueue(root, 1, .{
+            .aggregate_type = "p",
+            .aggregate_id = 1,
+            .event_type = "created",
+            .payload = "{}",
+        });
+        const claimed = try OutboxOps.claim(allocator, root, std.math.maxInt(usize));
+        defer OutboxOps.freeEntries(allocator, claimed);
+        try testing.expectEqual(@as(usize, 1), claimed.len);
+    }
+
+    // 2. MySQL path: verify Rows.deinit() runs BEFORE tx.exec(UPDATE) and tx.commit(),
+    //    and that oversized limit is clamped to maxInt(i64).
+    const MySqlClaimSpy = struct {
+        open_rows: usize = 0,
+        yielded: bool = false,
+        exec_saw_open_rows: bool = false,
+        commit_saw_open_rows: bool = false,
+        exec_calls: usize = 0,
+        commit_calls: usize = 0,
+        seen_limit: ?i64 = null,
+
+        const SelfSpy = @This();
+
+        const row_vtable = sql_driver.Row.VTable{
+            .getInt = struct {
+                fn f(_: *anyopaque, col: usize) ?i64 {
+                    return switch (col) {
+                        0 => 42, // id
+                        2 => 9, // aggregate_id
+                        5 => 0, // attempts
+                        6 => 1000, // created_at
+                        else => null,
+                    };
+                }
+            }.f,
+            .getFloat = struct {
+                fn f(_: *anyopaque, _: usize) ?f64 {
+                    return null;
+                }
+            }.f,
+            .getText = struct {
+                fn f(_: *anyopaque, col: usize) ?[]const u8 {
+                    return switch (col) {
+                        1 => "order",
+                        3 => "order.created",
+                        4 => "{}",
+                        else => null,
+                    };
+                }
+            }.f,
+            .getBlob = struct {
+                fn f(_: *anyopaque, _: usize) ?[]const u8 {
+                    return null;
+                }
+            }.f,
+            .getBool = struct {
+                fn f(_: *anyopaque, _: usize) ?bool {
+                    return null;
+                }
+            }.f,
+            .isNull = struct {
+                fn f(_: *anyopaque, _: usize) bool {
+                    return false;
+                }
+            }.f,
+            .columnCount = struct {
+                fn f(_: *anyopaque) usize {
+                    return 7;
+                }
+            }.f,
+            .columnName = struct {
+                fn f(_: *anyopaque, _: usize) []const u8 {
+                    return "";
+                }
+            }.f,
+        };
+
+        const rows_vtable = sql_driver.Rows.VTable{
+            .next = struct {
+                fn f(ptr: *anyopaque) ?sql_driver.Row {
+                    const self: *SelfSpy = @ptrCast(@alignCast(ptr));
+                    if (self.yielded) return null;
+                    self.yielded = true;
+                    return .{ .ptr = ptr, .vtable = &row_vtable };
+                }
+            }.f,
+            .deinit = struct {
+                fn f(ptr: *anyopaque) void {
+                    const self: *SelfSpy = @ptrCast(@alignCast(ptr));
+                    self.open_rows -= 1;
+                }
+            }.f,
+        };
+
+        const drv_vtable = sql_driver.Driver.VTable{
+            .exec = struct {
+                fn f(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const Value) sql_driver.Error!sql_driver.Result {
+                    const self: *SelfSpy = @ptrCast(@alignCast(ptr));
+                    if (self.open_rows != 0) self.exec_saw_open_rows = true;
+                    self.exec_calls += 1;
+                    return .{ .rows_affected = 1, .last_insert_id = null };
+                }
+            }.f,
+            .query = struct {
+                fn f(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, args: []const Value) sql_driver.Error!sql_driver.Rows {
+                    const self: *SelfSpy = @ptrCast(@alignCast(ptr));
+                    if (args.len >= 2) {
+                        switch (args[1]) {
+                            .int => |v| self.seen_limit = v,
+                            else => {},
+                        }
+                    }
+                    self.open_rows += 1;
+                    return .{ .ptr = ptr, .vtable = &rows_vtable };
+                }
+            }.f,
+            .beginTx = struct {
+                fn f(ptr: *anyopaque) sql_driver.Error!sql_driver.Tx {
+                    return .{
+                        .inner = .{ .ptr = ptr, .vtable = &drv_vtable },
+                        .commitFn = struct {
+                            fn c(p: *anyopaque) sql_driver.Error!void {
+                                const self: *SelfSpy = @ptrCast(@alignCast(p));
+                                if (self.open_rows != 0) self.commit_saw_open_rows = true;
+                                self.commit_calls += 1;
+                            }
+                        }.c,
+                        .rollbackFn = struct {
+                            fn r(_: *anyopaque) sql_driver.Error!void {}
+                        }.r,
+                        .deinitFn = struct {
+                            fn d(_: *anyopaque) void {}
+                        }.d,
+                        .ptr = ptr,
+                    };
+                }
+            }.f,
+            .close = struct {
+                fn f(_: *anyopaque) void {}
+            }.f,
+            .dialect = struct {
+                fn f(_: *anyopaque) Dialect {
+                    return Dialect.mysql;
+                }
+            }.f,
+            .ping = struct {
+                fn f(_: *anyopaque) sql_driver.Error!void {}
+            }.f,
+            .inTransaction = struct {
+                fn f(_: *anyopaque) bool {
+                    return false;
+                }
+            }.f,
+            .beginSavepoint = struct {
+                fn f(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+                    return error.TxFailed;
+                }
+            }.f,
+        };
+    };
+
+    var spy = MySqlClaimSpy{};
+    const fake_drv = sql_driver.Driver{ .ptr = &spy, .vtable = &MySqlClaimSpy.drv_vtable };
+    const root = stress_client.makeClient(infos, allocator, fake_drv);
+
+    const claimed = try OutboxOps.claim(allocator, root, std.math.maxInt(usize));
+    defer OutboxOps.freeEntries(allocator, claimed);
+
+    try testing.expectEqual(@as(usize, 1), claimed.len);
+    try testing.expectEqual(@as(i64, 42), claimed[0].id);
+    try testing.expectEqual(@as(?i64, std.math.maxInt(i64)), spy.seen_limit);
+    try testing.expectEqual(@as(usize, 0), spy.open_rows);
+    try testing.expectEqual(@as(usize, 1), spy.exec_calls);
+    try testing.expectEqual(@as(usize, 1), spy.commit_calls);
+    try testing.expect(!spy.exec_saw_open_rows);
+    try testing.expect(!spy.commit_saw_open_rows);
+}
+
+test "outbox dispatch saturates attempts at maxInt(i64) without overflow" {
+    const allocator = testing.allocator;
+    const graph = comptime @import("../codegen/graph.zig").buildGraph(&.{ TestSchema.Product, OutboxMessage });
+    const infos = graph.types;
+    const OutboxOps = Outbox(infos, info);
+
+    var drv = try stress_sqlite.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try stress_migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    const root = stress_client.makeClient(infos, allocator, drv.asDriver());
+
+    const row_id = try OutboxOps.enqueue(root, 1, .{
+        .aggregate_type = "p",
+        .aggregate_id = 1,
+        .event_type = "boom",
+        .payload = "{}",
+    });
+    // Set attempts to maxInt(i64) to exercise saturating increment on publish failure.
+    _ = try drv.asDriver().exec(
+        "UPDATE \"" ++ info.table_name ++ "\" SET \"attempts\" = ? WHERE \"id\" = ?",
+        &.{ .{ .int = std.math.maxInt(i64) }, .{ .int = row_id } },
+    );
+
+    const FailPub = struct {
+        fn call(_: ?*anyopaque, _: Entry) anyerror!void {
+            return error.PublishFailed;
+        }
+    };
+    const dispatched = try OutboxOps.dispatch(
+        allocator,
+        root,
+        1234,
+        .{ .ctx = null, .call = FailPub.call },
+        10,
+        3,
+    );
+    try testing.expectEqual(@as(usize, 0), dispatched);
+
+    var q = root.outbox_message.Query();
+    defer q.deinit();
+    _ = try q.Where(.{root.outbox_message.predicates.idEQ(.{ .int = row_id })});
+    var rows = try q.All();
+    defer root.outbox_message.deinitRows(&rows);
+    try testing.expectEqual(@as(usize, 1), rows.items.len);
+    try testing.expectEqualStrings(Status.failed, rows.items[0].status);
+    try testing.expectEqual(std.math.maxInt(i64), rows.items[0].attempts);
 }

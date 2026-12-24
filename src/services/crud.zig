@@ -126,8 +126,9 @@ pub fn CrudService(
             }
             var row = try b.Save();
             defer zent_deinit(infos, info, &row, self.client.allocator);
-            if (self.on_event) |cb| cb(.{ .created = row.id });
-            return row.id;
+            const id = @field(row, info.pk_field);
+            if (self.on_event) |cb| cb(.{ .created = id });
+            return id;
         }
 
         /// Update a tenant-scoped row (id + tenant fixed); publishes
@@ -139,11 +140,12 @@ pub fn CrudService(
             var b = self.client.Update();
             defer b.deinit();
             inline for (info.fields) |f| {
-                if (!f.is_id and !std.mem.eql(u8, f.name, tenant_col) and !std.mem.eql(u8, f.name, "created_by") and !std.mem.eql(u8, f.name, "updated_by")) {
+                if (!f.is_id and !f.immutable and !std.mem.eql(u8, f.name, tenant_col) and !std.mem.eql(u8, f.name, "created_by") and !std.mem.eql(u8, f.name, "updated_by")) {
                     _ = try b.setFieldValue(f.name, @field(entity, f.name));
                 }
             }
-            _ = try b.Where(.{ self.tenantPred(tenant_id), self.idPred(entity.id) });
+            const id = @field(entity, info.pk_field);
+            _ = try b.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
             const affected = try b.Save();
             var found = affected > 0;
             if (!found) {
@@ -157,11 +159,11 @@ pub fn CrudService(
                 // the zero path, only on MySQL in practice.
                 var q = self.client.Query();
                 defer q.deinit();
-                _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(entity.id) });
+                _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
                 found = (try q.Count()) > 0;
             }
             if (found) {
-                if (self.on_event) |cb| cb(.{ .updated = entity.id });
+                if (self.on_event) |cb| cb(.{ .updated = id });
             }
             return found;
         }
@@ -879,4 +881,48 @@ test "CrudService frees client rows with client.allocator when service allocator
     const id = try svc.create(.{ .id = 0, .tenant_id = 7, .name = "hello" }, 7);
     const got = (try svc.getOwned(req_arena.allocator(), 7, id)).?;
     try std.testing.expectEqualStrings("hello", got.name);
+}
+
+test "CrudService.update skips immutable fields and works with custom pk_field" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+
+    const CustomPkItem = Schema("CustomPkItem", .{
+        .pk = "item_id",
+        .fields = &.{
+            field.Int("item_id"),
+            field.Int("tenant_id"),
+            field.String("code").Immutable(),
+            field.String("name"),
+        },
+    });
+    const info = comptime fromSchema(CustomPkItem);
+    const infos = &[_]TypeInfo{info};
+    const Service = CrudService(infos, info, "tenant_id");
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+
+    const root = @import("../codegen/client.zig").makeClient(infos, allocator, driver.asDriver());
+    var svc = Service.init(allocator, root.custom_pk_item);
+
+    const id = try svc.create(.{ .item_id = 0, .tenant_id = 5, .code = "IMM-1", .name = "v1" }, 5);
+    try std.testing.expect(id > 0);
+
+    // Update mutates `name` while skipping immutable `code` (without compile error)
+    // and addressing the row by its custom primary key field `item_id`.
+    const updated = try svc.update(.{ .item_id = id, .tenant_id = 5, .code = "IGNORED", .name = "v2" }, 5);
+    try std.testing.expect(updated);
+
+    var fetched = (try svc.getOwned(allocator, 5, id)).?;
+    defer root.custom_pk_item.deinitRowWith(allocator, &fetched);
+    try std.testing.expectEqual(id, fetched.item_id);
+    try std.testing.expectEqualStrings("IMM-1", fetched.code);
+    try std.testing.expectEqualStrings("v2", fetched.name);
 }

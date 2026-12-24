@@ -38,11 +38,30 @@ pub const Labels = struct {
     /// Shard index when scraping a `PoolSet` member.
     shard: ?usize = null,
 
+    /// Write a Prometheus label value with `\`, `"`, and `\n` escaped per
+    /// the OpenMetrics / Prometheus text exposition format.
+    fn writeEscaped(w: *std.Io.Writer, value: []const u8) !void {
+        for (value) |ch| {
+            switch (ch) {
+                '\\' => try w.writeAll("\\\\"),
+                '"' => try w.writeAll("\\\""),
+                '\n' => try w.writeAll("\\n"),
+                else => try w.writeByte(ch),
+            }
+        }
+    }
+
     /// Render `pool="…",role="…",…` into `buf`. Returns the written slice.
     pub fn render(self: Labels, buf: *[192]u8) ![]const u8 {
         var fbs = std.Io.Writer.fixed(buf);
-        try fbs.print("pool=\"{s}\"", .{self.pool});
-        if (self.role) |r| try fbs.print(",role=\"{s}\"", .{r});
+        try fbs.writeAll("pool=\"");
+        try writeEscaped(&fbs, self.pool);
+        try fbs.writeByte('"');
+        if (self.role) |r| {
+            try fbs.writeAll(",role=\"");
+            try writeEscaped(&fbs, r);
+            try fbs.writeByte('"');
+        }
         if (self.replica) |i| try fbs.print(",replica=\"{d}\"", .{i});
         if (self.shard) |i| try fbs.print(",shard=\"{d}\"", .{i});
         return fbs.buffered();
@@ -278,4 +297,16 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
     }, FakeStats{});
     const labeled = aw2.writer.buffered();
     try testing.expect(std.mem.indexOf(u8, labeled, "pool=\"app\",role=\"replica\",replica=\"1\",shard=\"2\"") != null);
+}
+
+test "Labels.render escapes quotes, backslashes, and newlines" {
+    var buf: [192]u8 = undefined;
+    const rendered = try (Labels{
+        .pool = "a\"b\\c\nd",
+        .role = "r\"1\nfake 1",
+    }).render(&buf);
+    try testing.expectEqualStrings(
+        "pool=\"a\\\"b\\\\c\\nd\",role=\"r\\\"1\\nfake 1\"",
+        rendered,
+    );
 }

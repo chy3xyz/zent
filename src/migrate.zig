@@ -517,12 +517,14 @@ fn lockMigration(drv: sql_driver.Driver, timeout_ms: u32) MigrationLockError!boo
             const poll_ms: u32 = 25;
             var waited: u32 = 0;
             while (true) {
-                var rows = drv.query(sql, &.{}) catch |err| {
-                    zent_log.warn("zent migrations: pg advisory lock unavailable ({s}); continuing without lock", .{@errorName(err)});
-                    return false;
+                const acquired = blk: {
+                    var rows = drv.query(sql, &.{}) catch |err| {
+                        zent_log.warn("zent migrations: pg advisory lock unavailable ({s}); continuing without lock", .{@errorName(err)});
+                        return false;
+                    };
+                    defer rows.deinit();
+                    break :blk if (rows.next()) |row| (row.getBool(0) orelse false) else false;
                 };
-                defer rows.deinit();
-                const acquired = if (rows.next()) |row| (row.getBool(0) orelse false) else false;
                 if (acquired) return true;
                 if (waited >= timeout_ms) return error.MigrationLockTimeout;
                 const step = @min(poll_ms, timeout_ms - waited);

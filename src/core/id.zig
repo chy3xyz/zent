@@ -90,7 +90,8 @@ pub fn uuidv7(now_ms: i64) Uuid {
     const rng = getRandom();
     const val = rng.int(u128);
     std.mem.writeInt(u128, &b, val, .little);
-    const ms: u64 = @intCast(now_ms);
+    // Clamp pre-epoch / negative clocks to 0 rather than panicking on @intCast.
+    const ms: u64 = if (now_ms > 0) @intCast(now_ms) else 0;
     b[0] = @truncate(ms >> 40);
     b[1] = @truncate(ms >> 32);
     b[2] = @truncate(ms >> 24);
@@ -138,6 +139,13 @@ test "uuidv7 time prefix is monotonic and version bits set" {
     try testing.expect(b_prefix > a_prefix);
     try testing.expectEqual(@as(u8, 0x70), a[6] & 0xf0);
     try testing.expectEqual(@as(u8, 0x80), a[8] & 0xc0);
+}
+
+test "uuidv7 clamps negative timestamps to epoch 0 without panicking" {
+    const u = uuidv7(-42_000);
+    for (u[0..6]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+    try testing.expectEqual(@as(u8, 0x70), u[6] & 0xf0);
+    try testing.expectEqual(@as(u8, 0x80), u[8] & 0xc0);
 }
 
 test "uuid format is canonical" {
