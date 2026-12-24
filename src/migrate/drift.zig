@@ -46,7 +46,6 @@ const junctionTableForEdge = ddl.junctionTableForEdge;
 const edgeRefTarget = ddl.edgeRefTarget;
 const edgeFKUsesRefTarget = ddl.edgeFKUsesRefTarget;
 const normalizeTypeForCompare = types.normalizeTypeForCompare;
-const pgInternalSpelling = types.pgInternalSpelling;
 const pgUdtBaseName = types.pgUdtBaseName;
 const NormalizedType = types.NormalizedType;
 const declaredPgType = types.declaredPgType;
@@ -1552,9 +1551,9 @@ pub fn columnTypesAgree(
             const declared = declaredPgType(schema_type);
             if (declared.is_array != is_array) return false;
 
-            const declared_norm = try normalizeTypeForCompare(allocator, pgInternalSpelling(declared.name), schema_buf, dialect);
+            const declared_norm = try normalizeTypeForCompare(allocator, declared.name, schema_buf, dialect);
             defer declared_norm.deinit(allocator);
-            const db_norm = try normalizeTypeForCompare(allocator, pgInternalSpelling(pgUdtBaseName(db_col.udt_name, is_array)), db_buf, dialect);
+            const db_norm = try normalizeTypeForCompare(allocator, pgUdtBaseName(db_col.udt_name, is_array), db_buf, dialect);
             defer db_norm.deinit(allocator);
             return std.mem.eql(u8, declared_norm.text, db_norm.text);
         }

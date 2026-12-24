@@ -187,6 +187,8 @@ pub const PostgresExtensionType = struct {
 /// verbatim and can therefore name anything.
 pub const postgres_extension_types = [_]PostgresExtensionType{
     .{ .declared_type = "vector", .extension = "vector" }, // pgvector
+    .{ .declared_type = "halfvec", .extension = "vector" }, // pgvector 0.7+
+    .{ .declared_type = "sparsevec", .extension = "vector" }, // pgvector 0.7+
     .{ .declared_type = "citext", .extension = "citext" },
     .{ .declared_type = "hstore", .extension = "hstore" },
     .{ .declared_type = "ltree", .extension = "ltree" },
@@ -251,8 +253,13 @@ pub fn requiredPostgresExtensions(comptime infos: []const TypeInfo) []const []co
             if (info.is_view) continue;
             for (info.fields) |f| {
                 const extension: ?[]const u8 = blk: {
-                    if (f.field_type == .vector) break :blk "vector";
+                    // Explicit `.SqlType(s)` overrides `.vector` everywhere else
+                    // (`columnSQLType`, `declaredTypeRewrite`, `sqlTypeResolved`),
+                    // so check it first here too: `field.Vector(...).SqlType("text")`
+                    // emits `text` and must not demand pgvector, whereas
+                    // `.SqlType("citext")` demands `citext`.
                     if (f.sql_type_override) |override| break :blk postgresExtensionForDeclaredType(override);
+                    if (f.field_type == .vector) break :blk "vector";
                     break :blk null;
                 };
                 const name = extension orelse continue;
@@ -466,22 +473,68 @@ pub fn auditTimestampDefault(column: ColumnDef, dialect: Dialect) ?[]const u8 {
 /// - On MySQL, mapping the server's storage names back onto the declared
 ///   family (see `server_canonical` below)
 pub fn normalizeSqlType(sql_type: []const u8, buf: []u8, dialect: Dialect) ![]u8 {
-    if (sql_type.len > buf.len) return error.NoSpaceLeft;
+    const trimmed = std.mem.trim(u8, sql_type, " \t\r\n");
 
-    // Lowercase and copy to buf
-    for (sql_type, 0..) |c, i| buf[i] = std.ascii.toLower(c);
-
-    // Strip parenthesized modifiers: e.g., "varchar(255)" → "varchar"
-    var end = sql_type.len;
-    if (std.mem.indexOfScalar(u8, buf[0..end], '(')) |paren_idx| {
-        end = paren_idx;
-        while (end > 0 and buf[end - 1] == ' ') end -= 1; // trim trailing space
+    // Lowercase into `buf` while stripping parenthesized modifiers like `(255)`
+    // or `(6)` WITHOUT truncating trailing keywords (`timestamp(6) with time
+    // zone` -> `timestamp with time zone`, `varchar(255)` -> `varchar`).
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < trimmed.len) {
+        if (trimmed[i] == '(') {
+            // Trim whitespace immediately preceding `(`.
+            while (out_len > 0 and (buf[out_len - 1] == ' ' or buf[out_len - 1] == '\t')) out_len -= 1;
+            var depth: usize = 1;
+            i += 1;
+            while (i < trimmed.len and depth > 0) : (i += 1) {
+                if (trimmed[i] == '(') {
+                    depth += 1;
+                } else if (trimmed[i] == ')') {
+                    depth -= 1;
+                }
+            }
+            // Skip whitespace immediately after `)`; if trailing tokens follow
+            // (e.g. `with time zone`), insert a single separating space.
+            while (i < trimmed.len and (trimmed[i] == ' ' or trimmed[i] == '\t')) : (i += 1) {}
+            if (i < trimmed.len and out_len > 0) {
+                if (out_len >= buf.len) return error.NoSpaceLeft;
+                buf[out_len] = ' ';
+                out_len += 1;
+            }
+            continue;
+        }
+        if (out_len >= buf.len) return error.NoSpaceLeft;
+        buf[out_len] = std.ascii.toLower(trimmed[i]);
+        out_len += 1;
+        i += 1;
     }
+    while (out_len > 0 and (buf[out_len - 1] == ' ' or buf[out_len - 1] == '\t')) out_len -= 1;
 
-    const normalized = buf[0..end];
+    const normalized = buf[0..out_len];
 
     // Canonicalize aliases — copy canonical name into buffer and return
-    const canonical: ?[]const u8 = if (std.mem.eql(u8, normalized, "character varying")) "varchar" else if (std.mem.eql(u8, normalized, "int") or std.mem.eql(u8, normalized, "int4")) "integer" else if (std.mem.eql(u8, normalized, "double")) "double precision" else if (std.mem.eql(u8, normalized, "bool")) "boolean" else if (std.mem.eql(u8, normalized, "serial")) "integer" else if (std.mem.eql(u8, normalized, "bigserial")) "bigint" else if (std.mem.eql(u8, normalized, "timestamptz")) "timestamp with time zone" else null;
+    const canonical: ?[]const u8 = if (std.mem.eql(u8, normalized, "character varying"))
+        "varchar"
+    else if (std.mem.eql(u8, normalized, "character") or std.mem.eql(u8, normalized, "bpchar"))
+        "char"
+    else if (std.mem.eql(u8, normalized, "int") or std.mem.eql(u8, normalized, "int4") or std.mem.eql(u8, normalized, "serial"))
+        "integer"
+    else if (std.mem.eql(u8, normalized, "int2"))
+        "smallint"
+    else if (std.mem.eql(u8, normalized, "int8") or std.mem.eql(u8, normalized, "bigserial"))
+        "bigint"
+    else if (std.mem.eql(u8, normalized, "float4"))
+        "real"
+    else if (std.mem.eql(u8, normalized, "float8") or std.mem.eql(u8, normalized, "double"))
+        "double precision"
+    else if (std.mem.eql(u8, normalized, "bool"))
+        "boolean"
+    else if (std.mem.eql(u8, normalized, "timestamptz"))
+        "timestamp with time zone"
+    else if (std.mem.eql(u8, normalized, "timetz"))
+        "time with time zone"
+    else
+        null;
 
     // MySQL answers `information_schema.columns.data_type` with the **storage
     // type**, not the spelling the DDL used: BOOLEAN lands as `tinyint` (a
@@ -498,7 +551,27 @@ pub fn normalizeSqlType(sql_type: []const u8, buf: []u8, dialect: Dialect) ![]u8
     // normalized to `integer` — a genuine `tinyint` column is still not an
     // `.int`), and MySQL FLOAT keeps reporting `float`, distinct from the DOUBLE
     // family REAL belongs to.
-    const server_canonical: ?[]const u8 = if (dialect.kind() != .mysql) null else if (std.mem.eql(u8, normalized, "tinyint")) "boolean" else if (std.mem.eql(u8, normalized, "real")) "double precision" else null;
+    //
+    // PostgreSQL stores `DECIMAL` as `numeric` and reports scalar `TIMESTAMP` /
+    // `TIME` as `timestamp without time zone` / `time without time zone` while
+    // array `udt_name` uses `_timestamp` / `_time` (`timestamp` / `time`).
+    const server_canonical: ?[]const u8 = switch (dialect.kind()) {
+        .mysql => if (std.mem.eql(u8, normalized, "tinyint"))
+            "boolean"
+        else if (std.mem.eql(u8, normalized, "real"))
+            "double precision"
+        else
+            null,
+        .postgres => if (std.mem.eql(u8, normalized, "decimal"))
+            "numeric"
+        else if (std.mem.eql(u8, normalized, "timestamp"))
+            "timestamp without time zone"
+        else if (std.mem.eql(u8, normalized, "time"))
+            "time without time zone"
+        else
+            null,
+        .sqlite, .unknown => null,
+    };
 
     if (server_canonical orelse canonical) |canon| {
         if (canon.len > buf.len) return error.NoSpaceLeft;

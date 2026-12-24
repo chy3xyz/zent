@@ -520,7 +520,7 @@ pub fn getPostgresIndexes(allocator: std.mem.Allocator, driver_drv: sql_driver.D
         \\JOIN pg_class t ON t.oid = ix.indrelid
         \\JOIN pg_am am ON am.oid = i.relam
         \\LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY (ix.indkey)
-        \\WHERE t.relname = $1 AND t.relkind = 'r'
+        \\WHERE t.relname = $1 AND t.relkind IN ('r', 'p')
         \\  AND t.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
         \\ORDER BY i.relname, array_position(string_to_array(ix.indkey::text, ' ')::smallint[], a.attnum)
     ;
@@ -545,7 +545,7 @@ pub fn getPostgresIndexes(allocator: std.mem.Allocator, driver_drv: sql_driver.D
         \\JOIN pg_class i ON i.oid = ix.indexrelid
         \\JOIN pg_class t ON t.oid = ix.indrelid
         \\LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY (ix.indkey)
-        \\WHERE t.relname = $1 AND t.relkind = 'r'
+        \\WHERE t.relname = $1 AND t.relkind IN ('r', 'p')
         \\  AND t.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
         \\ORDER BY i.relname
     ;

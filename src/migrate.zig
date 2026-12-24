@@ -8488,3 +8488,65 @@ test "migrateFromFilesWithOptions dry_run validates checksums of applied migrati
         migrateFromFilesWithOptions(std.testing.io, allocator, drv.asDriver(), dir_path, .{ .dry_run = true }),
     );
 }
+
+test "normalizeSqlType preserves suffix after parens and unifies PostgreSQL aliases" {
+    var buf1: [64]u8 = undefined;
+    var buf2: [64]u8 = undefined;
+
+    // Preserves `with time zone` / `without time zone` after precision parens.
+    const ts_tz = try normalizeSqlType("timestamp(6) with time zone", &buf1, Dialect.postgres);
+    const timestamptz = try normalizeSqlType("timestamptz", &buf2, Dialect.postgres);
+    try std.testing.expectEqualStrings("timestamp with time zone", ts_tz);
+    try std.testing.expectEqualStrings(ts_tz, timestamptz);
+
+    // Distinct from without time zone, while `timestamp(6)` agrees with `timestamp without time zone`.
+    const ts_plain = try normalizeSqlType("  TIMESTAMP(6)  ", &buf1, Dialect.postgres);
+    const ts_no_tz = try normalizeSqlType("timestamp without time zone", &buf2, Dialect.postgres);
+    try std.testing.expectEqualStrings("timestamp without time zone", ts_plain);
+    try std.testing.expectEqualStrings(ts_plain, ts_no_tz);
+    try std.testing.expect(!std.mem.eql(u8, ts_plain, timestamptz));
+
+    // `time` / `timetz`
+    const t_tz = try normalizeSqlType("time(3) with time zone", &buf1, Dialect.postgres);
+    const timetz = try normalizeSqlType("timetz", &buf2, Dialect.postgres);
+    try std.testing.expectEqualStrings(t_tz, timetz);
+    try std.testing.expectEqualStrings("time without time zone", try normalizeSqlType("time(3)", &buf1, Dialect.postgres));
+
+    // PostgreSQL short aliases & char/bpchar/decimal
+    try std.testing.expectEqualStrings("char", try normalizeSqlType("character(3)", &buf1, Dialect.postgres));
+    try std.testing.expectEqualStrings("char", try normalizeSqlType("bpchar(3)", &buf2, Dialect.postgres));
+    try std.testing.expectEqualStrings("smallint", try normalizeSqlType("int2", &buf1, Dialect.postgres));
+    try std.testing.expectEqualStrings("bigint", try normalizeSqlType("int8", &buf1, Dialect.postgres));
+    try std.testing.expectEqualStrings("real", try normalizeSqlType("float4", &buf1, Dialect.postgres));
+    try std.testing.expectEqualStrings("double precision", try normalizeSqlType("float8", &buf1, Dialect.postgres));
+    try std.testing.expectEqualStrings("numeric", try normalizeSqlType("decimal(10, 2)", &buf1, Dialect.postgres));
+}
+
+test "requiredPostgresExtensions respects sql_type_override priority and halfvec/sparsevec" {
+    const Schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    const VecDoc = Schema("P23VecDoc", .{
+        .fields = &.{
+            // Explicit SqlType("text") overrides .vector and must not demand pgvector.
+            field_mod.Vector("as_text", 3).SqlType("text"),
+            // Explicit SqlType("citext") overrides .vector and demands citext instead.
+            field_mod.Vector("as_citext", 3).SqlType("citext"),
+        },
+    });
+    const g1 = comptime buildGraph(&.{VecDoc});
+    const exts1 = comptime requiredPostgresExtensions(g1.types);
+    try std.testing.expectEqual(@as(usize, 1), exts1.len);
+    try std.testing.expectEqualStrings("citext", exts1[0]);
+
+    const HalfVecDoc = Schema("P23HalfVec", .{
+        .fields = &.{
+            field_mod.String("h").SqlType("halfvec(16)"),
+            field_mod.String("s").SqlType("sparsevec(16)"),
+        },
+    });
+    const g2 = comptime buildGraph(&.{HalfVecDoc});
+    const exts2 = comptime requiredPostgresExtensions(g2.types);
+    try std.testing.expectEqual(@as(usize, 1), exts2.len);
+    try std.testing.expectEqualStrings("vector", exts2[0]);
+}
