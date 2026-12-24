@@ -150,8 +150,10 @@ pub fn run(
     }
 
     const connection_string = dsn orelse env_dsn orelse default_dsn;
+    const display_dsn = try redactDsn(gpa, connection_string);
+    defer gpa.free(display_dsn);
     var connection = connectFromDsn(gpa, connection_string) catch |e| {
-        try err.print("check_sql: cannot connect to '{s}': {s}\n", .{ connection_string, @errorName(e) });
+        try err.print("check_sql: cannot connect to '{s}': {s}\n", .{ display_dsn, @errorName(e) });
         return exit_unusable;
     };
     defer connection.close();
@@ -161,7 +163,7 @@ pub fn run(
     try out.print("check_sql: {d} input(s) against {s} ({s})\n", .{
         files.items.len + sqls.items.len,
         drv.dialect().name,
-        connection_string,
+        display_dsn,
     });
 
     // Files first, each in the order given, then the `--sql` texts — the same
@@ -550,13 +552,67 @@ fn isPgKeywordConninfo(dsn: []const u8) bool {
     return colon == null or colon.? > equals;
 }
 
-const MysqlDsn = struct {
+pub const MysqlDsn = struct {
     user: []const u8,
     pass: []const u8,
     host: []const u8,
     port: u32,
     db: []const u8,
 };
+
+/// Redact credentials from a DSN before logging it to stdout/stderr.
+/// Handles URI form (`scheme://user:secret@host/db` -> `scheme://user:***@host/db`)
+/// and PostgreSQL keyword/value form (`password=secret` / `password='secret'` -> `password=***`).
+/// DSNs without passwords (e.g. `sqlite::memory:`, `sqlite:app.db`) are returned verbatim.
+pub fn redactDsn(allocator: std.mem.Allocator, dsn: []const u8) ![]u8 {
+    // 1. URI form: scheme://userinfo@authority...
+    if (std.mem.indexOf(u8, dsn, "://")) |scheme_end| {
+        const after_scheme = scheme_end + 3;
+        const authority_end = std.mem.indexOfAnyPos(u8, dsn, after_scheme, "/?") orelse dsn.len;
+        if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..authority_end], '@')) |rel_at| {
+            const at = after_scheme + rel_at;
+            if (std.mem.indexOfScalar(u8, dsn[after_scheme..at], ':')) |rel_colon| {
+                const colon = after_scheme + rel_colon;
+                return allocator.print("{s}:***{s}", .{ dsn[0..colon], dsn[at..] });
+            }
+        }
+        return allocator.dupe(u8, dsn);
+    }
+
+    // 2. libpq keyword/value conninfo: redact `password=...` (unquoted or `'...'`).
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+    var i: usize = 0;
+    while (i < dsn.len) {
+        const at_word_start = (i == 0 or std.ascii.isWhitespace(dsn[i - 1]));
+        const key = "password=";
+        if (at_word_start and i + key.len <= dsn.len and std.ascii.eqlIgnoreCase(dsn[i .. i + key.len], key)) {
+            try out.appendSlice(dsn[i .. i + key.len]);
+            try out.appendSlice("***");
+            i += key.len;
+            if (i < dsn.len and dsn[i] == '\'') {
+                i += 1;
+                while (i < dsn.len) {
+                    if (dsn[i] == '\\' and i + 1 < dsn.len) {
+                        i += 2;
+                        continue;
+                    }
+                    if (dsn[i] == '\'') {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                while (i < dsn.len and !std.ascii.isWhitespace(dsn[i])) : (i += 1) {}
+            }
+            continue;
+        }
+        try out.append(dsn[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice();
+}
 
 /// The MariaDB client copies the strings it is handed while connecting, so the
 /// parsing scratch and the sentinels live in an arena that ends with this call.
@@ -577,9 +633,11 @@ fn connectMysql(allocator: std.mem.Allocator, rest: []const u8) !MySQLDriver {
     );
 }
 
-fn parseMysqlDsn(allocator: std.mem.Allocator, s: []const u8) !MysqlDsn {
-    // Expected: user:pass@host:port/db
-    const at = std.mem.indexOfScalar(u8, s, '@') orelse return error.InvalidDsn;
+pub fn parseMysqlDsn(allocator: std.mem.Allocator, s: []const u8) !MysqlDsn {
+    // Expected: user[:pass]@host[:port]/db[?query]
+    // Use the LAST '@' before the path so passwords containing '@' do not split early.
+    const authority_end = std.mem.indexOfAny(u8, s, "/?") orelse s.len;
+    const at = std.mem.lastIndexOfScalar(u8, s[0..authority_end], '@') orelse return error.InvalidDsn;
     const creds = s[0..at];
     const host_port_db = s[at + 1 ..];
 
@@ -589,11 +647,22 @@ fn parseMysqlDsn(allocator: std.mem.Allocator, s: []const u8) !MysqlDsn {
 
     const slash = std.mem.indexOfScalar(u8, host_port_db, '/') orelse return error.InvalidDsn;
     const host_port = host_port_db[0..slash];
-    const db = host_port_db[slash + 1 ..];
+    const raw_db = host_port_db[slash + 1 ..];
+    const db = if (std.mem.indexOfScalar(u8, raw_db, '?')) |q| raw_db[0..q] else raw_db;
 
-    const port_colon = std.mem.indexOfScalar(u8, host_port, ':');
-    const host = if (port_colon) |c| host_port[0..c] else host_port;
-    const port: u32 = if (port_colon) |c| try std.fmt.parseInt(u32, host_port[c + 1 ..], 10) else 3306;
+    var host: []const u8 = host_port;
+    var port: u32 = 3306;
+    if (host_port.len > 0 and host_port[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, host_port, ']') orelse return error.InvalidDsn;
+        host = host_port[1..close];
+        if (close + 1 < host_port.len) {
+            if (host_port[close + 1] != ':') return error.InvalidDsn;
+            port = try std.fmt.parseInt(u32, host_port[close + 2 ..], 10);
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |c| {
+        host = host_port[0..c];
+        port = try std.fmt.parseInt(u32, host_port[c + 1 ..], 10);
+    }
 
     return MysqlDsn{
         .user = try allocator.dupe(u8, user),

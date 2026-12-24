@@ -560,13 +560,12 @@ fn discoverPg(b: *std.Build, target: std.Build.ResolvedTarget, root: ?[]const u8
         }
     }
 
-    // 3b. pkg-config
+    // 3b. pkg-config (--libs-only-L may be empty when libpq lives in the default linker path)
     if (firstIncludeDirFromCflags(execOutput(b, &.{ "pkg-config", "--cflags-only-I", "libpq" }))) |inc| {
-        if (firstLibDirFromLibs(execOutput(b, &.{ "pkg-config", "--libs-only-L", "libpq" }))) |lib| {
-            const header = std.fs.path.join(allocator, &.{ inc, "libpq-fe.h" }) catch return null;
-            if (pathExists(b, header)) {
-                return .{ .include_dir = inc, .lib_dir = lib };
-            }
+        const lib = firstLibDirFromLibs(execOutput(b, &.{ "pkg-config", "--libs-only-L", "libpq" }));
+        const header = std.fs.path.join(allocator, &.{ inc, "libpq-fe.h" }) catch return null;
+        if (pathExists(b, header)) {
+            return .{ .include_dir = inc, .lib_dir = lib };
         }
     }
 
@@ -667,17 +666,27 @@ fn discoverMySQL(b: *std.Build, target: std.Build.ResolvedTarget, root: ?[]const
         }
     }
 
-    // 3b. pkg-config
+    // 3b. pkg-config (--libs-only-L may be empty on standard multiarch paths,
+    // and Debian/Ubuntu reports `-I/usr/include/mariadb` where `mysql.h` sits
+    // directly inside `inc` so `<mariadb/mysql.h>` resolves via its parent).
     if (firstIncludeDirFromCflags(execOutput(b, &.{ "pkg-config", "--cflags-only-I", "libmariadb" }))) |inc| {
-        if (firstLibDirFromLibs(execOutput(b, &.{ "pkg-config", "--libs-only-L", "libmariadb" }))) |lib| {
-            const header = std.fs.path.join(allocator, &.{ inc, "mariadb", "mysql.h" }) catch return null;
-            if (pathExists(b, header)) {
-                return .{
-                    .include_dir = inc,
-                    .lib_dir = lib,
-                    .lib_name = mysqlLibName(b, target, root, lib),
-                };
-            }
+        const lib = firstLibDirFromLibs(execOutput(b, &.{ "pkg-config", "--libs-only-L", "libmariadb" }));
+        const nested = std.fs.path.join(allocator, &.{ inc, "mariadb", "mysql.h" }) catch return null;
+        if (pathExists(b, nested)) {
+            return .{
+                .include_dir = inc,
+                .lib_dir = lib,
+                .lib_name = mysqlLibName(b, target, root, lib),
+            };
+        }
+        const direct = std.fs.path.join(allocator, &.{ inc, "mysql.h" }) catch return null;
+        if (pathExists(b, direct)) {
+            const include_dir = std.fs.path.dirname(inc) orelse inc;
+            return .{
+                .include_dir = include_dir,
+                .lib_dir = lib,
+                .lib_name = mysqlLibName(b, target, root, lib),
+            };
         }
     }
 
@@ -789,7 +798,12 @@ pub const Drivers = struct {
 /// finds no headers at all. (It still warns, once, that host discovery was
 /// skipped — see `warnCrossWithoutRoot`.)
 pub fn linkDrivers(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, drivers: Drivers) void {
-    const root = drivers.root orelse envValue(b, "XCOMPILE_ROOT") orelse envValue(b, "ZENT_XROOT");
+    const root: ?[]const u8 = blk: {
+        if (drivers.root) |r| {
+            if (r.len > 0) break :blk r;
+        }
+        break :blk envValue(b, "XCOMPILE_ROOT") orelse envValue(b, "ZENT_XROOT");
+    };
     warnCrossWithoutRoot(b, target, root);
     const link = DriverLink{ .b = b, .target = target, .root = root };
     if (drivers.sqlite) link.sqlite(mod);

@@ -157,12 +157,13 @@ const MysqlDsn = struct {
     db: []const u8,
 };
 
-/// Split `user:pass@host:port/db`. The four returned strings are allocations the
-/// **caller owns**; the call site above passes an arena-scoped allocator, so
-/// they are released when the connect call returns.
+/// Split `user[:pass]@host[:port]/db[?query]`. The four returned strings are
+/// allocations the **caller owns**; the call site above passes an arena-scoped
+/// allocator, so they are released when the connect call returns.
 fn parseMysqlDsn(allocator: std.mem.Allocator, s: []const u8) !MysqlDsn {
-    // Expected: user:pass@host:port/db
-    const at = std.mem.indexOfScalar(u8, s, '@') orelse return error.InvalidDsn;
+    // Use the LAST '@' before the path so passwords containing '@' do not split early.
+    const authority_end = std.mem.indexOfAny(u8, s, "/?") orelse s.len;
+    const at = std.mem.lastIndexOfScalar(u8, s[0..authority_end], '@') orelse return error.InvalidDsn;
     const creds = s[0..at];
     const host_port_db = s[at + 1 ..];
 
@@ -172,11 +173,22 @@ fn parseMysqlDsn(allocator: std.mem.Allocator, s: []const u8) !MysqlDsn {
 
     const slash = std.mem.indexOfScalar(u8, host_port_db, '/') orelse return error.InvalidDsn;
     const host_port = host_port_db[0..slash];
-    const db = host_port_db[slash + 1 ..];
+    const raw_db = host_port_db[slash + 1 ..];
+    const db = if (std.mem.indexOfScalar(u8, raw_db, '?')) |q| raw_db[0..q] else raw_db;
 
-    const port_colon = std.mem.indexOfScalar(u8, host_port, ':');
-    const host = if (port_colon) |c| host_port[0..c] else host_port;
-    const port: u32 = if (port_colon) |c| try std.fmt.parseInt(u32, host_port[c + 1 ..], 10) else 3306;
+    var host: []const u8 = host_port;
+    var port: u32 = 3306;
+    if (host_port.len > 0 and host_port[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, host_port, ']') orelse return error.InvalidDsn;
+        host = host_port[1..close];
+        if (close + 1 < host_port.len) {
+            if (host_port[close + 1] != ':') return error.InvalidDsn;
+            port = try std.fmt.parseInt(u32, host_port[close + 2 ..], 10);
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |c| {
+        host = host_port[0..c];
+        port = try std.fmt.parseInt(u32, host_port[c + 1 ..], 10);
+    }
 
     return MysqlDsn{
         .user = try allocator.dupe(u8, user),

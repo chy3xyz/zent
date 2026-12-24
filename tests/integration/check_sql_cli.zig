@@ -284,3 +284,60 @@ test "check_sql: --help documents the tool and exits 0 without a connection" {
     try testing.expect(std.mem.indexOf(u8, text, "postgres") != null);
     try testing.expect(std.mem.indexOf(u8, text, "mysql") != null);
 }
+
+test "check_sql: redactDsn hides passwords in URI and libpq conninfo without altering passwordless DSNs" {
+    const allocator = testing.allocator;
+
+    const uri = try cli.redactDsn(allocator, "postgres://admin:s3cr@t@db.example.com:5432/prod?sslmode=require");
+    defer allocator.free(uri);
+    try testing.expectEqualStrings("postgres://admin:***@db.example.com:5432/prod?sslmode=require", uri);
+
+    const mysql_uri = try cli.redactDsn(allocator, "mysql://root:p:w@d@127.0.0.1:3306/app");
+    defer allocator.free(mysql_uri);
+    try testing.expectEqualStrings("mysql://root:***@127.0.0.1:3306/app", mysql_uri);
+
+    const kv = try cli.redactDsn(allocator, "host=127.0.0.1 user=pg password=topsecret dbname=zent");
+    defer allocator.free(kv);
+    try testing.expectEqualStrings("host=127.0.0.1 user=pg password=*** dbname=zent", kv);
+
+    const kv_quoted = try cli.redactDsn(allocator, "host=127.0.0.1 password='my secret\\'pw' dbname=zent");
+    defer allocator.free(kv_quoted);
+    try testing.expectEqualStrings("host=127.0.0.1 password=*** dbname=zent", kv_quoted);
+
+    const sqlite_dsn = try cli.redactDsn(allocator, "sqlite::memory:");
+    defer allocator.free(sqlite_dsn);
+    try testing.expectEqualStrings("sqlite::memory:", sqlite_dsn);
+
+    // End-to-end: a failing connect with a password in `--dsn` must never echo
+    // the secret into stderr.
+    const failed = try runCli(allocator, &.{
+        "check_sql",
+        "--dsn",
+        "unsupported://admin:SUPERSECRET_PW@127.0.0.1:1/db",
+        "--sql",
+        "SELECT 1",
+    }, null);
+    try testing.expectEqual(cli.exit_unusable, failed.code);
+    try testing.expect(std.mem.indexOf(u8, failed.err(), "SUPERSECRET_PW") == null);
+    try testing.expect(std.mem.indexOf(u8, failed.err(), "admin:***@127.0.0.1:1/db") != null);
+}
+
+test "check_sql: parseMysqlDsn handles passwords with '@', query strings, and IPv6 hosts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p1 = try cli.parseMysqlDsn(a, "root:p@ss:word@127.0.0.1:3307/zent_db?charset=utf8mb4&tls=false");
+    try testing.expectEqualStrings("root", p1.user);
+    try testing.expectEqualStrings("p@ss:word", p1.pass);
+    try testing.expectEqualStrings("127.0.0.1", p1.host);
+    try testing.expectEqual(@as(u32, 3307), p1.port);
+    try testing.expectEqualStrings("zent_db", p1.db);
+
+    const p2 = try cli.parseMysqlDsn(a, "app:secret@[::1]:3306/mydb");
+    try testing.expectEqualStrings("app", p2.user);
+    try testing.expectEqualStrings("secret", p2.pass);
+    try testing.expectEqualStrings("::1", p2.host);
+    try testing.expectEqual(@as(u32, 3306), p2.port);
+    try testing.expectEqualStrings("mydb", p2.db);
+}

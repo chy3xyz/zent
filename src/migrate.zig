@@ -2242,11 +2242,14 @@ pub const MigrateFilesError = sql_driver.Error || std.Io.Dir.OpenError || std.Io
 /// requested direction (e.g. `.up.sql`). Filenames must begin with a positive
 /// integer version, optionally followed by an underscore and a description.
 fn parseMigrationFilename(name: []const u8, direction: []const u8) !?i64 {
-    const suffix = try std.heap.page_allocator.print(".{s}.sql", .{direction});
-    defer std.heap.page_allocator.free(suffix);
-    if (!std.mem.endsWith(u8, name, suffix)) return null;
+    if (!std.mem.endsWith(u8, name, ".sql")) return null;
+    const before_sql = name[0 .. name.len - ".sql".len];
+    if (before_sql.len < direction.len + 1) return null;
+    if (!std.mem.endsWith(u8, before_sql, direction)) return null;
+    const dot_idx = before_sql.len - direction.len - 1;
+    if (before_sql[dot_idx] != '.') return null;
 
-    const stem = name[0 .. name.len - suffix.len];
+    const stem = before_sql[0..dot_idx];
     const underscore_idx = std.mem.indexOfScalar(u8, stem, '_') orelse stem.len;
     const version_str = stem[0..underscore_idx];
 
@@ -2254,9 +2257,7 @@ fn parseMigrationFilename(name: []const u8, direction: []const u8) !?i64 {
     return std.fmt.parseInt(i64, version_str, 10) catch error.InvalidMigrationFilename;
 }
 
-fn fileChecksum(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
-    defer allocator.free(data);
+fn dataChecksum(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     // zig std renamed the CRC-32 catalog entry between 0.17 dev builds:
     // `Crc32` (dev.813 / CI) vs `@"CRC-32/ISO-HDLC"` (newer dev). Probe at
     // comptime so both std versions compile.
@@ -2267,11 +2268,57 @@ fn fileChecksum(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]c
     return try allocator.print("{x:0>8}", .{crc});
 }
 
+fn skipSqlQuoted(sql: []const u8, start: usize, quote: u8) usize {
+    var i = start + 1;
+    while (i < sql.len) {
+        if (sql[i] == quote) {
+            if (i + 1 < sql.len and sql[i + 1] == quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    return sql.len;
+}
+
+fn skipSqlBlockComment(sql: []const u8, start: usize) usize {
+    var depth: usize = 0;
+    var i = start;
+    while (i + 1 < sql.len) {
+        if (sql[i] == '/' and sql[i + 1] == '*') {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if (sql[i] == '*' and sql[i + 1] == '/') {
+            depth -= 1;
+            i += 2;
+            if (depth == 0) return i;
+            continue;
+        }
+        i += 1;
+    }
+    return sql.len;
+}
+
+fn skipSqlDollarQuoted(sql: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    while (i < sql.len and (std.ascii.isAlphanumeric(sql[i]) or sql[i] == '_')) : (i += 1) {}
+    if (i >= sql.len or sql[i] != '$') return null;
+    if (i > start + 1 and std.ascii.isDigit(sql[start + 1])) return null;
+    const delimiter = sql[start .. i + 1];
+    const body_end = std.mem.indexOfPos(u8, sql, i + 1, delimiter) orelse return sql.len;
+    return body_end + delimiter.len;
+}
+
 /// Split a SQL script into individual statements on unquoted `;` terminators.
-/// This is intentionally simple: it does not parse PL/pgSQL bodies or trigger
-/// definitions that contain nested semicolons. Complex procedural objects should
-/// be placed in separate migration files or use a tool that understands statement
-/// boundaries.
+/// Tracks `'strings'`, `"quoted identifiers"`, `` `backtick identifiers` ``,
+/// `--` line comments, nested `/* block comments */`, and PostgreSQL
+/// `$tag$...$tag$` dollar-quoted bodies so apostrophes/semicolons in comments
+/// or procedure bodies do not corrupt splitting, and comment-only segments are
+/// never emitted as empty statements.
 fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []const u8 {
     var statements = std.array_list.Managed([]const u8).init(allocator);
     errdefer {
@@ -2279,47 +2326,61 @@ fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []
         statements.deinit();
     }
 
-    var start: usize = 0;
-    var in_string = false;
-    var string_char: u8 = 0;
+    var start: ?usize = null;
     var i: usize = 0;
-    while (i < sql.len) : (i += 1) {
+    while (i < sql.len) {
         const c = sql[i];
-        if (in_string) {
-            if (c == string_char) {
-                if (i + 1 < sql.len and sql[i + 1] == string_char) {
-                    i += 1;
-                } else {
-                    in_string = false;
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            i += 1;
+            continue;
+        }
+        if (c == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            i = std.mem.indexOfScalarPos(u8, sql, i + 2, '\n') orelse sql.len;
+            continue;
+        }
+        if (c == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            i = skipSqlBlockComment(sql, i);
+            continue;
+        }
+        if (c == '\'' or c == '"' or c == '`') {
+            if (start == null) start = i;
+            i = skipSqlQuoted(sql, i, c);
+            continue;
+        }
+        if (c == '$') {
+            if (skipSqlDollarQuoted(sql, i)) |end| {
+                if (start == null) start = i;
+                i = end;
+                continue;
+            }
+        }
+        if (c == ';') {
+            if (start) |from| {
+                const stmt = std.mem.trim(u8, sql[from..i], " \t\r\n");
+                if (stmt.len > 0) {
+                    // Copy first, then append — not `append(try dupe(...))`. An
+                    // `append` OOM after a successful `dupe` would leak the copy,
+                    // because the errdefer above frees only what is already in
+                    // the list.
+                    const copy = try allocator.dupe(u8, stmt);
+                    errdefer allocator.free(copy);
+                    try statements.append(copy);
                 }
             }
-        } else if (c == '\'' or c == '"') {
-            in_string = true;
-            string_char = c;
-        } else if (c == ';') {
-            const stmt = std.mem.trim(u8, sql[start..i], " \t\r\n");
-            if (stmt.len > 0) {
-                // Copy first, then append — not `append(try dupe(...))`. An
-                // `append` OOM after a successful `dupe` would leak the copy,
-                // because the errdefer above frees only what is already in
-                // the list. The inline errdefer covers exactly that window;
-                // on success it is discarded, and the top errdefer then owns
-                // the copy like every other list item (no double free: a
-                // failed append never inserted it).
-                const copy = try allocator.dupe(u8, stmt);
-                errdefer allocator.free(copy);
-                try statements.append(copy);
-            }
-            start = i + 1;
+            start = null;
+            i += 1;
+            continue;
         }
+        if (start == null) start = i;
+        i += 1;
     }
-    const last = std.mem.trim(u8, sql[start..], " \t\r\n");
-    if (last.len > 0) {
-        // Same shape as the `;`-terminated branch above: the top errdefer
-        // owns the copy only once `append` succeeds.
-        const copy = try allocator.dupe(u8, last);
-        errdefer allocator.free(copy);
-        try statements.append(copy);
+    if (start) |from| {
+        const last = std.mem.trim(u8, sql[from..], " \t\r\n");
+        if (last.len > 0) {
+            const copy = try allocator.dupe(u8, last);
+            errdefer allocator.free(copy);
+            try statements.append(copy);
+        }
     }
     return statements.toOwnedSlice();
 }
@@ -2352,7 +2413,9 @@ fn readSingleMigrationFile(io: std.Io, allocator: std.mem.Allocator, dir_path: [
     const up_sql = try std.Io.Dir.cwd().readFileAlloc(io, up_path, allocator, .limited(1024 * 1024));
     errdefer allocator.free(up_sql);
 
-    const checksum = try fileChecksum(io, allocator, up_path);
+    // Hash the bytes already read into memory — avoids a redundant disk read
+    // and eliminates any TOCTOU window between the SQL and its recorded CRC.
+    const checksum = try dataChecksum(allocator, up_sql);
     errdefer allocator.free(checksum);
 
     const stem = name[0 .. name.len - ".up.sql".len];
@@ -2519,6 +2582,51 @@ pub fn rollbackFilesWithOptions(
     steps: usize,
     opts: FileMigrationOptions,
 ) MigrateFilesError!void {
+    if (opts.dry_run) {
+        // Dry-run must not execute any DDL or DML: probe whether the history
+        // table exists via catalog introspection (avoiding a failing SELECT
+        // that would warn on SQLite or abort a caller transaction on PG).
+        const has_history = blk: {
+            var history_cols = getExistingColumns(allocator, driver, "zent_schema_migrations") catch |err| switch (err) {
+                error.UnsupportedDialect => break :blk true,
+                error.InvalidTableName, error.IndexCatalogUnavailable, error.ForeignKeyCatalogUnavailable => unreachable,
+                else => |e| return e,
+            };
+            defer freeExistingColumns(allocator, &history_cols);
+            break :blk history_cols.items.len > 0;
+        };
+        if (!has_history) {
+            std.debug.print("-- Dry-run: no applied migrations to roll back from {s}\n", .{dir_path});
+            return;
+        }
+        const applied = try appliedMigrations(allocator, driver);
+        defer freeAppliedMigrations(allocator, applied);
+        if (applied.len == 0) {
+            std.debug.print("-- Dry-run: no applied migrations to roll back from {s}\n", .{dir_path});
+            return;
+        }
+        const files = try readMigrationDir(io, allocator, dir_path);
+        defer freeMigrationFiles(allocator, files);
+
+        var planned: usize = 0;
+        var i: usize = applied.len;
+        while (i > 0 and planned < steps) {
+            i -= 1;
+            const version = applied[i].version;
+            const mf = for (files) |f| {
+                if (f.version == version) break f;
+            } else continue;
+
+            if (mf.down_sql != null) {
+                std.debug.print("-- Dry-run: would roll back {s} (version {d})\n", .{ mf.name, mf.version });
+                planned += 1;
+            } else if (!opts.allow_missing_down) {
+                return error.MissingDownMigration;
+            }
+        }
+        return;
+    }
+
     // Cross-process exclusion; a rollback races the same DDL checks as an
     // apply, so it takes the same lock.
     const lock_held = try lockMigration(driver, opts.lock_timeout_ms);
@@ -7997,4 +8105,72 @@ test "migrateSchema warns once per degraded column, vector and .SqlType override
     WarnCapture.reset();
     try migrateSchema(allocator, drv.asDriver(), infos);
     try std.testing.expectEqual(@as(usize, 2), WarnCapture.occurrences(" declares the "));
+}
+
+test "splitSqlStatements handles comments with apostrophes/semicolons, backticks, dollar-quoting, and trailing comments" {
+    const allocator = std.testing.allocator;
+    const script =
+        \\-- Add user's profile table; note the apostrophe and semicolon
+        \\CREATE TABLE profile (id INTEGER PRIMARY KEY);
+        \\/* Nested /* comment; with 'quotes' */ still a comment; */
+        \\CREATE TABLE `my;table` (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'a;b''c');
+        \\CREATE FUNCTION f() RETURNS int AS $body$ SELECT 1; $body$ LANGUAGE sql;
+        \\-- trailing comment must not become an empty statement
+    ;
+    const stmts = try splitSqlStatements(allocator, script);
+    defer {
+        for (stmts) |s| allocator.free(s);
+        allocator.free(stmts);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), stmts.len);
+    try std.testing.expectEqualStrings("CREATE TABLE profile (id INTEGER PRIMARY KEY)", stmts[0]);
+    try std.testing.expectEqualStrings("CREATE TABLE `my;table` (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'a;b''c')", stmts[1]);
+    try std.testing.expectEqualStrings("CREATE FUNCTION f() RETURNS int AS $body$ SELECT 1; $body$ LANGUAGE sql", stmts[2]);
+}
+
+test "rollbackFilesWithOptions honors dry_run without executing down SQL" {
+    const allocator = std.testing.allocator;
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(dir_path);
+
+    const up_path = try allocator.print("{s}/001_init.up.sql", .{dir_path});
+    defer allocator.free(up_path);
+    const down_path = try allocator.print("{s}/001_init.down.sql", .{dir_path});
+    defer allocator.free(down_path);
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = up_path,
+        .data = "CREATE TABLE dry_rb_items (id INTEGER PRIMARY KEY);",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = down_path,
+        .data = "DROP TABLE dry_rb_items;",
+    });
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    // Dry-run on an empty database (no history table yet) must succeed without creating it.
+    try rollbackFilesWithOptions(std.testing.io, allocator, drv.asDriver(), dir_path, 1, .{ .dry_run = true });
+
+    try migrateFromFiles(std.testing.io, allocator, drv.asDriver(), dir_path);
+    _ = try drv.exec("INSERT INTO dry_rb_items (id) VALUES (1)", &.{});
+
+    // Dry-run rollback must NOT drop the table or remove the migration record.
+    try rollbackFilesWithOptions(std.testing.io, allocator, drv.asDriver(), dir_path, 1, .{ .dry_run = true });
+
+    var rows = try drv.query("SELECT COUNT(*) FROM dry_rb_items", &.{});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 1), row.getInt(0).?);
+
+    const applied = try appliedMigrations(allocator, drv.asDriver());
+    defer freeAppliedMigrations(allocator, applied);
+    try std.testing.expectEqual(@as(usize, 1), applied.len);
 }
