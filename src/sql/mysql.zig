@@ -1357,13 +1357,17 @@ pub const MySQLRows = struct {
 
     fn columnName(ptr: *anyopaque, index: usize) []const u8 {
         const self: *MySQLRows = @ptrCast(@alignCast(ptr));
-        return std.mem.span(self.fields[@intCast(index)].name);
+        if (index >= self.num_fields) return "";
+        const name = self.fields[index].name;
+        if (name == null) return "";
+        return std.mem.span(name);
     }
 
     /// The column's text as bound by the last fetch, or null when the cell is
     /// NULL. getBool/getInt/getFloat parse from this one copy; isNull cannot
     /// share it (it reads `null_indicators`, not the row bind).
     fn textOf(self: *MySQLRows, index: usize) ?[]const u8 {
+        if (index >= self.num_fields) return null;
         const binds = self.row_bind orelse return null;
         if (binds[index].is_null.* != 0) return null;
         const sb = self.string_buffers.?;
@@ -1401,7 +1405,7 @@ pub const MySQLRows = struct {
 
     fn isNull(ptr: *anyopaque, index: usize) bool {
         const self: *MySQLRows = @ptrCast(@alignCast(ptr));
-        if (self.row_bind == null) return true;
+        if (index >= self.num_fields or self.row_bind == null) return true;
         const ni = self.null_indicators.?;
         return ni.items[index] != 0;
     }
@@ -1441,10 +1445,29 @@ fn prepareMySQLStmt(drv: *MySQLDriver, sql: []const u8) !*c.MYSQL_STMT {
 /// round-trips that way through the string bind path.
 fn parseIntText(text: []const u8) ?i64 {
     if (std.fmt.parseInt(i64, text, 10)) |v| return v else |_| {}
+    // Exact fast path for fixed-point DECIMAL integers like `9223372036854775807.0000`:
+    // avoids IEEE-754 f64 precision loss above 2^53 and keeps bounds exact.
+    if (std.mem.indexOfScalar(u8, text, '.')) |dot| {
+        const frac = text[dot + 1 ..];
+        var all_zero = frac.len > 0;
+        for (frac) |ch| {
+            if (ch != '0') {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
+            return std.fmt.parseInt(i64, text[0..dot], 10) catch null;
+        }
+    }
     const f = std.fmt.parseFloat(f64, text) catch return null;
-    if (f != @trunc(f)) return null;
-    if (f < @as(f64, @floatFromInt(std.math.minInt(i64))) or
-        f > @as(f64, @floatFromInt(std.math.maxInt(i64)))) return null;
+    if (!std.math.isFinite(f) or f != @trunc(f)) return null;
+    // In IEEE-754 f64, `minInt(i64)` (-2^63) is exact, while `@floatFromInt(maxInt(i64))`
+    // rounds UP to +2^63 (9223372036854775808.0). Strictly `< +2^63` is required
+    // so `@intFromFloat(f)` never panics on `2^63`.
+    const min_i64_f: f64 = @floatFromInt(std.math.minInt(i64));
+    const max_i64_exclusive_f: f64 = 9223372036854775808.0; // 2^63
+    if (f < min_i64_f or f >= max_i64_exclusive_f) return null;
     return @intFromFloat(f);
 }
 
@@ -1662,6 +1685,25 @@ test "MySQL: tx deinit keeps in_tx set when the rollback fails" {
     MySQLTx.deinit(tx);
     try std.testing.expect(!drv.dead);
     try std.testing.expect(drv.inTransaction());
+}
+
+test "MySQL: parseIntText preserves full i64 DECIMAL precision and rejects 2^63 without panic" {
+    try std.testing.expectEqual(@as(?i64, 15), parseIntText("15.0000"));
+    try std.testing.expectEqual(@as(?i64, -42), parseIntText("-42.00"));
+    try std.testing.expectEqual(@as(?i64, 9007199254740993), parseIntText("9007199254740993.0000"));
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), parseIntText("9223372036854775807.0000"));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseIntText("-9223372036854775808.0000"));
+    try std.testing.expectEqual(@as(?i64, 1000), parseIntText("1e3"));
+
+    // 2^63 rounds to `@floatFromInt(maxInt(i64))` in f64; previously `f > max`
+    // failed to reject it and `@intFromFloat(f)` panicked at runtime.
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("9223372036854775808.0"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("9.223372036854775808e18"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("1e100"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("-1e100"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("15.5"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("NaN"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("inf"));
 }
 
 /// A real libmariadb handle that was never connected. Every C call on it fails

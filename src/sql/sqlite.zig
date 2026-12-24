@@ -1042,6 +1042,7 @@ const SQLiteRows = struct {
     fn columnName(ptr: *anyopaque, index: usize) []const u8 {
         const self: *SQLiteRows = @ptrCast(@alignCast(ptr));
         const name = c.sqlite3_column_name(self.stmt, @intCast(index));
+        if (name == null) return "";
         return std.mem.span(name);
     }
 
@@ -1097,7 +1098,8 @@ const SQLiteRows = struct {
         if (c.sqlite3_column_type(self.stmt, @intCast(index)) == c.SQLITE_NULL) return null;
         const text = c.sqlite3_column_text(self.stmt, @intCast(index));
         const len = c.sqlite3_column_bytes(self.stmt, @intCast(index));
-        if (text == null) return null;
+        if (len == 0) return "";
+        if (text == null or len < 0) return null;
         return text[0..@intCast(len)];
     }
 
@@ -1106,7 +1108,10 @@ const SQLiteRows = struct {
         if (c.sqlite3_column_type(self.stmt, @intCast(index)) == c.SQLITE_NULL) return null;
         const blob = c.sqlite3_column_blob(self.stmt, @intCast(index));
         const len = c.sqlite3_column_bytes(self.stmt, @intCast(index));
-        if (blob == null) return null;
+        // SQLite's C API returns a NULL pointer for a zero-length non-NULL BLOB
+        // (`X''`); returning `&.{}` preserves the distinction from SQL NULL.
+        if (len == 0) return "";
+        if (blob == null or len < 0) return null;
         const ptr_u8: [*]const u8 = @ptrCast(blob);
         return ptr_u8[0..@intCast(len)];
     }
@@ -2172,4 +2177,34 @@ test "SQLite: beginSavepoint OOM leaves no orphan savepoint on the connection" {
     // succeed instead of failing with "no such savepoint".
     try std.testing.expectError(error.SqliteExecFailed, drv.exec("RELEASE \"oom_sp\"", &.{}));
     try tx.rollback();
+}
+
+test "SQLite: zero-length non-NULL BLOB reads as empty slice and out-of-range columnName is empty" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE empty_blob_t (id INTEGER PRIMARY KEY, b BLOB, nb BLOB)", &.{});
+    _ = try drv.exec(
+        "INSERT INTO empty_blob_t (id, b, nb) VALUES (1, ?, ?)",
+        &.{ .{ .bytes = "" }, .null },
+    );
+
+    var rows = try drv.query("SELECT b, nb FROM empty_blob_t WHERE id = 1", &.{});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+
+    // Non-NULL empty BLOB (`X''`): SQLite returns NULL pointer + len 0 from
+    // sqlite3_column_blob, which must still decode as an empty non-null slice.
+    try std.testing.expect(!row.isNull(0));
+    const empty_blob = row.getBlob(0) orelse return error.UnexpectedNullBlob;
+    try std.testing.expectEqual(@as(usize, 0), empty_blob.len);
+
+    // Genuine SQL NULL must still return null.
+    try std.testing.expect(row.isNull(1));
+    try std.testing.expectEqual(@as(?[]const u8, null), row.getBlob(1));
+
+    // Out-of-range columnName must not crash on NULL from sqlite3_column_name.
+    try std.testing.expectEqualStrings("b", row.columnName(0));
+    try std.testing.expectEqualStrings("", row.columnName(99));
 }

@@ -1466,7 +1466,9 @@ const PostgresRows = struct {
 
     fn columnName(ptr: *anyopaque, index: usize) []const u8 {
         const self: *PostgresRows = @ptrCast(@alignCast(ptr));
+        if (self.num_fields <= 0 or index >= @as(usize, @intCast(self.num_fields))) return "";
         const name = c.PQfname(self.result, @intCast(index));
+        if (name == null) return "";
         return std.mem.span(name);
     }
 
@@ -1507,6 +1509,7 @@ const PostgresRows = struct {
         if (val == null) return null;
         // PQgetlength, not the span: a text result is sliced by its length.
         const length = c.PQgetlength(self.result, self.currentRow(), @intCast(index));
+        if (length < 0) return null;
         const raw = val[0..@intCast(length)];
         if (!self.isByteaColumn(index)) return raw;
         return self.decodedBytea(index, raw);
