@@ -511,8 +511,26 @@ fn getRootClient(client_or_accessor: anytype) RootClientType(@TypeOf(client_or_a
         return client_or_accessor;
     }
     if (@hasDecl(T, "entity_info") and @hasField(T, "driver") and @hasField(T, "allocator")) {
-        const infos = getInfos(T);
-        return client_mod.makeClient(infos, client_or_accessor.allocator, client_or_accessor.driver);
+        const infos = comptime getInfos(T);
+        var root = client_mod.makeClient(infos, client_or_accessor.allocator, client_or_accessor.driver);
+        // Preserve runtime security & observability state carried by the
+        // accessor (`interceptors`, `privacy_ctx`, `logger`, `hooks`): dropping
+        // them here would silently bypass tenant scoping / privacy policies
+        // inside `withTx(client.<entity>, ...)`. `owns_interceptors` stays
+        // false because the chain is borrowed from the caller's root client.
+        root.logger = client_or_accessor.logger;
+        root.interceptors = client_or_accessor.interceptors;
+        root.owns_interceptors = false;
+        inline for (infos) |info| {
+            const fname = comptime graph_mod.toSnakeCase(info.name);
+            @field(root, fname).logger = client_or_accessor.logger;
+            @field(root, fname).privacy_ctx = client_or_accessor.privacy_ctx;
+            @field(root, fname).interceptors = client_or_accessor.interceptors;
+            if (comptime std.mem.eql(u8, info.name, T.entity_info.name)) {
+                @field(root, fname).hooks = client_or_accessor.hooks;
+            }
+        }
+        return root;
     }
     @compileError("Cannot resolve Root Client from type " ++ @typeName(T));
 }
@@ -562,6 +580,30 @@ pub fn withTx(
     try tx.commit();
 }
 
+/// Format `<quoted_col> + ?` for `increment` / `updateWithVersion` so SQL
+/// reserved-word column names (`order`, `group`, `check`, ...) stay valid on
+/// every dialect.
+fn quotedAddExprAlloc(allocator: std.mem.Allocator, dialect: @import("../base/dialect.zig").Dialect, col: []const u8) ![]u8 {
+    var qbuf: [256]u8 = undefined;
+    if (dialect.quoteIdent(&qbuf, col)) |quoted| {
+        return try allocator.print("{s} + ?", .{quoted});
+    } else |err| switch (err) {
+        error.NoSpaceLeft => {
+            const quote: u8 = if (dialect.kind() == .mysql) '`' else '"';
+            var out = std.array_list.Managed(u8).init(allocator);
+            errdefer out.deinit();
+            try out.append(quote);
+            for (col) |ch| {
+                try out.append(ch);
+                if (ch == quote) try out.append(ch);
+            }
+            try out.append(quote);
+            try out.appendSlice(" + ?");
+            return out.toOwnedSlice();
+        },
+    }
+}
+
 /// Atomically increment (or decrement if delta < 0) a numeric field for rows matching `predicates`.
 /// Returns rows affected.
 /// Increment `field_name` by `delta` on rows matching `predicates`.
@@ -579,7 +621,8 @@ pub fn increment(
     var upd = accessor.Update();
     defer upd.deinit();
     const col = comptime graph_mod.columnName(@TypeOf(accessor).entity_info, field_name);
-    const expr = comptime col ++ " + ?";
+    const expr = try quotedAddExprAlloc(accessor.allocator, accessor.driver.dialect(), col);
+    defer accessor.allocator.free(expr);
     _ = try upd.setExprArgs(field_name, expr, &.{.{ .int = delta }});
     _ = try upd.Where(predicates);
     const affected = try upd.Save();
@@ -980,7 +1023,8 @@ pub fn updateWithVersion(
     }
 
     const col = comptime graph_mod.columnName(@TypeOf(accessor).entity_info, version_field);
-    const expr = comptime col ++ " + ?";
+    const expr = try quotedAddExprAlloc(accessor.allocator, accessor.driver.dialect(), col);
+    defer accessor.allocator.free(expr);
     _ = try upd.setExprArgs(version_field, expr, &.{.{ .int = 1 }});
 
     _ = try upd.Where(predicates);
@@ -2535,4 +2579,117 @@ test "crud_helpers: paginated/cursorPage avoid integer overflow, honor StorageKe
     const narrow = Narrow{ .score = -42, .big = std.math.maxInt(u64) };
     try std.testing.expectEqual(@as(?i64, -42), getEntityCursorVal(Narrow, &narrow, "score"));
     try std.testing.expectEqual(@as(?i64, null), getEntityCursorVal(Narrow, &narrow, "big"));
+}
+
+test "crud_helpers: withTx on entity accessor preserves interceptors and privacy context" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const intercept = @import("../runtime/intercept.zig");
+    const privacy = @import("../privacy/policy.zig");
+
+    const TenantDoc = Schema("TenantDoc", .{
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.String("title"),
+        },
+        .policy = .{
+            .rules = &.{
+                privacy.Filter(struct {
+                    const allow_all = sql_builder.Raw("1 = 1");
+                    const deny_all = sql_builder.Raw("1 = 0");
+                    fn filter(ctx: privacy.PrivacyContext) ?*const anyopaque {
+                        // Require privacy_ctx.user_id == 42 to see rows; if
+                        // withTx dropped privacy_ctx, user_id would be null
+                        // and `1 = 0` would filter out every row.
+                        return if (ctx.user_id == 42) @ptrCast(&allow_all) else @ptrCast(&deny_all);
+                    }
+                }.filter),
+            },
+        },
+    });
+    const info = comptime fromSchema(TenantDoc);
+    const infos = &[_]graph_mod.TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+
+    var root = client_mod.makeClient(infos, allocator, driver);
+    defer client_mod.DeinitClient(infos, &root);
+
+    // Seed rows belonging to two tenants before registering the tenant interceptor.
+    {
+        var d1 = try create(root.tenant_doc.withContext(.{ .user_id = 42 }), .{ .tenant_id = 1, .title = "t1-secret" });
+        defer deinitEntity(infos, info, &d1, allocator);
+        var d2 = try create(root.tenant_doc.withContext(.{ .user_id = 42 }), .{ .tenant_id = 2, .title = "t2-secret" });
+        defer deinitEntity(infos, info, &d2, allocator);
+    }
+
+    const TenantScope = struct {
+        fn run(_: ?*anyopaque, q: *intercept.QueryView) anyerror!void {
+            try q.whereEq("tenant_id", .{ .int = 1 });
+        }
+    };
+    try client_mod.UseInterceptor(infos, &root, .{ .intercept = TenantScope.run });
+
+    const scoped_accessor = root.tenant_doc.withContext(.{ .user_id = 42 });
+    const Tx = client_mod.TxClient(infos);
+
+    const CheckTx = struct {
+        seen_count: *usize,
+        pub fn run(self: @This(), tx: *Tx) !void {
+            // Privacy filter requires `user_id == 42` (otherwise `1 = 0`),
+            // and the interceptor restricts rows to `tenant_id = 1` (otherwise 2 rows).
+            var rows = try all(tx.client.tenant_doc, .{});
+            defer deinitRows(infos, info, &rows, allocator);
+            self.seen_count.* = rows.items.len;
+            if (rows.items.len != 1 or !std.mem.eql(u8, rows.items[0].title, "t1-secret")) {
+                return error.TenantLeak;
+            }
+        }
+    };
+    var seen_count: usize = 0;
+    try withTx(scoped_accessor, CheckTx{ .seen_count = &seen_count });
+    try std.testing.expectEqual(@as(usize, 1), seen_count);
+}
+
+test "crud_helpers: increment and updateWithVersion quote SQL reserved-word column names" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const ReservedItem = Schema("ReservedItem", .{
+        .fields = &.{
+            field.Int("order").Default(1),
+            field.Int("check").Default(1),
+        },
+    });
+    const info = comptime fromSchema(ReservedItem);
+    const infos = &[_]graph_mod.TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+
+    const client = client_mod.makeClient(infos, allocator, driver);
+    var created = try create(client.reserved_item, .{ .order = 10, .check = 1 });
+    defer deinitEntity(infos, info, &created, allocator);
+    const id_pred = client.reserved_item.predicates.idEQ(.{ .int = created.id });
+
+    try std.testing.expectEqual(@as(usize, 1), try increment(client.reserved_item, "order", 5, .{id_pred}));
+    try std.testing.expectEqual(@as(usize, 1), try updateWithVersion(client.reserved_item, .{ .order = 20 }, .{id_pred}, "check", 1));
+
+    var fetched = (try first(client.reserved_item, .{id_pred})) orelse return error.ExpectedRow;
+    defer deinitEntity(infos, info, &fetched, allocator);
+    try std.testing.expectEqual(@as(i64, 20), fetched.order);
+    try std.testing.expectEqual(@as(i64, 2), fetched.check);
 }

@@ -591,10 +591,16 @@ pub fn UseInterceptor(comptime infos: []const TypeInfo, self: *Client(infos), i:
     if (self.interceptors == null) {
         const chain = try self.allocator.create(intercept.InterceptorChain);
         chain.* = intercept.InterceptorChain.init(self.allocator);
+        errdefer {
+            chain.deinit();
+            self.allocator.destroy(chain);
+        }
+        try chain.use(i);
         self.interceptors = chain;
         self.owns_interceptors = true;
+    } else {
+        try self.interceptors.?.use(i);
     }
-    try self.interceptors.?.use(i);
     inline for (infos) |info| {
         const field_name = comptime structFieldName(info.name);
         @field(self, field_name).interceptors = self.interceptors;
@@ -2410,4 +2416,39 @@ test "beginTx: propagates root client interceptors and assigns distinct names to
     defer root.nested_sp_item.deinitRows(&rows);
     try std.testing.expectEqual(@as(usize, 1), rows.items.len);
     try std.testing.expectEqualStrings("sp1_kept", rows.items[0].name);
+}
+
+test "UseInterceptor OOM during first registration leaves client clean without leaking chain" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const OomItem = Schema("OomItem", .{ .fields = &.{field.String("name")} });
+    const info = comptime fromSchema(OomItem);
+    const infos = comptime &[_]TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(std.testing.allocator, ":memory:");
+    defer drv.close();
+
+    const noop = struct {
+        fn f(_: ?*anyopaque, _: *intercept.QueryView) anyerror!void {}
+    }.f;
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator, d: sql_driver.Driver) !void {
+            var c = makeClient(infos, alloc, d);
+            UseInterceptor(infos, &c, .{ .intercept = noop }) catch |err| {
+                // Failed first registration must leave client unowned and clean
+                // even if caller does not call DeinitClient on failure.
+                try std.testing.expect(c.interceptors == null);
+                try std.testing.expect(!c.owns_interceptors);
+                return err;
+            };
+            defer DeinitClient(infos, &c);
+            try std.testing.expect(c.interceptors != null);
+            try std.testing.expect(c.owns_interceptors);
+            try std.testing.expect(c.oom_item.interceptors == c.interceptors);
+        }
+    }.run, .{drv.asDriver()});
 }

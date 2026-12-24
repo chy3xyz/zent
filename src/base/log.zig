@@ -31,17 +31,17 @@ pub const Level = enum { err, warn, info, debug };
 /// you keep.
 pub const Sink = *const fn (level: Level, message: []const u8) void;
 
-var installed: ?Sink = null;
+var installed: std.atomic.Value(?Sink) = .init(null);
 
 /// Install a sink, or `null` to go back to `std.log`.
 pub fn setSink(sink: ?Sink) void {
-    installed = sink;
+    installed.store(sink, .release);
 }
 
 /// Whether a sink is installed — the default path is `std.log`, and a caller
 /// that only wants the default has nothing to do.
 pub fn hasSink() bool {
-    return installed != null;
+    return installed.load(.acquire) != null;
 }
 
 /// Format `fmt`/`args` and hand the line to the sink, or forward to `std.log`.
@@ -50,7 +50,7 @@ pub fn hasSink() bool {
 /// the first 1024 bytes still name the table and the reason, and losing the
 /// line entirely would hide the condition it reports.
 pub fn emit(comptime level: Level, comptime fmt: []const u8, args: anytype) void {
-    const sink = installed orelse {
+    const sink = installed.load(.acquire) orelse {
         // The original spelling, so the default output is unchanged.
         return switch (level) {
             .err => std.log.err(fmt, args),
