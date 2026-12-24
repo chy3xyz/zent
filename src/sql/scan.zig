@@ -436,28 +436,51 @@ pub fn scanRowNamedLenientMapped(comptime T: type, allocator: std.mem.Allocator,
     return scanRowNamedImpl(T, allocator, row, columns, null, true, false);
 }
 
-/// Shared body of the name-resolved scanners. `lenient` picks the NULL /
-/// type-mismatch contract: strict keeps `zeroInit` and fails on a NULL,
-/// lenient uses `defaultInit`, tolerates a NULL or an ill-fitting value, and
-/// hands back owned string defaults (see `scanRowLenientWithArena`).
-/// `require_columns` fails with `error.MissingColumn` when a data field has
-/// no matching result column — report DTOs want that; entity `Select`
-/// projections leave it false so unselected fields stay at zero. An empty
-/// `columns` slice means "field name is the column name".
-fn scanRowNamedImpl(
+/// Pre-resolved column indices for a named struct scan. Compute once on the
+/// first row of a result set via `resolveNamedColumns` and pass to
+/// `scanRowWithPlan` for every row to avoid repeating O(fields × cols)
+/// `columnName` vtable lookups per row. Zero heap allocation.
+pub fn NamedColumnPlan(comptime T: type) type {
+    const info = @typeInfo(T);
+    if (info != .@"struct") @compileError("NamedColumnPlan supports structs only");
+    return struct {
+        indices: [info.@"struct".field_names.len]?usize,
+    };
+}
+
+/// Resolve every data field of `T` to its result-set column index once.
+/// Pass an empty `columns` slice when Zig field names match SQL column names.
+pub fn resolveNamedColumns(comptime T: type, row: Row, columns: []const ColumnMap) NamedColumnPlan(T) {
+    @setEvalBranchQuota(budget.flat);
+    const info = @typeInfo(T);
+    if (info != .@"struct") @compileError("resolveNamedColumns supports structs only");
+    var plan: NamedColumnPlan(T) = .{ .indices = undefined };
+    inline for (info.@"struct".field_names, 0..) |field_name, fi| {
+        if (comptime isSyntheticField(field_name)) {
+            plan.indices[fi] = null;
+        } else {
+            const lookup = mappedColumn(columns, field_name) orelse field_name;
+            plan.indices[fi] = findColumnIndex(row, lookup);
+        }
+    }
+    return plan;
+}
+
+/// Scan a row using a `NamedColumnPlan(T)` resolved on the first row of the
+/// result set. Shares the exact `lenient` / `require_columns` / `errdefer`
+/// contract of `scanRowNamed*`.
+pub fn scanRowWithPlan(
     comptime T: type,
     allocator: std.mem.Allocator,
     row: Row,
-    columns: []const ColumnMap,
+    plan: *const NamedColumnPlan(T),
     json_arena: ?*std.heap.ArenaAllocator,
     comptime lenient: bool,
     comptime require_columns: bool,
 ) !T {
-    // Two per-field `inline for`s (index resolve + scan) plus `scanColumn`
-    // switches — the path that blew the default quota on a 120-field DTO.
     @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
-    if (info != .@"struct") @compileError("scanRowNamed supports structs only");
+    if (info != .@"struct") @compileError("scanRowWithPlan supports structs only");
     var value: T = if (lenient) defaultInit(T) else zeroInit(T);
     var scanned: usize = 0;
     // Same contract as `scanRowWithArena`: the fields below `scanned` are owned
@@ -465,29 +488,13 @@ fn scanRowNamedImpl(
     // it are untouched — and must not be read.
     errdefer freeScannedFields(T, allocator, &value, scanned);
 
-    // Resolve every data field's column index once up front. The previous
-    // per-field `mappedColumn` + `findColumnIndex` walk was O(fields × cols)
-    // with a vtable call on every probe; the layout is fixed for this row, so
-    // one pass is enough. Callers that scan many rows of the same shape still
-    // pay this once per row — a cross-row cache lives at the join/eager sites.
-    const field_count = comptime info.@"struct".field_names.len;
-    var col_indices: [field_count]?usize = undefined;
-    inline for (info.@"struct".field_names, 0..) |field_name, fi| {
-        if (comptime isSyntheticField(field_name)) {
-            col_indices[fi] = null;
-        } else {
-            const lookup = mappedColumn(columns, field_name) orelse field_name;
-            col_indices[fi] = findColumnIndex(row, lookup);
-        }
-    }
-
     inline for (info.@"struct".field_names, info.@"struct".field_types, 0..) |field_name, field_type, fi| {
         if (comptime std.mem.eql(u8, field_name, "json_arena")) {
             @field(value, field_name) = json_arena;
         } else if (comptime isSyntheticField(field_name)) {
             @field(value, field_name) = .{};
         } else {
-            if (col_indices[fi]) |idx| {
+            if (plan.indices[fi]) |idx| {
                 if (row.isNull(idx)) {
                     if (lenient) {
                         @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));
@@ -515,6 +522,27 @@ fn scanRowNamedImpl(
         }
     }
     return value;
+}
+
+/// Shared body of the name-resolved scanners. `lenient` picks the NULL /
+/// type-mismatch contract: strict keeps `zeroInit` and fails on a NULL,
+/// lenient uses `defaultInit`, tolerates a NULL or an ill-fitting value, and
+/// hands back owned string defaults (see `scanRowLenientWithArena`).
+/// `require_columns` fails with `error.MissingColumn` when a data field has
+/// no matching result column — report DTOs want that; entity `Select`
+/// projections leave it false so unselected fields stay at zero. An empty
+/// `columns` slice means "field name is the column name".
+fn scanRowNamedImpl(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    row: Row,
+    columns: []const ColumnMap,
+    json_arena: ?*std.heap.ArenaAllocator,
+    comptime lenient: bool,
+    comptime require_columns: bool,
+) !T {
+    const plan = resolveNamedColumns(T, row, columns);
+    return scanRowWithPlan(T, allocator, row, &plan, json_arena, lenient, require_columns);
 }
 
 /// Like scanRow but uses the column `offset` to map struct fields to
@@ -1789,4 +1817,81 @@ test "named scan specializes a wide struct without blowing the comptime quota" {
     const v = try scanRowNamedLenient(Wide, allocator, row);
     try std.testing.expectEqual(@as(i64, 1), v.f0);
     try std.testing.expectEqual(@as(i64, 1), v.f119);
+}
+
+test "scanRowWithPlan resolves column names once across multiple rows" {
+    const Dto = struct {
+        total: i64,
+        label: []const u8,
+    };
+    const CountingRow = struct {
+        names: []const []const u8,
+        ints: []const ?i64,
+        texts: []const ?[]const u8,
+        name_calls: usize = 0,
+
+        fn columnCountFn(ptr: *anyopaque) usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.names.len;
+        }
+        fn columnNameFn(ptr: *anyopaque, idx: usize) []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.name_calls += 1;
+            return self.names[idx];
+        }
+        fn getIntFn(ptr: *anyopaque, idx: usize) ?i64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.ints[idx];
+        }
+        fn getFloatFn(_: *anyopaque, _: usize) ?f64 {
+            return null;
+        }
+        fn getTextFn(ptr: *anyopaque, idx: usize) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.texts[idx];
+        }
+        fn getBlobFn(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn getBoolFn(_: *anyopaque, _: usize) ?bool {
+            return null;
+        }
+        fn isNullFn(_: *anyopaque, _: usize) bool {
+            return false;
+        }
+        const vt = Row.VTable{
+            .columnCount = columnCountFn,
+            .columnName = columnNameFn,
+            .getInt = getIntFn,
+            .getFloat = getFloatFn,
+            .getText = getTextFn,
+            .getBlob = getBlobFn,
+            .getBool = getBoolFn,
+            .isNull = isNullFn,
+        };
+    };
+
+    const alloc = std.testing.allocator;
+    const names = [_][]const u8{ "label", "total" };
+    var data = CountingRow{
+        .names = &names,
+        .ints = &[_]?i64{ null, 10 },
+        .texts = &[_]?[]const u8{ "a", null },
+    };
+    const row = Row{ .ptr = &data, .vtable = &CountingRow.vt };
+
+    const plan = resolveNamedColumns(Dto, row, &.{});
+    const calls_after_resolve = data.name_calls;
+    try std.testing.expect(calls_after_resolve > 0);
+
+    for (0..5) |i| {
+        const ints = [_]?i64{ null, @intCast(i + 1) };
+        data.ints = &ints;
+        const item = try scanRowWithPlan(Dto, alloc, row, &plan, null, false, true);
+        defer freeDto(Dto, alloc, &item);
+        try std.testing.expectEqual(@as(i64, @intCast(i + 1)), item.total);
+        try std.testing.expectEqualStrings("a", item.label);
+    }
+    // Reusing `plan` must not re-query column names on subsequent rows.
+    try std.testing.expectEqual(calls_after_resolve, data.name_calls);
 }

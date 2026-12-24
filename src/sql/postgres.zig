@@ -251,10 +251,12 @@ pub const PostgresDriver = struct {
     /// Named prepared statements created by the cache survive `RESET ALL`.
     pub fn resetSession(self: *PostgresDriver) !void {
         try self.ensureAlive();
-        try self.execSimple("SELECT pg_advisory_unlock_all()");
-        try self.execSimple("DISCARD TEMP");
-        try self.execSimple("RESET ALL");
-        try self.execSimple("SET client_encoding TO 'UTF8'");
+        // Execute all four cleanup statements in one simple-query round trip
+        // (PQexec runs semicolon-separated commands sequentially and returns
+        // the first error or the final status).
+        try self.execSimple(
+            "SELECT pg_advisory_unlock_all(); DISCARD TEMP; RESET ALL; SET client_encoding TO 'UTF8'",
+        );
         self.current_statement_timeout_ms = null;
         self.session_dirty = false;
     }
@@ -364,97 +366,188 @@ pub const PostgresDriver = struct {
         self.current_statement_timeout_ms = desired;
     }
 
-    /// Free all parameters that were allocated (int, float, string, bytes).
-    /// Bool params point to static "t"/"f" strings and are not freed.
-    /// Uses the saved allocation length (NOT std.mem.span) so that values
-    /// containing embedded NULs are freed correctly.
-    fn freeParams(
-        allocator: std.mem.Allocator,
-        paramValues: std.ArrayListUnmanaged(?[*:0]const u8),
-        owned_lens: *std.ArrayListUnmanaged(?usize),
-    ) void {
-        for (paramValues.items, 0..) |pv, i| {
-            if (pv) |_| {
-                if (owned_lens.items[i]) |len| {
-                    // The allocated buffer started at pv; we know its size.
-                    const base: [*]u8 = @ptrCast(@constCast(pv));
-                    allocator.free(base[0..len]);
+    /// NUL-terminated view of a SQL string for libpq. SQL shorter than
+    /// `stack_cap` (the common case) is copied onto the caller's stack with
+    /// zero heap allocation; longer statements fall back to `allocator`.
+    /// Must be initialized in-place so `ptr` stays anchored to `stack_buf`.
+    const SqlZ = struct {
+        const stack_cap = 2048;
+        stack_buf: [stack_cap]u8 = undefined,
+        heap_buf: ?[:0]u8 = null,
+        ptr: [*:0]const u8 = "",
+
+        fn init(self: *SqlZ, allocator: std.mem.Allocator, sql: []const u8) !void {
+            if (sql.len < stack_cap) {
+                @memcpy(self.stack_buf[0..sql.len], sql);
+                self.stack_buf[sql.len] = 0;
+                self.ptr = @ptrCast(&self.stack_buf);
+            } else {
+                const z = try allocator.dupeSentinel(u8, sql, 0);
+                self.heap_buf = z;
+                self.ptr = z.ptr;
+            }
+        }
+
+        fn deinit(self: *SqlZ, allocator: std.mem.Allocator) void {
+            if (self.heap_buf) |z| allocator.free(z);
+        }
+    };
+
+    /// Stack-backed libpq parameter arrays (mirroring `mysql.zig`'s
+    /// `StmtParams`). Queries with `args.len <= stack_cap` whose text/numeric
+    /// values fit in `text_stack_cap` perform zero heap allocations; `.bytes`
+    /// parameters use libpq binary format (`format = 1`) and borrow the
+    /// caller's slice directly without copying.
+    ///
+    /// Must be initialized in-place (`var p: PgBoundParams = .{}; try p.init(…);`)
+    /// so internal pointers into the stack buffers remain valid.
+    const PgBoundParams = struct {
+        const stack_cap = 16;
+        const text_stack_cap = 512;
+
+        values_s: [stack_cap]?[*:0]const u8 = undefined,
+        lengths_s: [stack_cap]c_int = undefined,
+        formats_s: [stack_cap]c_int = undefined,
+        owned_s: [stack_cap]?usize = undefined,
+        text_s: [text_stack_cap]u8 = undefined,
+        text_used: usize = 0,
+
+        values: []?[*:0]const u8 = &.{},
+        lengths: []c_int = &.{},
+        formats: []c_int = &.{},
+        owned_lens: []?usize = &.{},
+        heap_arrays: bool = false,
+
+        fn init(self: *PgBoundParams, allocator: std.mem.Allocator, args: []const Value) !void {
+            if (args.len == 0) return;
+
+            if (args.len <= stack_cap) {
+                self.values = self.values_s[0..args.len];
+                self.lengths = self.lengths_s[0..args.len];
+                self.formats = self.formats_s[0..args.len];
+                self.owned_lens = self.owned_s[0..args.len];
+                @memset(self.values, null);
+                @memset(self.owned_lens, null);
+            } else {
+                // Size and clear `values` + `owned_lens` before any other
+                // allocation can fail so `deinit()` never reads undefined
+                // memory or mismatched slice lengths.
+                const vals = try allocator.alloc(?[*:0]const u8, args.len);
+                errdefer allocator.free(vals);
+                const lens = try allocator.alloc(c_int, args.len);
+                errdefer allocator.free(lens);
+                const fmts = try allocator.alloc(c_int, args.len);
+                errdefer allocator.free(fmts);
+                const owned = try allocator.alloc(?usize, args.len);
+                @memset(vals, null);
+                @memset(owned, null);
+                self.values = vals;
+                self.lengths = lens;
+                self.formats = fmts;
+                self.owned_lens = owned;
+                self.heap_arrays = true;
+            }
+
+            for (args, 0..) |arg, i| {
+                switch (arg) {
+                    .null => {
+                        self.values[i] = null;
+                        self.lengths[i] = 0;
+                        self.formats[i] = 0;
+                    },
+                    .bool => |v| {
+                        const s: [:0]const u8 = if (v) "t" else "f";
+                        self.values[i] = s.ptr;
+                        self.lengths[i] = 1;
+                        self.formats[i] = 0;
+                    },
+                    .int => |v| {
+                        var tmp: [32]u8 = undefined;
+                        const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch unreachable;
+                        try self.putText(allocator, i, s);
+                    },
+                    .float => |v| {
+                        var tmp: [64]u8 = undefined;
+                        if (std.fmt.bufPrint(&tmp, "{d}", .{v})) |s| {
+                            try self.putText(allocator, i, s);
+                        } else |_| {
+                            const s = try allocator.printSentinel("{d}", .{v}, 0);
+                            self.values[i] = s.ptr;
+                            self.lengths[i] = @intCast(s.len);
+                            self.formats[i] = 0;
+                            self.owned_lens[i] = s.len + 1;
+                        }
+                    },
+                    .string => |v| {
+                        try self.putText(allocator, i, v);
+                    },
+                    .bytes => |v| {
+                        // Binary format (`format = 1`): libpq reads exactly
+                        // `lengths[i]` bytes and does not require a trailing
+                        // NUL. Empty slices still pass a non-null pointer so
+                        // libpq treats them as `''::bytea`, not SQL NULL.
+                        const empty: [:0]const u8 = "";
+                        self.values[i] = if (v.len == 0) empty.ptr else @ptrCast(v.ptr);
+                        self.lengths[i] = @intCast(v.len);
+                        self.formats[i] = 1;
+                    },
                 }
             }
         }
-        owned_lens.deinit(allocator);
-    }
 
-    fn bindParams(
-        allocator: std.mem.Allocator,
-        args: []const Value,
-        paramValues: *std.ArrayListUnmanaged(?[*:0]const u8),
-        paramLengths: *std.ArrayListUnmanaged(c_int),
-        paramFormats: *std.ArrayListUnmanaged(c_int),
-        owned_lens: *std.ArrayListUnmanaged(?usize),
-    ) !void {
-        // `paramValues` and `owned_lens` are the pair `freeParams` walks —
-        // `paramValues` holds the pointer, `owned_lens` the length to free it
-        // with — so both are sized *and cleared* before any other list can be
-        // populated. Sizing `owned_lens` last left it empty whenever a resize in
-        // between failed, and the `defer` in exec()/query() then indexed past
-        // its end; leaving either uncleared would be the same walk over
-        // undefined memory.
-        try owned_lens.resize(allocator, args.len);
-        @memset(owned_lens.items, null);
-        try paramValues.resize(allocator, args.len);
-        @memset(paramValues.items, null);
-        try paramLengths.resize(allocator, args.len);
-        try paramFormats.resize(allocator, args.len);
-
-        for (args, 0..) |arg, i| {
-            switch (arg) {
-                .null => {
-                    paramValues.items[i] = null;
-                    paramLengths.items[i] = 0;
-                    paramFormats.items[i] = 0;
-                },
-                .bool => |v| {
-                    const s = if (v) "t" else "f";
-                    paramValues.items[i] = @ptrCast(s.ptr);
-                    paramLengths.items[i] = @intCast(s.len);
-                    paramFormats.items[i] = 0;
-                },
-                .int => |v| {
-                    // `printSentinel` already appends the trailing NUL; an
-                    // embedded `\x00` in the format used to produce a double
-                    // NUL and shrink `paramLengths` by one digit.
-                    const s = try allocator.printSentinel("{d}", .{v}, 0);
-                    paramValues.items[i] = s.ptr;
-                    paramLengths.items[i] = @intCast(s.len); // libpq reads by len, no NUL
-                    paramFormats.items[i] = 0;
-                    owned_lens.items[i] = s.len + 1;
-                },
-                .float => |v| {
-                    const s = try allocator.printSentinel("{d}", .{v}, 0);
-                    paramValues.items[i] = s.ptr;
-                    paramLengths.items[i] = @intCast(s.len);
-                    paramFormats.items[i] = 0;
-                    owned_lens.items[i] = s.len + 1;
-                },
-                .string => |v| {
-                    // dupeZ appends a NUL; we own the full buffer.
-                    const s = try allocator.dupeSentinel(u8, v, 0);
-                    paramValues.items[i] = s.ptr;
-                    paramLengths.items[i] = @intCast(v.len);
-                    paramFormats.items[i] = 0;
-                    owned_lens.items[i] = s.len + 1;
-                },
-                .bytes => |v| {
-                    const s = try allocator.dupeSentinel(u8, v, 0);
-                    paramValues.items[i] = s.ptr;
-                    paramLengths.items[i] = @intCast(v.len);
-                    paramFormats.items[i] = 1; // binary format
-                    owned_lens.items[i] = s.len + 1;
-                },
+        fn putText(self: *PgBoundParams, allocator: std.mem.Allocator, i: usize, s: []const u8) !void {
+            const need = s.len + 1;
+            if (need <= text_stack_cap - self.text_used) {
+                const start = self.text_used;
+                @memcpy(self.text_s[start .. start + s.len], s);
+                self.text_s[start + s.len] = 0;
+                self.text_used += need;
+                self.values[i] = @ptrCast(&self.text_s[start]);
+                self.lengths[i] = @intCast(s.len);
+                self.formats[i] = 0;
+                return;
             }
+            const z = try allocator.dupeSentinel(u8, s, 0);
+            self.values[i] = z.ptr;
+            self.lengths[i] = @intCast(s.len);
+            self.formats[i] = 0;
+            self.owned_lens[i] = z.len + 1;
         }
-    }
+
+        fn deinit(self: *PgBoundParams, allocator: std.mem.Allocator) void {
+            for (self.values, 0..) |pv, i| {
+                if (pv) |_| {
+                    if (self.owned_lens[i]) |len| {
+                        const base: [*]u8 = @ptrCast(@constCast(pv));
+                        allocator.free(base[0..len]);
+                    }
+                }
+            }
+            if (self.heap_arrays) {
+                allocator.free(self.values);
+                allocator.free(self.lengths);
+                allocator.free(self.formats);
+                allocator.free(self.owned_lens);
+                self.heap_arrays = false;
+            }
+            self.values = &.{};
+            self.lengths = &.{};
+            self.formats = &.{};
+            self.owned_lens = &.{};
+        }
+
+        inline fn valuesPtr(self: *const PgBoundParams) ?[*]const ?[*:0]const u8 {
+            return if (self.values.len == 0) null else self.values.ptr;
+        }
+
+        inline fn lengthsPtr(self: *const PgBoundParams) ?[*]const c_int {
+            return if (self.lengths.len == 0) null else self.lengths.ptr;
+        }
+
+        inline fn formatsPtr(self: *const PgBoundParams) ?[*]const c_int {
+            return if (self.formats.len == 0) null else self.formats.ptr;
+        }
+    };
 
     /// Map a failed `PGresult` to `driver.Error` for precise diagnostics.
     ///
@@ -568,21 +661,13 @@ pub const PostgresDriver = struct {
     pub fn exec(self: *PostgresDriver, sql: []const u8, args: []const Value) driver.Error!driver.Result {
         try self.ensureAlive();
         self.session_dirty = true;
-        const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
-        defer self.allocator.free(sql_z);
+        var sql_z: SqlZ = .{};
+        try sql_z.init(self.allocator, sql);
+        defer sql_z.deinit(self.allocator);
 
-        var paramValues: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
-        var paramLengths: std.ArrayListUnmanaged(c_int) = .empty;
-        var paramFormats: std.ArrayListUnmanaged(c_int) = .empty;
-        var owned_lens: std.ArrayListUnmanaged(?usize) = .empty;
-        defer {
-            freeParams(self.allocator, paramValues, &owned_lens);
-            paramValues.deinit(self.allocator);
-            paramLengths.deinit(self.allocator);
-            paramFormats.deinit(self.allocator);
-        }
-
-        try bindParams(self.allocator, args, &paramValues, &paramLengths, &paramFormats, &owned_lens);
+        var params: PgBoundParams = .{};
+        defer params.deinit(self.allocator);
+        try params.init(self.allocator, args);
 
         // DDL invalidates every cached prepared statement.
         if (self.cache) |*cch| {
@@ -615,9 +700,9 @@ pub const PostgresDriver = struct {
                 self.conn,
                 prepared.stmt.name(),
                 @intCast(args.len),
-                paramValues.items.ptr,
-                paramLengths.items.ptr,
-                paramFormats.items.ptr,
+                params.valuesPtr(),
+                params.lengthsPtr(),
+                params.formatsPtr(),
                 0, // text results
             );
             if (res == null) {
@@ -660,9 +745,9 @@ pub const PostgresDriver = struct {
             sql_z.ptr,
             @intCast(args.len),
             null, // let libpq infer param types from text
-            paramValues.items.ptr,
-            paramLengths.items.ptr,
-            paramFormats.items.ptr,
+            params.valuesPtr(),
+            params.lengthsPtr(),
+            params.formatsPtr(),
             0, // text results
         );
         if (res == null) {
@@ -699,21 +784,13 @@ pub const PostgresDriver = struct {
     pub fn query(self: *PostgresDriver, query_sql: []const u8, args: []const Value) !driver.Rows {
         try self.ensureAlive();
         self.session_dirty = true;
-        const sql_z = try self.allocator.dupeSentinel(u8, query_sql, 0);
-        defer self.allocator.free(sql_z);
+        var sql_z: SqlZ = .{};
+        try sql_z.init(self.allocator, query_sql);
+        defer sql_z.deinit(self.allocator);
 
-        var paramValues: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
-        var paramLengths: std.ArrayListUnmanaged(c_int) = .empty;
-        var paramFormats: std.ArrayListUnmanaged(c_int) = .empty;
-        var owned_lens: std.ArrayListUnmanaged(?usize) = .empty;
-        defer {
-            freeParams(self.allocator, paramValues, &owned_lens);
-            paramValues.deinit(self.allocator);
-            paramLengths.deinit(self.allocator);
-            paramFormats.deinit(self.allocator);
-        }
-
-        try bindParams(self.allocator, args, &paramValues, &paramLengths, &paramFormats, &owned_lens);
+        var params: PgBoundParams = .{};
+        defer params.deinit(self.allocator);
+        try params.init(self.allocator, args);
 
         // Named prepared statements when the cache is on and there is something
         // to bind — the same mechanism `exec` uses. Unlike the SQLite/MySQL
@@ -745,9 +822,9 @@ pub const PostgresDriver = struct {
                 self.conn,
                 prepared.stmt.name(),
                 @intCast(args.len),
-                paramValues.items.ptr,
-                paramLengths.items.ptr,
-                paramFormats.items.ptr,
+                params.valuesPtr(),
+                params.lengthsPtr(),
+                params.formatsPtr(),
                 0, // text results
             );
             if (res == null) {
@@ -796,9 +873,9 @@ pub const PostgresDriver = struct {
             sql_z.ptr,
             @intCast(args.len),
             null,
-            paramValues.items.ptr,
-            paramLengths.items.ptr,
-            paramFormats.items.ptr,
+            params.valuesPtr(),
+            params.lengthsPtr(),
+            params.formatsPtr(),
             0,
         );
         if (res == null) {
@@ -1360,10 +1437,15 @@ const PostgresRows = struct {
     /// length source stays its own. A `bytea` reaches either one as its text
     /// form and is decoded on top of it (`decodedBytea`).
     fn textOf(self: *PostgresRows, index: usize) ?[]const u8 {
-        if (c.PQgetisnull(self.result, self.currentRow(), @intCast(index)) != 0) return null;
-        const val = c.PQgetvalue(self.result, self.currentRow(), @intCast(index));
+        const row = self.currentRow();
+        const col: c_int = @intCast(index);
+        if (c.PQgetisnull(self.result, row, col) != 0) return null;
+        const val = c.PQgetvalue(self.result, row, col);
         if (val == null) return null;
-        return std.mem.span(val);
+        // O(1) length from libpq's result metadata instead of scanning for NUL.
+        const length = c.PQgetlength(self.result, row, col);
+        if (length < 0) return null;
+        return val[0..@intCast(length)];
     }
 
     fn columnCount(ptr: *anyopaque) usize {
@@ -1731,27 +1813,42 @@ test "Postgres: a failed bind leaves the parameter lists a consistent pair" {
     // leave `paramValues` longer than `owned_lens`: the `defer` in
     // `exec` / `query` then indexes past the end of `owned_lens` (ReleaseSafe:
     // panic; ReleaseFast: out-of-bounds read).
+    const long_str: [600]u8 = @splat('x');
     const args = [_]Value{
         .{ .string = "a" },
         .{ .int = 7 },
         .{ .bytes = "xyz" },
         .{ .bool = true },
+        .{ .string = &long_str },
     };
+    // Stack fast-path (<= 16 args, short values): zero heap allocations.
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(failing.allocator());
+        try params.init(failing.allocator(), args[0..4]);
+        try std.testing.expectEqual(@as(usize, 0), failing.allocated_bytes);
+        try std.testing.expectEqual(@as(c_int, 1), params.formats[2]); // binary bytes
+        try std.testing.expectEqual(@as(c_int, 3), params.lengths[2]);
+    }
+    // Stack-array + heap-text overflow OOM sweep.
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: std.mem.Allocator, values: []const Value) !void {
-            var paramValues: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
-            var paramLengths: std.ArrayListUnmanaged(c_int) = .empty;
-            var paramFormats: std.ArrayListUnmanaged(c_int) = .empty;
-            var owned_lens: std.ArrayListUnmanaged(?usize) = .empty;
-            defer {
-                PostgresDriver.freeParams(allocator, paramValues, &owned_lens);
-                paramValues.deinit(allocator);
-                paramLengths.deinit(allocator);
-                paramFormats.deinit(allocator);
-            }
-            try PostgresDriver.bindParams(allocator, values, &paramValues, &paramLengths, &paramFormats, &owned_lens);
+            var params: PostgresDriver.PgBoundParams = .{};
+            defer params.deinit(allocator);
+            try params.init(allocator, values);
         }
     }.run, .{@as([]const Value, &args)});
+
+    // Heap-array (> 16 args) OOM sweep.
+    const many: [18]Value = @splat(.{ .int = 42 });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator, values: []const Value) !void {
+            var params: PostgresDriver.PgBoundParams = .{};
+            defer params.deinit(allocator);
+            try params.init(allocator, values);
+        }
+    }.run, .{@as([]const Value, &many)});
 }
 
 test "Postgres: only a reported decimal command tag counts as a known row count" {

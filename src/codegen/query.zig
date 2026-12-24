@@ -223,12 +223,15 @@ fn explainScanFailure(comptime info: TypeInfo, comptime T: type, row: sql_driver
 /// Like `scanEntity` for the name-based (partial projection) scanner. The
 /// projection emits physical column names, so the row is matched by
 /// `column_name` while values are written back to the Zig `name` fields.
-fn scanEntityNamed(comptime info: TypeInfo, comptime T: type, allocator: std.mem.Allocator, row: sql_driver.Row) !T {
-    const maps = comptime blk: {
+fn entityColumnMaps(comptime info: TypeInfo) [info.fields.len]sql_scan.ColumnMap {
+    return comptime blk: {
         var m: [info.fields.len]sql_scan.ColumnMap = undefined;
         for (info.fields, 0..) |f, i| m[i] = .{ .name = f.name, .column = f.column_name };
         break :blk m;
     };
+}
+
+fn scanEntityNamedWithPlan(comptime T: type, allocator: std.mem.Allocator, row: sql_driver.Row, plan: *const sql_scan.NamedColumnPlan(T)) !T {
     if (comptime @hasField(T, "json_arena")) {
         const arena = try allocator.create(std.heap.ArenaAllocator);
         arena.* = std.heap.ArenaAllocator.init(allocator);
@@ -236,9 +239,15 @@ fn scanEntityNamed(comptime info: TypeInfo, comptime T: type, allocator: std.mem
             arena.deinit();
             allocator.destroy(arena);
         }
-        return try sql_scan.scanRowNamedMappedWithArena(T, allocator, row, &maps, arena);
+        return try sql_scan.scanRowWithPlan(T, allocator, row, plan, arena, false, false);
     }
-    return sql_scan.scanRowNamedMapped(T, allocator, row, &maps);
+    return sql_scan.scanRowWithPlan(T, allocator, row, plan, null, false, false);
+}
+
+fn scanEntityNamed(comptime info: TypeInfo, comptime T: type, allocator: std.mem.Allocator, row: sql_driver.Row) !T {
+    const maps = comptime entityColumnMaps(info);
+    const plan = sql_scan.resolveNamedColumns(T, row, &maps);
+    return scanEntityNamedWithPlan(T, allocator, row, &plan);
 }
 const Dialect = @import("../base/dialect.zig").Dialect;
 const privacy = @import("../privacy/policy.zig");
@@ -1642,11 +1651,15 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
             defer rows.deinit();
 
+            if (self.limit_val) |lim| {
+                const cap: usize = @min(lim, 256);
+                if (cap > 0) try result.ensureTotalCapacity(cap);
+            }
+
+            var plan: ?sql_scan.NamedColumnPlan(Row) = null;
             while (rows.next()) |row| {
-                const item = if (comptime require_columns)
-                    try sql_scan.scanRowNamedRequire(Row, alloc, row)
-                else
-                    try sql_scan.scanRowNamedLenient(Row, alloc, row);
+                if (plan == null) plan = sql_scan.resolveNamedColumns(Row, row, &.{});
+                const item = try sql_scan.scanRowWithPlan(Row, alloc, row, &plan.?, null, !require_columns, require_columns);
                 {
                     errdefer sql_scan.freeDto(Row, alloc, &item);
                     try result.append(item);
@@ -1783,17 +1796,25 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
             defer rows.deinit();
 
-            var result = std.array_list.Managed(Entity).init(alloc);
+            const init_cap: usize = if (self.limit_val) |lim| @min(lim, 256) else 0;
+            var result = if (init_cap > 0)
+                try std.array_list.Managed(Entity).initCapacity(alloc, init_cap)
+            else
+                std.array_list.Managed(Entity).init(alloc);
             errdefer {
                 for (result.items) |*e| deinitEntity(infos, info, e, alloc);
                 result.deinit();
             }
 
+            var entity_plan: ?sql_scan.NamedColumnPlan(Entity) = null;
             while (rows.next()) |row| {
-                var entity = if (self.select_cols != null)
-                    try scanEntityNamed(info, Entity, alloc, row)
-                else
-                    try scanEntity(info, Entity, alloc, row);
+                var entity = if (self.select_cols != null) blk: {
+                    if (entity_plan == null) {
+                        const maps = comptime entityColumnMaps(info);
+                        entity_plan = sql_scan.resolveNamedColumns(Entity, row, &maps);
+                    }
+                    break :blk try scanEntityNamedWithPlan(Entity, alloc, row, &entity_plan.?);
+                } else try scanEntity(info, Entity, alloc, row);
                 errdefer deinitEntity(infos, info, &entity, alloc);
                 // Joined targets ride the same row; a failure here frees the
                 // entity (and any targets scanned before it) via the errdefer.
