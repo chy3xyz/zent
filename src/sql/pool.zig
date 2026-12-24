@@ -564,11 +564,20 @@ pub fn ConnPool(comptime D: type) type {
                     return null;
                 }) {
                     .open => {
+                        // Reserve the ceiling slot while holding `self.mutex`,
+                        // before dropping it to destroy doomed idle connections,
+                        // so a woken thread cannot claim the same slot and push
+                        // the pool past `max_connections`.
+                        self.pending_connects += 1;
                         want_open.* = true;
                         if (doomed.items.len > 0) {
                             self.mutex.unlock(io);
                             self.destroyConnections(&doomed);
                             self.mutex.lockUncancelable(io);
+                            if (self.closed) {
+                                self.pending_connects -= 1;
+                                want_open.* = false;
+                            }
                         }
                         return null;
                     },
@@ -888,10 +897,8 @@ pub fn ConnPool(comptime D: type) type {
                         self.dropTicketNoLock(&ticket);
                         borrowed = entry;
                     } else if (want_open) {
-                        // The pool has room and nothing idle: reserve the slot
-                        // here (so the ceiling still binds other borrowers) and
-                        // open the connection *after* releasing the mutex.
-                        self.pending_connects += 1;
+                        // Slot was already reserved atomically inside
+                        // `tryBorrowNoLock` before any unlocked teardown.
                         needs_open = true;
                         self.dropTicketNoLock(&ticket);
                     } else if (!wait_done and self.atCeilingNoLock()) {
@@ -1404,10 +1411,14 @@ pub fn ConnPool(comptime D: type) type {
                     self.mutex.unlock(io);
                     break;
                 }
-                const entry = self.available.pop() orelse {
+                if (self.available.items.len == 0) {
                     self.mutex.unlock(io);
                     break;
-                };
+                }
+                // Dequeue from the front so returning healthy entries to the
+                // tail rotates through every idle connection once (FIFO),
+                // instead of popping and re-pushing the same tail entry N times.
+                const entry = self.available.orderedRemove(0);
                 // Out of `available`, still in `all` — same shape as a borrow.
                 self.mutex.unlock(io);
 
@@ -5274,4 +5285,96 @@ test "ConnPool: pingIdleConnections wakes a borrower parked while the entry was 
     pinger.join();
     borrower.join();
     try std.testing.expect(borrow_ok.load(.acquire));
+}
+
+test "ConnPool.pingIdleConnections inspects every idle connection (FIFO), not just the tail" {
+    const allocator = std.testing.allocator;
+
+    const ProbeConn = struct {
+        id: usize,
+        fail_ping: *std.atomic.Value(bool),
+        ping_count: *std.atomic.Value(usize),
+
+        pub fn asDriver(self: *@This()) driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        pub fn close(_: *@This()) void {}
+        fn execFn(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+            return .{ .rows_affected = 0, .rows_affected_known = true, .last_insert_id = null };
+        }
+        fn queryFn(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Rows {
+            unreachable;
+        }
+        fn beginTxFn(_: *anyopaque) driver.Error!driver.Tx {
+            unreachable;
+        }
+        fn closeFn(_: *anyopaque) void {}
+        fn dialectFn(_: *anyopaque) Dialect {
+            return Dialect.sqlite;
+        }
+        fn pingFn(ptr: *anyopaque) driver.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.ping_count.fetchAdd(1, .monotonic);
+            if (self.fail_ping.load(.acquire)) return error.ConnectionFailed;
+        }
+        fn inTxFn(_: *anyopaque) bool {
+            return false;
+        }
+        fn spFn(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+            unreachable;
+        }
+        const vtable = driver.Driver.VTable{
+            .exec = execFn,
+            .query = queryFn,
+            .beginTx = beginTxFn,
+            .close = closeFn,
+            .dialect = dialectFn,
+            .ping = pingFn,
+            .inTransaction = inTxFn,
+            .beginSavepoint = spFn,
+        };
+    };
+
+    var fails = [_]std.atomic.Value(bool){
+        std.atomic.Value(bool).init(true), // conn 0 (front): dead
+        std.atomic.Value(bool).init(true), // conn 1 (middle): dead
+        std.atomic.Value(bool).init(false), // conn 2 (tail): healthy
+    };
+    var pings = [_]std.atomic.Value(usize){
+        std.atomic.Value(usize).init(0),
+        std.atomic.Value(usize).init(0),
+        std.atomic.Value(usize).init(0),
+    };
+    var next_id = std.atomic.Value(usize).init(0);
+
+    const Factory = struct {
+        fails: *[3]std.atomic.Value(bool),
+        pings: *[3]std.atomic.Value(usize),
+        next_id: *std.atomic.Value(usize),
+
+        fn open(ctx: ?*anyopaque, _: std.mem.Allocator) anyerror!ProbeConn {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const i = self.next_id.fetchAdd(1, .monotonic);
+            return .{ .id = i, .fail_ping = &self.fails[i], .ping_count = &self.pings[i] };
+        }
+    };
+    var factory = Factory{ .fails = &fails, .pings = &pings, .next_id = &next_id };
+
+    const Pool = ConnPool(ProbeConn);
+    var pool = try Pool.init(allocator, .{
+        .connect_ctx = &factory,
+        .connectCtx = Factory.open,
+        .min_connections = 3,
+        .max_connections = 3,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    const healthy = pool.pingIdleConnections();
+    try std.testing.expectEqual(@as(usize, 1), healthy);
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().total);
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().available);
+    for (&pings) |*pc| {
+        try std.testing.expectEqual(@as(usize, 1), pc.load(.monotonic));
+    }
 }

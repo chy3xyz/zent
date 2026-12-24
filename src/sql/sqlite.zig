@@ -106,24 +106,50 @@ pub const SQLiteDriver = struct {
         }
         const default_busy_timeout: c_int = 5000;
         _ = c.sqlite3_busy_timeout(db.?, default_busy_timeout);
-        var drv = SQLiteDriver{
+        if (options.enforce_foreign_keys) {
+            enforceForeignKeysOnHandle(db.?) catch |err| {
+                // Fail closed: a connection whose FK switch could not be set is
+                // not one this driver should hand out, because every statement
+                // through it would answer a different question than the caller
+                // asked (a dangling reference would be accepted).
+                _ = c.sqlite3_close(db.?);
+                return err;
+            };
+        }
+
+        const drv = SQLiteDriver{
             .db = db.?,
             .allocator = allocator,
             .default_busy_timeout = default_busy_timeout,
             .strict_numeric_text = options.strict_numeric_text,
             .enforce_foreign_keys = options.enforce_foreign_keys,
         };
-        if (options.enforce_foreign_keys) {
-            drv.enforceForeignKeys() catch |err| {
-                // Fail closed: a connection whose FK switch could not be set is
-                // not one this driver should hand out, because every statement
-                // through it would answer a different question than the caller
-                // asked (a dangling reference would be accepted).
-                _ = c.sqlite3_close(drv.db);
-                return err;
-            };
-        }
         return drv;
+    }
+
+    /// Enable and verify `PRAGMA foreign_keys = ON` directly on a raw handle
+    /// during `openWithOptions`, before `SQLiteDriver` (and its `pthread_mutex_t`)
+    /// is constructed and returned by value.
+    fn enforceForeignKeysOnHandle(db: *c.sqlite3) !void {
+        {
+            var stmt: ?*c.sqlite3_stmt = null;
+            const set_sql = "PRAGMA foreign_keys = ON";
+            const rc = c.sqlite3_prepare_v2(db, set_sql.ptr, @intCast(set_sql.len), @ptrCast(&stmt), null);
+            if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt.?);
+            const step_rc = c.sqlite3_step(stmt.?);
+            if (step_rc != c.SQLITE_DONE and step_rc != c.SQLITE_ROW) return error.SqliteExecFailed;
+        }
+        {
+            var stmt: ?*c.sqlite3_stmt = null;
+            const get_sql = "PRAGMA foreign_keys";
+            const rc = c.sqlite3_prepare_v2(db, get_sql.ptr, @intCast(get_sql.len), @ptrCast(&stmt), null);
+            if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt.?);
+            const step_rc = c.sqlite3_step(stmt.?);
+            if (step_rc != c.SQLITE_ROW) return error.SqliteForeignKeysUnknown;
+            if (c.sqlite3_column_int64(stmt.?, 0) == 0) return error.SqliteForeignKeysNotEnabled;
+        }
     }
 
     /// Turn foreign-key enforcement on for this connection, and confirm it with
@@ -362,7 +388,7 @@ pub const SQLiteDriver = struct {
         saved_timeout.* = self.default_busy_timeout;
         if (ctx) |cx| {
             if (cx.remainingMs()) |ms| {
-                _ = c.sqlite3_busy_timeout(self.db, @intCast(ms));
+                _ = c.sqlite3_busy_timeout(self.db, @intCast(@min(ms, @as(u32, std.math.maxInt(c_int)))));
             }
         }
     }
@@ -543,15 +569,7 @@ pub const SQLiteDriver = struct {
         self.session_dirty = true;
         var saved_busy: c_int = undefined;
         self.applyDeadline(ctx, &saved_busy);
-        if (ctx) |cx| {
-            c.sqlite3_progress_handler(self.db, 100, progressCallback, @ptrCast(@constCast(cx)));
-        }
-        errdefer {
-            if (ctx != null) {
-                c.sqlite3_progress_handler(self.db, 0, null, null);
-            }
-            self.restoreDeadline(saved_busy);
-        }
+        errdefer self.restoreDeadline(saved_busy);
 
         var cache_slot: ?usize = null;
         const stmt = if (self.cache) |*cached| blk: {
@@ -609,7 +627,15 @@ pub const SQLiteDriver = struct {
             .driver = self,
             .saved_busy = saved_busy,
             .clear_progress = ctx != null,
+            .exec_ctx = if (ctx) |cx| cx.* else null,
         };
+        // Register the progress handler against the heap-owned `rows_ptr.exec_ctx`
+        // rather than the caller's `ctx` pointer: `SQLiteRows` steps lazily after
+        // `queryCtx` returns, and callers like `ConnPool.driverQuery` pass a
+        // stack-local merged context that is destroyed as soon as `queryCtx` returns.
+        if (rows_ptr.exec_ctx != null) {
+            c.sqlite3_progress_handler(self.db, 100, progressCallback, @ptrCast(&rows_ptr.exec_ctx.?));
+        }
 
         return driver.Rows{
             .ptr = rows_ptr,
@@ -857,7 +883,7 @@ pub const SQLiteDriver = struct {
 /// code — SQLITE_CONSTRAINT_UNIQUE etc — comes from extended_errcode).
 fn sqliteErrnoToDriver(db: *c.sqlite3, fallback: driver.Error) driver.Error {
     return switch (c.sqlite3_extended_errcode(db)) {
-        2067 => error.UniqueViolation, // SQLITE_CONSTRAINT_UNIQUE
+        1555, 2067, 2579 => error.UniqueViolation, // SQLITE_CONSTRAINT_{PRIMARYKEY,UNIQUE,ROWID}
         1299 => error.NotNullViolation, // SQLITE_CONSTRAINT_NOTNULL
         787 => error.ForeignKeyViolation, // SQLITE_CONSTRAINT_FOREIGNKEY
         else => fallback,
@@ -949,6 +975,8 @@ const SQLiteRows = struct {
     driver: *SQLiteDriver,
     saved_busy: c_int,
     clear_progress: bool,
+    /// Heap-stable copy of the caller's `ExecutionContext` for `progressCallback`.
+    exec_ctx: ?driver.ExecutionContext = null,
 
     const vtable = driver.Rows.VTable{
         .next = next,
@@ -975,7 +1003,9 @@ const SQLiteRows = struct {
             // "no more rows" (which used to surface as error.NotFound).
             self.done = true;
             const primary_rc = rc & 0xff;
-            if (primary_rc == c.SQLITE_BUSY or primary_rc == c.SQLITE_LOCKED) {
+            if (primary_rc == c.SQLITE_INTERRUPT) {
+                self.next_error = error.QueryTimeout;
+            } else if (primary_rc == c.SQLITE_BUSY or primary_rc == c.SQLITE_LOCKED) {
                 self.next_error = error.LockTimeout;
             } else if (primary_rc == c.SQLITE_CONSTRAINT) {
                 // The extended code names the constraint; without a handle to
@@ -2207,4 +2237,49 @@ test "SQLite: zero-length non-NULL BLOB reads as empty slice and out-of-range co
     // Out-of-range columnName must not crash on NULL from sqlite3_column_name.
     try std.testing.expectEqualStrings("b", row.columnName(0));
     try std.testing.expectEqualStrings("", row.columnName(99));
+}
+
+test "SQLite: PRIMARY KEY violation maps to UniqueViolation and lazy query timeout returns QueryTimeout safely" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    // 1. PRIMARY KEY collision (SQLITE_CONSTRAINT_PRIMARYKEY = 1555) must map
+    //    to UniqueViolation, matching PostgreSQL 23505 and MySQL 1062.
+    _ = try drv.exec("CREATE TABLE pk_dup_t (id TEXT PRIMARY KEY)", &.{});
+    _ = try drv.exec("INSERT INTO pk_dup_t (id) VALUES (?)", &.{.{ .string = "a" }});
+    try std.testing.expectError(
+        error.UniqueViolation,
+        drv.asDriver().exec("INSERT INTO pk_dup_t (id) VALUES (?)", &.{.{ .string = "a" }}),
+    );
+
+    // 2. Lazy queryCtx must copy ExecutionContext onto the heap-owned SQLiteRows
+    //    (not dangle into a stack frame) and map SQLITE_INTERRUPT -> QueryTimeout.
+    const startQueryWithTempCtx = struct {
+        noinline fn call(d: *SQLiteDriver) !driver.Rows {
+            // Stack-local context destroyed as soon as `call` returns; already
+            // expired so `progressCallback` interrupts the recursive CTE.
+            const expired = driver.ExecutionContext{ .deadline_ns = 1 };
+            return d.asDriver().queryCtx(
+                &expired,
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 100000) SELECT sum(x) FROM cnt",
+                &.{},
+            );
+        }
+    }.call;
+
+    var rows = try startQueryWithTempCtx(&drv);
+    defer rows.deinit();
+    // Overwrite stack before stepping `rows.next()`.
+    const clobber = struct {
+        noinline fn f() usize {
+            var buf: [256]u8 = @splat(0xCC);
+            std.mem.doNotOptimizeAway(&buf);
+            return buf[0];
+        }
+    }.f();
+    try std.testing.expectEqual(@as(usize, 0xCC), clobber);
+
+    try std.testing.expect(rows.next() == null);
+    try std.testing.expectEqual(@as(?driver.Error, error.QueryTimeout), rows.nextError());
 }

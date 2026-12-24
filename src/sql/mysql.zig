@@ -444,7 +444,8 @@ pub const MySQLDriver = struct {
         };
         if (ctx) |cx| {
             if (cx.remainingMs()) |ms| {
-                const sec: c_uint = if (ms == 0) 1 else @intCast((ms + 999) / 1000);
+                if (ms == 0) return error.QueryTimeout;
+                const sec: c_uint = @intCast(@min((@as(u64, ms) + 999) / 1000, std.math.maxInt(c_uint)));
                 _ = c.mysql_options(self.conn, c.MYSQL_OPT_READ_TIMEOUT, &sec);
                 _ = c.mysql_options(self.conn, c.MYSQL_OPT_WRITE_TIMEOUT, &sec);
             }
@@ -472,6 +473,11 @@ pub const MySQLDriver = struct {
     /// on a pooled connection is harmless for the same reason.
     fn applyServerTimeout(self: *MySQLDriver, ctx: ?*const driver.ExecutionContext) driver.Error!void {
         const desired: ?u32 = if (ctx) |cx| cx.remainingMs() else null;
+        if (desired) |ms| {
+            // An already-expired deadline must fail before touching the wire;
+            // sending `max_execution_time = 0` on MySQL 8 disables the timeout!
+            if (ms == 0) return error.QueryTimeout;
+        }
         if (self.current_server_timeout_ms == desired) return;
         try self.ensureAlive();
 
@@ -519,7 +525,7 @@ pub const MySQLDriver = struct {
         // back to max_statement_time (seconds). If that also fails the
         // query will run without a server-side timeout — log it rather
         // than hanging silently.
-        const sec: u32 = if (ms == 0) 1 else @intCast((ms + 999) / 1000);
+        const sec: u32 = @intCast((@as(u64, ms) + 999) / 1000);
         const sql2_z: [:0]const u8 = blk: {
             const written = std.fmt.bufPrint(&sql_buf, "SET SESSION max_statement_time = {d}", .{sec}) catch
                 return error.DriverFailed;
@@ -760,8 +766,9 @@ pub const MySQLDriver = struct {
         // closes the v0.63.0 divergence). The common DML path has no result
         // set: no store, no materialization, zero change.
         const raw = blk: {
-            if (c.mysql_stmt_result_metadata(stmt) == null)
+            const meta = c.mysql_stmt_result_metadata(stmt) orelse
                 break :blk c.mysql_stmt_affected_rows(stmt);
+            defer c.mysql_free_result(meta);
             if (c.mysql_stmt_store_result(stmt) != 0) {
                 if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
                 logMySQLError(self, self.conn, "stmt_store_result");

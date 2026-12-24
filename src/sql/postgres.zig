@@ -133,15 +133,21 @@ pub const PostgresDriver = struct {
     /// one request pays for a break.
     dead: bool = false,
 
-    /// Statement timeout currently set on this connection, in milliseconds.
-    /// `null` means the server DEFAULT (no timeout). Tracked so a statement
-    /// only pays a `SET statement_timeout` round trip when the desired value
-    /// actually differs from what the connection already has.
-    current_statement_timeout_ms: ?u32 = null,
+    /// Statement timeout currently known to be set on this connection.
+    /// `.default` means the server DEFAULT (no timeout); `.unknown` forces a
+    /// `SET statement_timeout` round trip after `ROLLBACK` / `ROLLBACK TO
+    /// SAVEPOINT` (since PostgreSQL's `SET` is transactional).
+    current_statement_timeout: StatementTimeoutState = .default,
     /// True after a statement that can change session state. The pool skips
     /// `resetSession` when this is still false. `ping` uses `PQexec` directly
     /// and does not set it.
     session_dirty: bool = false,
+
+    const StatementTimeoutState = union(enum) {
+        unknown,
+        default,
+        ms: u32,
+    };
 
     pub const SslMode = enum { disable, require, prefer, verify_full };
 
@@ -259,7 +265,7 @@ pub const PostgresDriver = struct {
         try self.execSimple(
             "DISCARD TEMP; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); SET client_encoding TO 'UTF8'",
         );
-        self.current_statement_timeout_ms = null;
+        self.current_statement_timeout = .default;
         self.session_dirty = false;
     }
 
@@ -346,7 +352,8 @@ pub const PostgresDriver = struct {
             // An already-expired deadline must fail before touching the wire.
             if (ms == 0) return error.QueryTimeout;
         }
-        if (self.current_statement_timeout_ms == desired) return;
+        const desired_state: StatementTimeoutState = if (desired) |ms| .{ .ms = ms } else .default;
+        if (std.meta.eql(self.current_statement_timeout, desired_state)) return;
         try self.ensureAlive();
 
         // Stack buffer: the longest form is `SET statement_timeout = '<u32>ms'`
@@ -365,7 +372,7 @@ pub const PostgresDriver = struct {
         defer c.PQclear(res);
         const status = c.PQresultStatus(res);
         if (status != c.PGRES_COMMAND_OK) return self.noteError(sqlstateToError(self.conn, res.?));
-        self.current_statement_timeout_ms = desired;
+        self.current_statement_timeout = desired_state;
     }
 
     /// NUL-terminated view of a SQL string for libpq. SQL shorter than
@@ -671,15 +678,23 @@ pub const PostgresDriver = struct {
         defer params.deinit(self.allocator);
         try params.init(self.allocator, args);
 
-        // DDL invalidates every cached prepared statement.
+        // DDL invalidates every cached prepared statement. Skip eviction when
+        // the connection is already in an aborted transaction (`PQTRANS_INERROR`):
+        // `DEALLOCATE` fails with 25P02 there, so dropping local handles would
+        // leave the server-side names behind and cause 42P05 after ROLLBACK.
         if (self.cache) |*cch| {
-            if (cache_mod.isDDL(sql)) {
+            if (cache_mod.isDDL(sql) and c.PQtransactionStatus(self.conn) != c.PQTRANS_INERROR) {
                 cch.evictAll(self, releaseStmt);
             }
         }
 
-        // Use named prepared statements when cache is enabled and we have args.
-        if (self.cache != null and args.len > 0) {
+        // Use named prepared statements when cache is enabled, we have args,
+        // and the SQL fits in the cache's inline key (`<= 2048`). Oversized
+        // SQL would never be cached and its `defer DEALLOCATE` fails with
+        // 25P02 if execution aborts a transaction, leaving the content-hash
+        // name permanently orphaned on the server (42P05); `PQexecParams`
+        // handles it in a single round-trip with an unnamed statement.
+        if (self.cache != null and args.len > 0 and sql.len <= 2048) {
             const cch = &self.cache.?;
 
             const pctx = PgPrepareCtx{
@@ -801,7 +816,10 @@ pub const PostgresDriver = struct {
         // executing the statement by the time it returns, so a cached handle
         // simply stays put and one the cache could not keep is released when
         // this scope ends.
-        if (self.cache != null and args.len > 0) {
+        // Same 2048-byte cacheability gate as `exec`: oversized SQL goes
+        // straight through `PQexecParams` so an aborted transaction cannot
+        // leave an un-DEALLOCATEd content-hash statement on the server (42P05).
+        if (self.cache != null and args.len > 0 and query_sql.len <= 2048) {
             const cch = &self.cache.?;
 
             const pctx = PgPrepareCtx{
@@ -967,10 +985,13 @@ pub const PostgresDriver = struct {
 
         if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
             if (c.PQstatus(self.conn) != c.CONNECTION_OK) return self.noteError(error.ConnectionFailed);
+            const sqlstate = try dupeSqlstate(allocator, res);
+            errdefer if (sqlstate) |s| allocator.free(s);
+            const message = try allocator.dupe(u8, std.mem.span(c.PQresultErrorMessage(res)));
             out.* = .{
                 .kind = .prepare_failed,
-                .sqlstate = try dupeSqlstate(allocator, res),
-                .message = try allocator.dupe(u8, std.mem.span(c.PQresultErrorMessage(res))),
+                .sqlstate = sqlstate,
+                .message = message,
             };
             return;
         }
@@ -1030,7 +1051,8 @@ pub const PostgresDriver = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
                     const tx: *PostgresTx = @ptrCast(@alignCast(ptr));
                     if (tx.state != .active) return error.TxFailed;
-                    return execSavepointStmt(tx.driver, "ROLLBACK TO", name) catch |err| return toDriverError(err);
+                    execSavepointStmt(tx.driver, "ROLLBACK TO", name) catch |err| return toDriverError(err);
+                    tx.driver.current_statement_timeout = .unknown;
                 }
             }.f,
             .savepointReleaseFn = struct {
@@ -1238,6 +1260,7 @@ const PostgresSavepoint = struct {
     fn rollback(self: *PostgresSavepoint) !void {
         if (!self.active) return;
         try execSavepointStmt(self.driver, "ROLLBACK TO", self.name);
+        self.driver.current_statement_timeout = .unknown;
         self.active = false;
     }
 
@@ -1265,6 +1288,7 @@ const PostgresTx = struct {
         const self: *PostgresTx = @ptrCast(@alignCast(ptr));
         if (self.state != .active) return;
         _ = self.driver.exec("ROLLBACK", &.{}) catch |err| return toDriverError(err);
+        self.driver.current_statement_timeout = .unknown;
         self.state = .rolled_back;
     }
 
@@ -1277,6 +1301,7 @@ const PostgresTx = struct {
             _ = self.driver.exec("ROLLBACK", &.{}) catch |err| {
                 zent_log.warn("postgres tx deinit: rollback failed ({s})", .{@errorName(err)});
             };
+            self.driver.current_statement_timeout = .unknown;
         }
         self.driver.allocator.destroy(self);
     }
