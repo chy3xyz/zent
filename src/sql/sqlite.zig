@@ -527,9 +527,7 @@ pub const SQLiteDriver = struct {
     /// answer; the driver's own DDL never looks like that, and reading past
     /// comments is not worth a SQL lexer here.
     fn writesWithoutReportingChanges(sql: []const u8) bool {
-        const rest = std.mem.trimStart(u8, sql, " \t\n\r\x0b\x0c");
-        const first_word = rest[0 .. std.mem.indexOfAny(u8, rest, " \t\n\r\x0b\x0c(") orelse rest.len];
-        return not_dml_keywords.has(first_word);
+        return not_dml_keywords.has(cache.firstKeyword(sql));
     }
 
     pub fn query(self: *SQLiteDriver, query_sql: []const u8, args: []const Value) !driver.Rows {
@@ -677,12 +675,17 @@ pub const SQLiteDriver = struct {
 
     /// Open a nested savepoint on an already-active transaction.
     pub fn beginSavepoint(self: *SQLiteDriver, name: []const u8) !driver.Tx {
-        try execSavepointStmt(self, "SAVEPOINT", name);
+        try sql_ident.validateIdent(name);
+        // Allocate handle + name before emitting SAVEPOINT so an OOM cannot
+        // leave an orphan savepoint open on the connection (matching beginTx).
         const sp = try self.allocator.create(SQLiteSavepoint);
         errdefer self.allocator.destroy(sp);
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        try execSavepointStmt(self, "SAVEPOINT", owned_name);
         sp.* = .{
             .driver = self,
-            .name = try self.allocator.dupe(u8, name),
+            .name = owned_name,
             .active = true,
         };
         return driver.Tx{
@@ -2130,4 +2133,43 @@ test "SQLite: cached exec resets statements that stop at SQLITE_ROW so subsequen
     try std.testing.expect(!res.rows_affected_known);
 
     _ = try drv.exec("DROP TABLE cached_exec_t", &.{});
+}
+
+test "SQLite: commented DDL evicts prepared cache and reports unknown row count" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    drv.cache = .{};
+
+    _ = try drv.exec("CREATE TABLE cmt_ddl_t (id INTEGER PRIMARY KEY)", &.{});
+    const ins = try drv.exec("INSERT INTO cmt_ddl_t (id) VALUES (?)", &.{.{ .int = 1 }});
+    try std.testing.expect(ins.rows_affected_known);
+    try std.testing.expectEqual(@as(usize, 1), ins.rows_affected);
+    try std.testing.expect(drv.cache.?.len > 0);
+
+    const ddl_res = try drv.exec("-- migration header\n/* add col */\nALTER TABLE cmt_ddl_t ADD COLUMN note TEXT", &.{});
+    try std.testing.expect(!ddl_res.rows_affected_known);
+    try std.testing.expect(drv.cacheStats().?.invalidations > 0);
+}
+
+test "SQLite: beginSavepoint OOM leaves no orphan savepoint on the connection" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var drv = try SQLiteDriver.open(std.testing.allocator, ":memory:");
+    defer drv.close();
+
+    var tx = try drv.beginTx();
+    defer tx.deinit();
+
+    // Swap in a failing allocator just for beginSavepoint: it must fail on
+    // allocation BEFORE emitting SAVEPOINT so no orphan savepoint remains.
+    const saved_alloc = drv.allocator;
+    drv.allocator = failing.allocator();
+    const res = drv.beginSavepoint("oom_sp");
+    drv.allocator = saved_alloc;
+
+    try std.testing.expectError(error.OutOfMemory, res);
+    // If SAVEPOINT oom_sp had been emitted before the OOM, RELEASE oom_sp would
+    // succeed instead of failing with "no such savepoint".
+    try std.testing.expectError(error.SqliteExecFailed, drv.exec("RELEASE \"oom_sp\"", &.{}));
+    try tx.rollback();
 }

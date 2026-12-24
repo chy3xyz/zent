@@ -521,8 +521,11 @@ pub fn ConnPool(comptime D: type) type {
                     }
                 }
 
-                // Mark as borrowed (no longer idle).
+                // Mark as borrowed (no longer idle) and stamp borrow time so
+                // `oldestBorrowMsNoLock` and exhaustion diagnostics observe
+                // warm-up and reused connections as well as newly-opened ones.
                 entry.idle_since = null;
+                entry.borrowed_at = unixTimestamp();
                 return .{ .entry = entry };
             }
         }
@@ -636,12 +639,10 @@ pub fn ConnPool(comptime D: type) type {
             self.mutex.lockUncancelable(io);
             self.pending_connects -= 1;
             const entry = self.allocator.create(PooledEntry) catch {
+                self.last_attempt_error = error.OutOfMemory;
                 self.cond.signal(io);
                 self.mutex.unlock(io);
                 conn.close();
-                self.mutex.lockUncancelable(io);
-                self.last_attempt_error = error.OutOfMemory;
-                self.mutex.unlock(io);
                 return null;
             };
             entry.* = .{
@@ -651,13 +652,11 @@ pub fn ConnPool(comptime D: type) type {
                 .borrowed_at = unixTimestamp(),
             };
             self.all.append(self.allocator, entry) catch {
+                self.last_attempt_error = error.OutOfMemory;
                 self.cond.signal(io);
                 self.mutex.unlock(io);
                 entry.conn.close();
                 self.allocator.destroy(entry);
-                self.mutex.lockUncancelable(io);
-                self.last_attempt_error = error.OutOfMemory;
-                self.mutex.unlock(io);
                 return null;
             };
             self.mutex.unlock(io);
@@ -690,7 +689,7 @@ pub fn ConnPool(comptime D: type) type {
             // Tickets are assigned and appended under the mutex, so the list is
             // sorted by arrival and the head is the oldest waiting ticket.
             if (self.wait_tickets.items[0] >= ticket) return false;
-            return self.available.items.len > 0 or self.all.items.len < self.options.max_connections;
+            return self.available.items.len > 0 or self.all.items.len + self.pending_connects < self.options.max_connections;
         }
 
         /// Whether parking this borrower could ever be served. A parked
@@ -1290,6 +1289,7 @@ pub fn ConnPool(comptime D: type) type {
                     return added;
                 }
                 const entry = self.allocator.create(PooledEntry) catch {
+                    self.cond.signal(io);
                     self.mutex.unlock(io);
                     conn.close();
                     return error.OutOfMemory;
@@ -1301,6 +1301,7 @@ pub fn ConnPool(comptime D: type) type {
                     .borrowed_at = null,
                 };
                 self.all.append(self.allocator, entry) catch {
+                    self.cond.signal(io);
                     self.mutex.unlock(io);
                     entry.conn.close();
                     self.allocator.destroy(entry);
@@ -1308,6 +1309,7 @@ pub fn ConnPool(comptime D: type) type {
                 };
                 self.available.append(self.allocator, entry) catch {
                     _ = self.all.pop();
+                    self.cond.signal(io);
                     self.mutex.unlock(io);
                     entry.conn.close();
                     self.allocator.destroy(entry);
@@ -1370,7 +1372,7 @@ pub fn ConnPool(comptime D: type) type {
                 const age = now - since;
                 if (age > oldest) oldest = age;
             }
-            return oldest * 1000;
+            return oldest *| 1000;
         }
 
         /// Actively ping all idle connections in the pool and drop dead ones.
@@ -1421,6 +1423,9 @@ pub fn ConnPool(comptime D: type) type {
                 if (ok) |_| {
                     if (self.available.append(self.allocator, entry)) |_| {
                         healthy += 1;
+                        // Wake any borrower that parked while this entry was
+                        // popped out of `available` for its unlocked ping.
+                        self.cond.signal(io);
                         self.mutex.unlock(io);
                     } else |_| {
                         // Cannot return it — drop rather than leave it borrowed.
@@ -5113,4 +5118,160 @@ test "ConnPool: pooled Tx forwards savepoint, savepointRollback, and savepointRe
     try std.testing.expectEqual(@as(i64, 3), r2.getInt(0).?);
     try std.testing.expect(rows.next() == null);
     try std.testing.expect(rows.nextError() == null);
+}
+
+test "ConnPool: selectNoLock stamps borrowed_at on warm and reused connections" {
+    const allocator = std.testing.allocator;
+    const sqlite = @import("sqlite.zig");
+    var pool = try ConnPool(sqlite.SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !sqlite.SQLiteDriver {
+                return sqlite.SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .reset_session_on_release = false,
+    });
+    defer pool.deinit();
+
+    // Warmed-up connection (never opened through openAndTake): previously
+    // `borrowed_at` stayed null forever, so `oldest_borrow_ms` was always 0.
+    const c1 = try pool.borrow();
+    const entry1: *@TypeOf(pool).PooledEntry = @fieldParentPtr("conn", c1);
+    try std.testing.expect(entry1.borrowed_at != null);
+    // Backdate borrowed_at by 5s to assert stats().oldest_borrow_ms observes it.
+    entry1.borrowed_at = unixTimestamp() - 5;
+    try std.testing.expect(pool.stats().oldest_borrow_ms >= 5_000);
+    pool.release(c1);
+    try std.testing.expectEqual(@as(i64, 0), pool.stats().oldest_borrow_ms);
+
+    // Re-borrowed connection must also stamp borrowed_at again.
+    const c2 = try pool.borrow();
+    defer pool.release(c2);
+    const entry2: *@TypeOf(pool).PooledEntry = @fieldParentPtr("conn", c2);
+    try std.testing.expect(entry2.borrowed_at != null);
+    entry2.borrowed_at = unixTimestamp() - 3;
+    try std.testing.expect(pool.stats().oldest_borrow_ms >= 3_000);
+}
+
+test "ConnPool: pingIdleConnections wakes a borrower parked while the entry was popped" {
+    const allocator = std.testing.allocator;
+    const SlowPingDriver = struct {
+        ping_entered: *std.atomic.Value(bool),
+        allow_ping_finish: *std.atomic.Value(bool),
+
+        const SelfDrv = @This();
+
+        pub fn close(_: *SelfDrv) void {}
+
+        pub fn asDriver(self: *SelfDrv) driver.Driver {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .exec = struct {
+                        fn f(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+                            return .{ .rows_affected = 0, .last_insert_id = null };
+                        }
+                    }.f,
+                    .query = struct {
+                        fn f(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Rows {
+                            return error.QueryFailed;
+                        }
+                    }.f,
+                    .beginTx = struct {
+                        fn f(_: *anyopaque) driver.Error!driver.Tx {
+                            return error.TxFailed;
+                        }
+                    }.f,
+                    .close = struct {
+                        fn f(_: *anyopaque) void {}
+                    }.f,
+                    .dialect = struct {
+                        fn f(_: *anyopaque) Dialect {
+                            return Dialect.sqlite;
+                        }
+                    }.f,
+                    .ping = struct {
+                        fn f(ptr: *anyopaque) driver.Error!void {
+                            const s: *SelfDrv = @ptrCast(@alignCast(ptr));
+                            s.ping_entered.store(true, .release);
+                            while (!s.allow_ping_finish.load(.acquire)) {
+                                std.Thread.yield() catch {};
+                            }
+                        }
+                    }.f,
+                    .inTransaction = struct {
+                        fn f(_: *anyopaque) bool {
+                            return false;
+                        }
+                    }.f,
+                    .beginSavepoint = struct {
+                        fn f(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+                            return error.TxFailed;
+                        }
+                    }.f,
+                },
+            };
+        }
+    };
+
+    const Shared = struct {
+        ping_entered: std.atomic.Value(bool) = .init(false),
+        allow_ping_finish: std.atomic.Value(bool) = .init(false),
+    };
+    var shared = Shared{};
+
+    const Pool = ConnPool(SlowPingDriver);
+    var pool = try Pool.init(allocator, .{
+        .connect_ctx = &shared,
+        .connectCtx = struct {
+            fn f(ctx: ?*anyopaque, _: std.mem.Allocator) !SlowPingDriver {
+                const s: *Shared = @ptrCast(@alignCast(ctx));
+                return .{
+                    .ping_entered = &s.ping_entered,
+                    .allow_ping_finish = &s.allow_ping_finish,
+                };
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_wait_ms = 2_000,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    // Thread 1: pings the single idle connection (popping it out of available).
+    const pinger = try std.Thread.spawn(.{}, struct {
+        fn run(p: *Pool) void {
+            _ = p.pingIdleConnections();
+        }
+    }.run, .{&pool});
+
+    while (!shared.ping_entered.load(.acquire)) {
+        std.Thread.yield() catch {};
+    }
+
+    // Thread 2: attempts to borrow while the single connection is popped for
+    // pinging -> parks on pool.cond.
+    var borrow_ok = std.atomic.Value(bool).init(false);
+    const borrower = try std.Thread.spawn(.{}, struct {
+        fn run(p: *Pool, ok_flag: *std.atomic.Value(bool)) void {
+            if (p.borrow()) |conn| {
+                p.release(conn);
+                ok_flag.store(true, .release);
+            } else |_| {}
+        }
+    }.run, .{ &pool, &borrow_ok });
+
+    // Wait until borrower is registered as a waiter, then let ping finish.
+    while (pool.stats().waiters == 0) {
+        std.Thread.yield() catch {};
+    }
+    shared.allow_ping_finish.store(true, .release);
+
+    pinger.join();
+    borrower.join();
+    try std.testing.expect(borrow_ok.load(.acquire));
 }

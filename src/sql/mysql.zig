@@ -650,6 +650,15 @@ pub const MySQLDriver = struct {
     pub fn exec(self: *MySQLDriver, sql: []const u8, args: []const Value) !driver.Result {
         try self.ensureAlive();
         self.session_dirty = true;
+        // DDL invalidates cached prepared statements on BOTH the simple
+        // (`args.len == 0`) and parameterized paths. Previously this ran only
+        // after the `args.len == 0` early return, so no-arg DDL (`ALTER TABLE`,
+        // `DROP TABLE`, etc.) never evicted stale cached statements.
+        if (self.cache) |*cached| {
+            if (cache.isDDL(sql)) {
+                cached.evictAll({}, closeStmt);
+            }
+        }
         if (args.len == 0) {
             // Simple query without parameters
             const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
@@ -695,13 +704,6 @@ pub const MySQLDriver = struct {
         }
 
         // Use prepared statement for parameterized query
-        // DDL invalidates cached prepared statements.
-        if (self.cache) |*cached| {
-            if (cache.isDDL(sql)) {
-                cached.evictAll({}, closeStmt);
-            }
-        }
-
         var owns_stmt = true;
         const stmt = if (self.cache) |*cached| blk: {
             const p = try cached.getOrPrepare(sql, self, prepareMySQLStmt, {}, closeStmt);
@@ -955,12 +957,17 @@ pub const MySQLDriver = struct {
 
     /// Open a nested savepoint on an already-active transaction.
     pub fn beginSavepoint(self: *MySQLDriver, name: []const u8) !driver.Tx {
-        try execSavepointStmt(self, "SAVEPOINT", name);
+        try sql_ident.validateIdent(name);
+        // Allocate handle + name before emitting SAVEPOINT so an OOM cannot
+        // leave an orphan savepoint open on the connection (matching beginTx).
         const sp = try self.allocator.create(MySQLSavepoint);
         errdefer self.allocator.destroy(sp);
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        try execSavepointStmt(self, "SAVEPOINT", owned_name);
         sp.* = .{
             .driver = self,
-            .name = try self.allocator.dupe(u8, name),
+            .name = owned_name,
             .active = true,
         };
         return driver.Tx{

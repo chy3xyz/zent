@@ -1046,12 +1046,17 @@ pub const PostgresDriver = struct {
 
     /// Open a nested savepoint on an already-active transaction.
     pub fn beginSavepoint(self: *PostgresDriver, name: []const u8) !driver.Tx {
-        try execSavepointStmt(self, "SAVEPOINT", name);
+        try sql_ident.validateIdent(name);
+        // Allocate handle + name before emitting SAVEPOINT so an OOM cannot
+        // leave an orphan savepoint open on the connection (matching beginTx).
         const sp = try self.allocator.create(PostgresSavepoint);
         errdefer self.allocator.destroy(sp);
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        try execSavepointStmt(self, "SAVEPOINT", owned_name);
         sp.* = .{
             .driver = self,
-            .name = try self.allocator.dupe(u8, name),
+            .name = owned_name,
             .active = true,
         };
         return driver.Tx{

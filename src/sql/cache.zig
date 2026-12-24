@@ -390,20 +390,39 @@ const ddl_keywords = std.StaticStringMapWithEql(void, std.static_string_map.eqlA
     .{ "create", {} },
     .{ "alter", {} },
     .{ "drop", {} },
+    .{ "rename", {} },
 });
 
-/// Returns true if `sql` is a DDL statement (CREATE / ALTER / DROP).
-/// DDL invalidates all cached prepared statements.
-pub fn isDDL(sql: []const u8) bool {
-    const s = ltrim(sql, " \t\n\r");
-    const first_word = if (std.mem.indexOfAny(u8, s, " \t\n\r")) |idx| s[0..idx] else s;
-    return ddl_keywords.has(first_word);
+/// Extract the first SQL keyword after skipping leading ASCII whitespace and
+/// SQL comments (`-- ...\n` and `/* ... */`). Unterminated comments yield `""`.
+pub fn firstKeyword(sql: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < sql.len) {
+        // Skip ASCII whitespace.
+        while (i < sql.len and (sql[i] == ' ' or sql[i] == '\t' or sql[i] == '\n' or sql[i] == '\r' or sql[i] == 0x0b or sql[i] == 0x0c)) : (i += 1) {}
+        if (i + 1 < sql.len and sql[i] == '-' and sql[i + 1] == '-') {
+            i += 2;
+            while (i < sql.len and sql[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (i + 1 < sql.len and sql[i] == '/' and sql[i + 1] == '*') {
+            i += 2;
+            const end = std.mem.indexOf(u8, sql[i..], "*/") orelse return "";
+            i += end + 2;
+            continue;
+        }
+        break;
+    }
+    const rest = sql[i..];
+    const word_end = std.mem.indexOfAny(u8, rest, " \t\n\r\x0b\x0c(;") orelse rest.len;
+    return rest[0..word_end];
 }
 
-inline fn ltrim(s: []const u8, chars: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < s.len and std.mem.indexOfScalar(u8, chars, s[i]) != null) : (i += 1) {}
-    return s[i..];
+/// Returns true if `sql` is a DDL statement (CREATE / ALTER / DROP / RENAME),
+/// ignoring leading whitespace and SQL comments.
+/// DDL invalidates all cached prepared statements.
+pub fn isDDL(sql: []const u8) bool {
+    return ddl_keywords.has(firstKeyword(sql));
 }
 
 // ------------------------------------------------------------------
@@ -915,6 +934,11 @@ test "isDDL detection" {
     try std.testing.expect(isDDL("ALTER TABLE foo ADD COLUMN x TEXT"));
     try std.testing.expect(isDDL("drop table foo"));
     try std.testing.expect(isDDL("\t\n DROP   DATABASE test"));
+    try std.testing.expect(isDDL("RENAME TABLE foo TO bar"));
+    try std.testing.expect(isDDL("-- migration 001\nALTER TABLE foo ADD COLUMN y INT"));
+    try std.testing.expect(isDDL("/* header */\n-- line\nCREATE TABLE bar (id INT)"));
+    try std.testing.expect(!isDDL("/* unterminated comment CREATE TABLE foo (id INT)"));
+    try std.testing.expect(!isDDL("-- only a comment"));
 
     try std.testing.expect(!isDDL("SELECT 1"));
     try std.testing.expect(!isDDL("INSERT INTO foo VALUES (1)"));
