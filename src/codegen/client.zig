@@ -25,9 +25,9 @@ const BulkInsertGen = @import("create.zig").BulkInsertBuilder;
 const QueryGen = @import("query.zig").QueryBuilder;
 const query_deinitScanRows = @import("query.zig").deinitScanRows;
 const UpdateGen = @import("update_delete.zig").UpdateBuilder;
-const DeleteGen = @import("update_delete.zig").DeleteBuilder;
+const DeleteGen = @import("update_delete.zig").DeleteBuilderWithGraph;
 const BulkUpdateGen = @import("update_delete.zig").BulkUpdateBuilder;
-const BulkDeleteGen = @import("update_delete.zig").BulkDeleteBuilder;
+const BulkDeleteGen = @import("update_delete.zig").BulkDeleteBuilderWithGraph;
 const PredGen = @import("predicate.zig").makePredicates;
 const buildEdgeStep = @import("graph.zig").buildEdgeStep;
 const graph_neighbors = @import("../graph/neighbors.zig");
@@ -128,9 +128,9 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
     const BulkInsertBuilder = BulkInsertGen(infos, info, Entity);
     const QueryBuilder = QueryGen(infos, info, Entity);
     const UpdateBuilder = UpdateGen(infos, info);
-    const DeleteBuilder = DeleteGen(info);
+    const DeleteBuilder = DeleteGen(infos, info);
     const BulkUpdateBuilder = BulkUpdateGen(info);
-    const BulkDeleteBuilder = BulkDeleteGen(info);
+    const BulkDeleteBuilder = BulkDeleteGen(infos, info);
     const Predicates = comptime PredGen(infos, info);
     const EdgeOrders = comptime makeEdgeOrderTerms(infos, info);
     const Meta = comptime MetaGen(info);
@@ -621,6 +621,10 @@ pub fn DeinitClient(comptime infos: []const TypeInfo, self: *Client(infos)) void
         }
         self.interceptors = null;
         self.owns_interceptors = false;
+        inline for (infos) |info| {
+            const field_name = comptime structFieldName(info.name);
+            @field(self, field_name).interceptors = null;
+        }
     }
 }
 
@@ -857,9 +861,14 @@ fn queryTargetsImpl(
 
     while (rows.next()) |row| {
         // The projection is `target.*` followed by a trailing `__fk` column.
-        // Positional scanRow reads only the entity's own (leading) columns,
+        // Positional scan reads only the entity's own (leading) columns,
         // so the extra `__fk` is ignored; no name-based scan is needed.
-        var entity = try sql_scan.scanRow(TargetEntity, allocator, row);
+        // Use `scanRowWithArena` when the target carries parsed JSON fields
+        // (`json_arena`) so their parsed tree is owned and freed by `deinitEntity`.
+        var entity = if (comptime @hasField(TargetEntity, "json_arena"))
+            try sql_scan.scanRowWithArena(TargetEntity, allocator, row)
+        else
+            try sql_scan.scanRow(TargetEntity, allocator, row);
         errdefer deinitEntity(infos, target_info, &entity, allocator);
         try result.append(entity);
     }

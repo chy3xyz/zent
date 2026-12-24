@@ -336,6 +336,134 @@ pub fn EdgeInterceptorSink(comptime tinfo: TypeInfo) type {
 ///
 /// Errors: `PrivacyDenied` when the target carries a policy but no context
 /// was supplied (fail-closed), `InterceptFailed` when the chain rejects.
+pub const HasScopeBuf = struct {
+    slices: std.ArrayListUnmanaged([]sql.Predicate) = .empty,
+    nodes: std.ArrayListUnmanaged(*sql.Predicate) = .empty,
+
+    pub fn deinit(self: *HasScopeBuf, allocator: std.mem.Allocator) void {
+        for (self.slices.items) |sl| allocator.free(sl);
+        self.slices.deinit(allocator);
+        for (self.nodes.items) |nd| allocator.destroy(nd);
+        self.nodes.deinit(allocator);
+    }
+};
+
+fn containsHasNeighbors(pred: sql.Predicate) bool {
+    return switch (pred) {
+        .has_neighbors_with => true,
+        .and_ => |pair| containsHasNeighbors(pair.left.*) or containsHasNeighbors(pair.right.*),
+        .or_ => |pair| containsHasNeighbors(pair.left.*) or containsHasNeighbors(pair.right.*),
+        .not_ => |inner| containsHasNeighbors(inner.*),
+        else => false,
+    };
+}
+
+/// Enforce target-table privacy policies and query interceptors inside
+/// `.has_neighbors_with` EXISTS predicates (`WhereEntQL("has(...)" /
+/// "not_has(...)")` and typed `Has<Edge>With(...)`), recursing into
+/// compound trees and multi-hop `has(a, has(b))`. Temporary slices/nodes
+/// live in `buf` for the duration of SQL generation only — never handed
+/// to `entql.deinitPred`, so policy-owned slices are never freed.
+///
+/// Shared by `QueryBuilder`, `UpdateBuilder`, `DeleteBuilder`, and
+/// `BulkDeleteBuilder` so every WHERE path enforces target-table read scope.
+pub fn scopeHasNeighborsPred(
+    comptime infos: []const TypeInfo,
+    allocator: std.mem.Allocator,
+    pred: sql.Predicate,
+    buf: *HasScopeBuf,
+    privacy_ctx: ?privacy.PrivacyContext,
+    interceptors: ?*intercept.InterceptorChain,
+) !sql.Predicate {
+    if (!containsHasNeighbors(pred)) return pred;
+    return switch (pred) {
+        .has_neighbors_with => |h| blk: {
+            var combined: std.ArrayListUnmanaged(sql.Predicate) = .empty;
+            errdefer combined.deinit(allocator);
+            for (h.preds) |child| {
+                const scoped_child = try scopeHasNeighborsPred(infos, allocator, child, buf, privacy_ctx, interceptors);
+                try combined.append(allocator, scoped_child);
+            }
+            var matched_target = false;
+            inline for (infos) |ti| {
+                if (!matched_target and std.mem.eql(u8, ti.table_name, h.step.to_table)) {
+                    // `h.soft_delete` already carries the target's soft-delete
+                    // filter inside `appendHasNeighborsWith`; pass
+                    // `with_trashed = true` here so `deleted_at IS NULL` is
+                    // not emitted twice.
+                    try appendTargetScopePreds(
+                        ti,
+                        &combined,
+                        allocator,
+                        privacy_ctx,
+                        interceptors,
+                        true,
+                        .query,
+                    );
+                    matched_target = true;
+                }
+            }
+            if (combined.items.len == 0) {
+                combined.deinit(allocator);
+                break :blk pred;
+            }
+            const slice = try combined.toOwnedSlice(allocator);
+            {
+                errdefer allocator.free(slice);
+                try buf.slices.append(allocator, slice);
+            }
+            var copy = h;
+            copy.preds = slice;
+            break :blk .{ .has_neighbors_with = copy };
+        },
+        .and_ => |pair| blk: {
+            const left_scoped = try scopeHasNeighborsPred(infos, allocator, pair.left.*, buf, privacy_ctx, interceptors);
+            const right_scoped = try scopeHasNeighborsPred(infos, allocator, pair.right.*, buf, privacy_ctx, interceptors);
+            const left_node = try allocator.create(sql.Predicate);
+            {
+                errdefer allocator.destroy(left_node);
+                left_node.* = left_scoped;
+                try buf.nodes.append(allocator, left_node);
+            }
+            const right_node = try allocator.create(sql.Predicate);
+            {
+                errdefer allocator.destroy(right_node);
+                right_node.* = right_scoped;
+                try buf.nodes.append(allocator, right_node);
+            }
+            break :blk .{ .and_ = .{ .left = left_node, .right = right_node } };
+        },
+        .or_ => |pair| blk: {
+            const left_scoped = try scopeHasNeighborsPred(infos, allocator, pair.left.*, buf, privacy_ctx, interceptors);
+            const right_scoped = try scopeHasNeighborsPred(infos, allocator, pair.right.*, buf, privacy_ctx, interceptors);
+            const left_node = try allocator.create(sql.Predicate);
+            {
+                errdefer allocator.destroy(left_node);
+                left_node.* = left_scoped;
+                try buf.nodes.append(allocator, left_node);
+            }
+            const right_node = try allocator.create(sql.Predicate);
+            {
+                errdefer allocator.destroy(right_node);
+                right_node.* = right_scoped;
+                try buf.nodes.append(allocator, right_node);
+            }
+            break :blk .{ .or_ = .{ .left = left_node, .right = right_node } };
+        },
+        .not_ => |inner| blk: {
+            const scoped_inner = try scopeHasNeighborsPred(infos, allocator, inner.*, buf, privacy_ctx, interceptors);
+            const node = try allocator.create(sql.Predicate);
+            {
+                errdefer allocator.destroy(node);
+                node.* = scoped_inner;
+                try buf.nodes.append(allocator, node);
+            }
+            break :blk .{ .not_ = node };
+        },
+        else => pred,
+    };
+}
+
 pub fn appendTargetScopePreds(
     comptime target_info: TypeInfo,
     preds: *std.ArrayListUnmanaged(sql.Predicate),
@@ -544,12 +672,22 @@ fn loadEdgePath(
 
             for (entities) |e| {
                 if (map.getPtr(@field(e.*, ParentInfo.pk_field))) |list| {
-                    const slice = try allocator.dupe(TargetEntity, list.items);
-                    @field(e.edges, edge.name) = slice;
-                    // Ownership of the items moved into the edge slice; empty
-                    // the list so the teardown above cannot free them again.
-                    list.deinit(allocator);
-                    list.* = .empty;
+                    if (@field(e.edges, edge.name) == null) {
+                        const slice = try allocator.dupe(TargetEntity, list.items);
+                        @field(e.edges, edge.name) = slice;
+                        // Ownership of the items moved into the edge slice; empty
+                        // the list so the teardown above cannot free them again.
+                        list.deinit(allocator);
+                        list.* = .empty;
+                    } else {
+                        // Already loaded by an earlier `WithEdge` (e.g. sibling
+                        // nested paths `posts.comments` + `posts.tags`): keep the
+                        // existing slice (and any nested edges already attached to
+                        // it) and release the duplicate items fetched here.
+                        for (list.items) |*item| deinitEagerTarget(infos, target_info, item, allocator);
+                        list.deinit(allocator);
+                        list.* = .empty;
+                    }
                 }
             }
 
@@ -993,7 +1131,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
 
         pub fn Page(self: *Self, page_num: usize, per_page: usize) *Self {
             self.limit_val = per_page;
-            self.offset_val = (page_num - 1) * per_page;
+            self.offset_val = (page_num -| 1) * per_page;
             return self;
         }
 
@@ -1341,11 +1479,14 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             deinitEntityList(infos, info, self.allocator, rows);
         }
 
-        /// Free all eagerly-loaded edge slices on the given entities.
+        /// Free all eagerly-loaded edge slices and their owned target payloads
+        /// on the given entities.
         pub fn deinitEdges(self: *Self, entities: []Entity) void {
             inline for (info.edges) |edge| {
+                const target_info = comptime edgeTargetInfo(infos, info, edge);
                 for (entities) |*e| {
                     if (@field(e.edges, edge.name)) |slice| {
+                        for (slice) |*item| deinitEagerTarget(infos, target_info, item, self.allocator);
                         self.allocator.free(slice);
                         @field(e.edges, edge.name) = null;
                     }
@@ -1373,8 +1514,13 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         const AggregateError = QueryError || error{ EmptyAggregate, GroupByNotSupported };
 
         /// Return the dialect-prefixed EXPLAIN SQL for the current query.
+        /// Evaluates privacy policies and query interceptors so the explained
+        /// statement matches the scoped SQL `All()` / `First()` will execute.
         /// The caller owns the returned `ExplainResult` and must call `deinit`.
         pub fn Explain(self: *Self, allocator: std.mem.Allocator, format: explain.Format) ExplainError!explain.ExplainResult {
+            const pol = try self.checkPolicy();
+            try self.injectPrivacyFilters(pol);
+            try self.runInterceptors(.query);
             var q = try self.buildQuery(info.fields.len);
             defer q.deinit();
             return explain.explainSql(allocator, self.driver.dialect(), q.sql, format);
@@ -1948,11 +2094,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 });
             }
 
-            var entities_arr = [_]Entity{entity};
             for (self.with_edges.items) |we| {
-                try self.loadEdges(alloc, we.path, &entities_arr);
+                try self.loadEdges(alloc, we.path, (&entity)[0..1]);
             }
-            return entities_arr[0];
+            return entity;
         }
 
         pub fn Only(self: *Self) QueryError!Entity {
@@ -2015,11 +2160,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 });
             }
 
-            var entities_arr = [_]Entity{entity};
             for (self.with_edges.items) |we| {
-                try self.loadEdges(alloc, we.path, &entities_arr);
+                try self.loadEdges(alloc, we.path, (&entity)[0..1]);
             }
-            return entities_arr[0];
+            return entity;
         }
 
         pub fn IDs(self: *Self) QueryError!std.array_list.Managed(i64) {
@@ -2174,129 +2318,19 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return result;
         }
 
-        const HasScopeBuf = struct {
-            slices: std.ArrayListUnmanaged([]sql.Predicate) = .empty,
-            nodes: std.ArrayListUnmanaged(*sql.Predicate) = .empty,
-
-            fn deinit(self: *HasScopeBuf, allocator: std.mem.Allocator) void {
-                for (self.slices.items) |sl| allocator.free(sl);
-                self.slices.deinit(allocator);
-                for (self.nodes.items) |nd| allocator.destroy(nd);
-                self.nodes.deinit(allocator);
-            }
-        };
-
-        fn containsHasNeighbors(pred: sql.Predicate) bool {
-            return switch (pred) {
-                .has_neighbors_with => true,
-                .and_ => |pair| containsHasNeighbors(pair.left.*) or containsHasNeighbors(pair.right.*),
-                .or_ => |pair| containsHasNeighbors(pair.left.*) or containsHasNeighbors(pair.right.*),
-                .not_ => |inner| containsHasNeighbors(inner.*),
-                else => false,
-            };
+        fn scopeHasNeighborsPredLocal(self: *Self, pred: sql.Predicate, buf: *HasScopeBuf) !sql.Predicate {
+            return scopeHasNeighborsPred(infos, self.allocator, pred, buf, self.privacy_ctx, self.interceptors);
         }
 
-        /// Enforce target-table privacy policies and query interceptors inside
-        /// `.has_neighbors_with` EXISTS predicates (`WhereEntQL("has(...)" /
-        /// "not_has(...)")` and typed `Has<Edge>With(...)`), recursing into
-        /// compound trees and multi-hop `has(a, has(b))`. Temporary slices/nodes
-        /// live in `buf` for the duration of SQL generation only — never handed
-        /// to `entql.deinitPred`, so policy-owned slices are never freed.
-        fn scopeHasNeighborsPred(self: *Self, pred: sql.Predicate, buf: *HasScopeBuf) !sql.Predicate {
-            if (!containsHasNeighbors(pred)) return pred;
-            return switch (pred) {
-                .has_neighbors_with => |h| blk: {
-                    var combined: std.ArrayListUnmanaged(sql.Predicate) = .empty;
-                    errdefer combined.deinit(self.allocator);
-                    for (h.preds) |child| {
-                        const scoped_child = try self.scopeHasNeighborsPred(child, buf);
-                        try combined.append(self.allocator, scoped_child);
-                    }
-                    var matched_target = false;
-                    inline for (infos) |ti| {
-                        if (!matched_target and std.mem.eql(u8, ti.table_name, h.step.to_table)) {
-                            // `h.soft_delete` already carries the target's soft-delete
-                            // filter inside `appendHasNeighborsWith`; pass
-                            // `with_trashed = true` here so `deleted_at IS NULL` is
-                            // not emitted twice.
-                            try appendTargetScopePreds(
-                                ti,
-                                &combined,
-                                self.allocator,
-                                self.privacy_ctx,
-                                self.interceptors,
-                                true,
-                                .query,
-                            );
-                            matched_target = true;
-                        }
-                    }
-                    if (combined.items.len == 0) {
-                        combined.deinit(self.allocator);
-                        break :blk pred;
-                    }
-                    const slice = try combined.toOwnedSlice(self.allocator);
-                    {
-                        errdefer self.allocator.free(slice);
-                        try buf.slices.append(self.allocator, slice);
-                    }
-                    var copy = h;
-                    copy.preds = slice;
-                    break :blk .{ .has_neighbors_with = copy };
-                },
-                .and_ => |pair| blk: {
-                    const left_scoped = try self.scopeHasNeighborsPred(pair.left.*, buf);
-                    const right_scoped = try self.scopeHasNeighborsPred(pair.right.*, buf);
-                    const left_node = try self.allocator.create(sql.Predicate);
-                    {
-                        errdefer self.allocator.destroy(left_node);
-                        left_node.* = left_scoped;
-                        try buf.nodes.append(self.allocator, left_node);
-                    }
-                    const right_node = try self.allocator.create(sql.Predicate);
-                    {
-                        errdefer self.allocator.destroy(right_node);
-                        right_node.* = right_scoped;
-                        try buf.nodes.append(self.allocator, right_node);
-                    }
-                    break :blk .{ .and_ = .{ .left = left_node, .right = right_node } };
-                },
-                .or_ => |pair| blk: {
-                    const left_scoped = try self.scopeHasNeighborsPred(pair.left.*, buf);
-                    const right_scoped = try self.scopeHasNeighborsPred(pair.right.*, buf);
-                    const left_node = try self.allocator.create(sql.Predicate);
-                    {
-                        errdefer self.allocator.destroy(left_node);
-                        left_node.* = left_scoped;
-                        try buf.nodes.append(self.allocator, left_node);
-                    }
-                    const right_node = try self.allocator.create(sql.Predicate);
-                    {
-                        errdefer self.allocator.destroy(right_node);
-                        right_node.* = right_scoped;
-                        try buf.nodes.append(self.allocator, right_node);
-                    }
-                    break :blk .{ .or_ = .{ .left = left_node, .right = right_node } };
-                },
-                .not_ => |inner| blk: {
-                    const scoped_inner = try self.scopeHasNeighborsPred(inner.*, buf);
-                    const node = try self.allocator.create(sql.Predicate);
-                    {
-                        errdefer self.allocator.destroy(node);
-                        node.* = scoped_inner;
-                        try buf.nodes.append(self.allocator, node);
-                    }
-                    break :blk .{ .not_ = node };
-                },
-                else => pred,
-            };
-        }
-
-        fn appendScopedPredicates(self: *Self, selector: *sql.Selector, buf: *HasScopeBuf) !void {
+        fn appendScopedPredicates(self: *Self, selector: *sql.Selector, buf: *HasScopeBuf, qualifier: ?[]const u8) !void {
             if (self.predicates.items.len == 0) return;
             for (self.predicates.items) |pred| {
-                const scoped = try self.scopeHasNeighborsPred(pred, buf);
-                _ = try selector.where(scoped);
+                const scoped = try self.scopeHasNeighborsPredLocal(pred, buf);
+                if (qualifier) |q| {
+                    _ = try selector.whereQualified(scoped, q);
+                } else {
+                    _ = try selector.where(scoped);
+                }
             }
         }
 
@@ -2310,7 +2344,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             _ = selector.from(t);
             var has_scope: HasScopeBuf = .{};
             defer has_scope.deinit(self.allocator);
-            try self.appendScopedPredicates(&selector, &has_scope);
+            try self.appendScopedPredicates(&selector, &has_scope, null);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -2576,12 +2610,24 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             _ = selector.from(t);
             var has_scope: HasScopeBuf = .{};
             defer has_scope.deinit(self.allocator);
-            try self.appendScopedPredicates(&selector, &has_scope);
+            try self.appendScopedPredicates(&selector, &has_scope, null);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
             if (self.group_cols.items.len > 0) {
-                _ = try selector.groupBy(self.group_cols.items);
+                var has_group_col = false;
+                for (self.group_cols.items) |gc| {
+                    if (std.mem.eql(u8, gc, group_col)) {
+                        has_group_col = true;
+                        break;
+                    }
+                }
+                if (has_group_col) {
+                    _ = try selector.groupBy(self.group_cols.items);
+                } else {
+                    _ = try selector.groupBy(&.{group_col});
+                    _ = try selector.groupBy(self.group_cols.items);
+                }
             } else {
                 _ = try selector.groupBy(&.{group_col});
             }
@@ -2775,10 +2821,17 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var joined_columns: ?[]sql.ColumnRef = null;
             defer if (joined_columns) |jc| self.allocator.free(jc);
             var selector = blk: {
+                // `all_cols` (and `first_col`) already carry physical column
+                // names; only caller-supplied `self.select_cols` holds logical
+                // field names that need `columnName` resolution (calling it a
+                // second time on `all_cols` corrupts a column whose physical
+                // name collides with another field's logical name).
+                const resolve_cols = (comptime first_col == null) and self.select_cols != null;
                 if (!joins_active) {
                     var columns: [info.fields.len]sql.ColumnRef = undefined;
-                    // `Select` stores field names; emit their physical columns.
-                    for (cols, 0..) |cname, i| columns[i] = t.c(columnName(info, cname));
+                    for (cols, 0..) |cname, i| {
+                        columns[i] = t.c(if (resolve_cols) columnName(info, cname) else cname);
+                    }
                     break :blk try sql.Select(self.allocator, self.driver.dialect(), columns[0..cols.len]);
                 }
                 // R4: with a join present, outer projections carry the source
@@ -2792,7 +2845,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 joined_columns = columns;
                 var n: usize = 0;
                 for (cols) |cname| {
-                    columns[n] = .{ .table = info.table_name, .name = columnName(info, cname) };
+                    columns[n] = .{ .table = info.table_name, .name = if (resolve_cols) columnName(info, cname) else cname };
                     n += 1;
                 }
                 if (project_join_cols) {
@@ -2811,7 +2864,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
 
             var has_scope: HasScopeBuf = .{};
             defer has_scope.deinit(self.allocator);
-            try self.appendScopedPredicates(&selector, &has_scope);
+            try self.appendScopedPredicates(&selector, &has_scope, if (joins_active) info.table_name else null);
             // The cursor's column spellings qualify like every outer-side
             // reference when a join is present (a bare `id` is ambiguous the
             // moment both sides of the join own one). Unquoted `table.col`
@@ -2882,46 +2935,6 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (self.having_pred) |pred| {
                 _ = selector.having(pred);
             }
-            if (self.cursor_col) |col| {
-                const col_sql = cursor_col_sql.?;
-                const pk_col = pk_col_sql;
-                // When cursor pagination is active, ensure ORDER BY col ASC/DESC is present.
-                if (self.order_terms.items.len == 0) {
-                    if (joins_active) {
-                        const quoted = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, columnName(info, col));
-                        _ = try selector.orderBy(.{ .raw = .{ .sql = quoted, .desc = self.cursor_desc } });
-                    } else if (self.cursor_desc) {
-                        _ = try selector.orderBy(sql.OrderDesc(col_sql));
-                    } else {
-                        _ = try selector.orderBy(sql.OrderAsc(col_sql));
-                    }
-                }
-                // Auto-add pk tie-breaker for stable keyset pagination
-                if (!std.mem.eql(u8, col, info.pk_field)) {
-                    var has_id: bool = false;
-                    for (self.order_terms.items) |term| {
-                        switch (term) {
-                            .column => |o| {
-                                if (std.mem.eql(u8, o.name, pkColumn(info))) {
-                                    has_id = true;
-                                    break;
-                                }
-                            },
-                            else => {},
-                        }
-                    }
-                    if (!has_id) {
-                        if (joins_active) {
-                            const quoted_pk = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, pkColumn(info));
-                            _ = try selector.orderBy(.{ .raw = .{ .sql = quoted_pk, .desc = self.cursor_desc } });
-                        } else if (self.cursor_desc) {
-                            _ = try selector.orderBy(sql.OrderDesc(pk_col));
-                        } else {
-                            _ = try selector.orderBy(sql.OrderAsc(pk_col));
-                        }
-                    }
-                }
-            }
             if (self.order_terms.items.len > 0) {
                 for (self.order_terms.items) |term| {
                     // A `.column` term qualifies with the source table under a
@@ -2947,6 +2960,48 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                         }
                     }
                     _ = try selector.orderBy(term);
+                }
+            }
+            if (self.cursor_col) |col| {
+                const col_sql = cursor_col_sql.?;
+                const pk_col = pk_col_sql;
+                // When cursor pagination is active and the caller did not set
+                // explicit ORDER BY terms, default to ORDER BY col ASC/DESC.
+                if (self.order_terms.items.len == 0) {
+                    if (joins_active) {
+                        const quoted = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, columnName(info, col));
+                        _ = try selector.orderBy(.{ .raw = .{ .sql = quoted, .desc = self.cursor_desc } });
+                    } else if (self.cursor_desc) {
+                        _ = try selector.orderBy(sql.OrderDesc(col_sql));
+                    } else {
+                        _ = try selector.orderBy(sql.OrderAsc(col_sql));
+                    }
+                }
+                // Auto-add pk tie-breaker AFTER explicit order terms so user
+                // ordering is preserved while keeping keyset pagination stable.
+                if (!std.mem.eql(u8, col, info.pk_field)) {
+                    var has_id: bool = false;
+                    for (self.order_terms.items) |term| {
+                        switch (term) {
+                            .column => |o| {
+                                if (std.mem.eql(u8, o.name, pkColumn(info))) {
+                                    has_id = true;
+                                    break;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    if (!has_id) {
+                        if (joins_active) {
+                            const quoted_pk = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, pkColumn(info));
+                            _ = try selector.orderBy(.{ .raw = .{ .sql = quoted_pk, .desc = self.cursor_desc } });
+                        } else if (self.cursor_desc) {
+                            _ = try selector.orderBy(sql.OrderDesc(pk_col));
+                        } else {
+                            _ = try selector.orderBy(sql.OrderAsc(pk_col));
+                        }
+                    }
                 }
             }
             if (joins_active) {
@@ -2979,7 +3034,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                         };
                         if (je.kind == .inner) {
                             for (scope.items) |p| _ = try selector.whereQualified(p, je.alias);
-                            for (je.preds.items) |p| _ = try selector.whereQualified(p, je.alias);
+                            for (je.preds.items) |p| {
+                                const scoped_p = try self.scopeHasNeighborsPredLocal(p, &has_scope);
+                                _ = try selector.whereQualified(scoped_p, je.alias);
+                            }
                         } else {
                             // The slice outlives `scope` (freed at the end of
                             // this prong): `QualifiedPred` holds copies of the
@@ -3001,7 +3059,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                                 qi += 1;
                             }
                             for (je.preds.items) |p| {
-                                qpreds[qi] = .{ .pred = p, .qualifier = je.alias };
+                                const scoped_p = try self.scopeHasNeighborsPredLocal(p, &has_scope);
+                                qpreds[qi] = .{ .pred = scoped_p, .qualifier = je.alias };
                                 qi += 1;
                             }
                             join_val.on_qualified = qpreds;
@@ -3076,12 +3135,20 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             for (self.aggregate_exprs.items) |ae| {
                 if (ae.column) |col| {
                     const fn_name = ae.fn_name orelse return error.BuildFailed;
+                    const phys_col = columnName(info, col);
                     var qbuf: [128]u8 = undefined;
-                    const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
-                    const rendered = if (std.mem.eql(u8, fn_name, "COUNT_DISTINCT"))
-                        self.allocator.print("COUNT(DISTINCT {s})", .{quoted}) catch |err| return mapBuildError(err)
+                    const quoted_col = self.driver.dialect().quoteIdent(&qbuf, phys_col) catch return error.BuildFailed;
+                    var tbuf: [128]u8 = undefined;
+                    const rendered = if (qualify) blk: {
+                        const quoted_tbl = self.driver.dialect().quoteIdent(&tbuf, info.table_name) catch return error.BuildFailed;
+                        break :blk if (std.mem.eql(u8, fn_name, "COUNT_DISTINCT"))
+                            self.allocator.print("COUNT(DISTINCT {s}.{s})", .{ quoted_tbl, quoted_col }) catch |err| return mapBuildError(err)
+                        else
+                            self.allocator.print("{s}({s}.{s})", .{ fn_name, quoted_tbl, quoted_col }) catch |err| return mapBuildError(err);
+                    } else if (std.mem.eql(u8, fn_name, "COUNT_DISTINCT"))
+                        self.allocator.print("COUNT(DISTINCT {s})", .{quoted_col}) catch |err| return mapBuildError(err)
                     else
-                        self.allocator.print("{s}({s})", .{ fn_name, quoted }) catch |err| return mapBuildError(err);
+                        self.allocator.print("{s}({s})", .{ fn_name, quoted_col }) catch |err| return mapBuildError(err);
                     {
                         errdefer self.allocator.free(rendered);
                         try owned_aggs.append(self.allocator, rendered);
@@ -3110,7 +3177,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             _ = selector.from(t);
             var has_scope: HasScopeBuf = .{};
             defer has_scope.deinit(self.allocator);
-            try self.appendScopedPredicates(&selector, &has_scope);
+            try self.appendScopedPredicates(&selector, &has_scope, null);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -3147,7 +3214,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             _ = selector.from(t);
             var has_scope: HasScopeBuf = .{};
             defer has_scope.deinit(self.allocator);
-            try self.appendScopedPredicates(&selector, &has_scope);
+            try self.appendScopedPredicates(&selector, &has_scope, null);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -7506,4 +7573,117 @@ test "Join with composite cursor pagination and >256B OrderBy terms avoids doubl
         try std.testing.expectEqualStrings("b", rows.items[1].long_sortable_label_column_alpha);
         try std.testing.expectEqualStrings("c", rows.items[2].long_sortable_label_column_alpha);
     }
+
+    // 3. Join + outer Where on shared column name `id` must qualify outer `id`
+    // with the source table (no ambiguous column error).
+    {
+        var q = root.join_cur_order.Query();
+        defer q.deinit();
+        _ = try q.joinEdge("owner", .inner, .{});
+        _ = try q.Where(sql.EQ("id", .{ .int = o1_id }));
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqual(o1_id, rows.items[0].id);
+    }
+
+    // 4. Page(0, per_page) clamps offset to 0 without unsigned underflow, and
+    // Cursor + OrderBy emits explicit OrderBy terms BEFORE the PK tie-breaker.
+    {
+        var q = root.join_cur_order.Query();
+        defer q.deinit();
+        _ = q.Page(0, 5);
+        try std.testing.expectEqual(@as(?usize, 0), q.offset_val);
+
+        _ = q.Cursor("score", .{ .int = 0 });
+        _ = try q.OrderBy(&.{sql.OrderDesc("score")});
+        var plan = try q.Explain(allocator, .text);
+        defer plan.deinit(allocator);
+        try std.testing.expect(std.mem.indexOf(u8, plan.sql, "ORDER BY \"score\" DESC, \"id\"") != null);
+    }
+}
+
+test "sibling nested WithEdge paths merge onto the same parent edge slice without leaking" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Comment = Schema("SibComment", .{
+        .fields = &.{field.String("body")},
+    });
+    const Tag = Schema("SibTag", .{
+        .fields = &.{field.String("label")},
+    });
+    const Post = Schema("SibPost", .{
+        .fields = &.{field.String("title")},
+        .edges = &.{
+            edge.To("comments", Comment),
+            edge.To("tags", Tag),
+        },
+    });
+    const Author = Schema("SibAuthor", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("posts", Post)},
+    });
+    const g = comptime buildGraph(&.{ Author, Post, Comment, Tag });
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+    const a_id = blk: {
+        var c = try root.sib_author.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("name", "alice");
+        var a = try c.Save();
+        defer root.sib_author.deinitRow(&a);
+        break :blk a.id;
+    };
+    const p_id = blk: {
+        var c = try root.sib_post.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("title", "hello");
+        _ = try c.setFieldValue("sib_author_id", a_id);
+        var p = try c.Save();
+        defer root.sib_post.deinitRow(&p);
+        break :blk p.id;
+    };
+    {
+        var c = try root.sib_comment.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("body", "nice");
+        _ = try c.setFieldValue("sib_post_id", p_id);
+        var cm = try c.Save();
+        root.sib_comment.deinitRow(&cm);
+    }
+    {
+        var c = try root.sib_tag.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("label", "zig");
+        _ = try c.setFieldValue("sib_post_id", p_id);
+        var tg = try c.Save();
+        root.sib_tag.deinitRow(&tg);
+    }
+
+    var q = root.sib_author.Query();
+    defer q.deinit();
+    _ = try q.WithEdge("posts.comments");
+    _ = try q.WithEdge("posts.tags");
+    var rows = try q.All();
+    defer q.deinitRows(&rows);
+
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    const posts = rows.items[0].edges.posts orelse return error.MissingPosts;
+    try std.testing.expectEqual(@as(usize, 1), posts.len);
+    const comments = posts[0].edges.comments orelse return error.MissingComments;
+    const tags = posts[0].edges.tags orelse return error.MissingTags;
+    try std.testing.expectEqual(@as(usize, 1), comments.len);
+    try std.testing.expectEqualStrings("nice", comments[0].body);
+    try std.testing.expectEqual(@as(usize, 1), tags.len);
+    try std.testing.expectEqualStrings("zig", tags[0].label);
 }

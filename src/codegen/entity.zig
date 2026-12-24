@@ -733,7 +733,9 @@ pub fn dupeJsonInto(
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         inline for (info.fields) |f| {
-            if (f.field_type != .json) continue;
+            // Match `deinitEntity`: raw `[]const u8` JSON columns live on the
+            // entity allocator, not `json_arena`.
+            if (f.field_type != .json or f.zig_type == []const u8) continue;
             const field_type = if (f.optional) ?f.zig_type else f.zig_type;
             @field(self, f.name) = try dupeDeep(field_type, @field(self, f.name), arena.allocator());
         }
@@ -835,9 +837,11 @@ pub fn ownedCopy(
     // owned twin. Carrying them would need a second dupe pass below.
     if (comptime @hasField(T, "select_values")) out.select_values = .{};
     inline for (info.fields) |f| {
-        // `.json` payloads are arena-owned and were re-homed above —
-        // `deinitEntity` releases them through the arena, never here.
-        if (f.field_type == .json) continue;
+        // Non-raw `.json` payloads are arena-owned and were re-homed above —
+        // `deinitEntity` releases them through `json_arena`, never here. Raw
+        // `[]const u8` JSON columns live on the entity allocator and MUST be
+        // cleared and duplicated below to match `deinitEntity`.
+        if (f.field_type == .json and f.zig_type != []const u8) continue;
         const FieldType = if (f.optional) ?f.zig_type else f.zig_type;
         if (comptime isOwningField(FieldType)) @field(out, f.name) = emptyOwnedValue(FieldType);
     }
@@ -845,7 +849,7 @@ pub fn ownedCopy(
     errdefer deinitEntity(infos, info, &out, allocator);
 
     inline for (info.fields) |f| {
-        if (f.field_type == .json) continue;
+        if (f.field_type == .json and f.zig_type != []const u8) continue;
         const FieldType = if (f.optional) ?f.zig_type else f.zig_type;
         if (comptime !isOwningField(FieldType)) continue;
         @field(out, f.name) = try dupeOwned(FieldType, @field(src, f.name), allocator);
@@ -1344,4 +1348,31 @@ test "deinitEntity skips arena-owned slice-typed JSON fields and is idempotent" 
     deinitEntity(infos, info, &e, allocator);
     // Second call must be a safe no-op.
     deinitEntity(infos, info, &e, allocator);
+}
+
+test "ownedCopy duplicates raw []const u8 JSON field on entity allocator without double-free" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+
+    const RawDoc = Schema("RawJsonDoc", .{
+        .fields = &.{
+            field.String("title"),
+            field.JSON("payload", []const u8),
+        },
+    });
+    const info = comptime fromSchema(RawDoc);
+    const infos = &[_]TypeInfo{info};
+    const allocator = std.testing.allocator;
+
+    const src: Entity(infos, info) = .{
+        .id = 1,
+        .title = "hello",
+        .payload = "{\"k\":1}",
+        .json_arena = null,
+    };
+    var copy = try ownedCopy(infos, info, allocator, src);
+    defer deinitEntity(infos, info, &copy, allocator);
+    try std.testing.expectEqualStrings("hello", copy.title);
+    try std.testing.expectEqualStrings("{\"k\":1}", copy.payload);
 }

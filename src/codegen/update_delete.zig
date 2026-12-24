@@ -25,6 +25,8 @@ const nowUs = @import("../sql/logger.zig").nowUs;
 const dialect_expr = @import("../sql/dialect_expr.zig");
 const walltime = @import("../sql/walltime.zig");
 const appendTargetScopePreds = @import("query.zig").appendTargetScopePreds;
+const HasScopeBuf = @import("query.zig").HasScopeBuf;
+const scopeHasNeighborsPred = @import("query.zig").scopeHasNeighborsPred;
 
 fn mapBuildError(err: anyerror) sql_driver.Error {
     return switch (err) {
@@ -34,6 +36,11 @@ fn mapBuildError(err: anyerror) sql_driver.Error {
 }
 
 const FieldValue = @import("create.zig").FieldValue;
+const FieldExpr = struct {
+    name: []const u8,
+    expr: []const u8,
+    args: []const sql.Value,
+};
 
 const validateSqlValue = @import("create.zig").validateSqlValue;
 const fillAuditUser = @import("create.zig").fillAuditUser;
@@ -43,32 +50,46 @@ const fillAuditUser = @import("create.zig").fillAuditUser;
 /// interceptors, `updated_at` / version) are applied. Do not shrink `wheres`.
 pub const UpdateModifyFn = *const fn (?*anyopaque, *sql.UpdateBuilder) anyerror!void;
 
+fn isSensitiveField(comptime info: TypeInfo, name: []const u8) bool {
+    inline for (info.fields) |f| {
+        if ((std.mem.eql(u8, f.name, name) or std.mem.eql(u8, f.column_name, name)) and f.sensitive) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Copy `args` and mask values that came from `sensitive` fields (matched by
-/// field name against `values`), so exec/query logs never leak secrets.
-/// `value_arg_count` is how many of the leading args belong to the SET values
-/// (predicate args follow).
+/// logical field name or physical column name against `values` and
+/// `expr_values`), so exec/query logs never leak secrets.
 fn maskSensitiveArgs(
     allocator: std.mem.Allocator,
     comptime info: TypeInfo,
     values: []const FieldValue,
+    expr_values: []const FieldExpr,
     args: []const sql.Value,
-    value_arg_count: usize,
     skip_field: ?[]const u8,
 ) ![]sql.Value {
     const out = try allocator.dupe(sql.Value, args);
     errdefer allocator.free(out);
     var arg_idx: usize = 0;
     for (values) |fv| {
-        if (arg_idx >= value_arg_count) break;
+        if (arg_idx >= out.len) break;
         if (skip_field) |sf| {
-            if (std.mem.eql(u8, fv.name, sf)) continue;
+            if (std.mem.eql(u8, fv.name, sf) or std.mem.eql(u8, columnName(info, fv.name), columnName(info, sf))) continue;
         }
-        inline for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
-                out[arg_idx] = .{ .string = "***" };
-            }
+        if (isSensitiveField(info, fv.name)) {
+            out[arg_idx] = .{ .string = "***" };
         }
         arg_idx += 1;
+    }
+    for (expr_values) |fe| {
+        const sensitive = isSensitiveField(info, fe.name);
+        for (fe.args) |_| {
+            if (arg_idx >= out.len) break;
+            if (sensitive) out[arg_idx] = .{ .string = "***" };
+            arg_idx += 1;
+        }
     }
     return out;
 }
@@ -141,7 +162,7 @@ fn findEdgeInfo(comptime info: TypeInfo, comptime name: []const u8) EdgeInfo {
 
 fn findField(comptime info: TypeInfo, comptime name: []const u8) ?FieldInfo {
     for (info.fields) |f| {
-        if (std.mem.eql(u8, f.name, name)) return f;
+        if (std.mem.eql(u8, f.name, name) or std.mem.eql(u8, f.column_name, name)) return f;
     }
     return null;
 }
@@ -310,12 +331,6 @@ fn requireExactlyOne(res: sql_driver.Result) error{ RowsAffectedUnknown, NotFoun
 /// atomicity across the main UPDATE plus the edge statements requires the
 /// caller to wrap the work in `beginTx`.
 pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
-    const FieldExpr = struct {
-        name: []const u8,
-        expr: []const u8,
-        args: []const sql.Value,
-    };
-
     return struct {
         const Self = @This();
 
@@ -662,12 +677,13 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             return f.optional or f.nillable;
         }
 
-        /// Run every registered edge write, in registration order. Each
-        /// statement reuses `self.predicates` (caller `Where` + privacy +
-        /// interceptor scope) as its source subquery. Soft-deleted targets are
-        /// excluded from O2M/O2O FK writes; M2M junction rows are skipped for
-        /// trashed targets by the read paths, not by the write.
-        fn execEdgeActions(self: *Self) SaveError!void {
+        /// Run every registered edge write, in registration order, scoped to
+        /// `source_preds` (the PKs snapshotted before the main UPDATE ran so
+        /// mutating a WHERE column or optimistic locking / Modify cannot drop
+        /// matched rows). Soft-deleted targets are excluded from O2M/O2O FK
+        /// writes; M2M junction rows are skipped for trashed targets by the
+        /// read paths, not by the write.
+        fn execEdgeActions(self: *Self, source_preds: []const sql.Predicate) SaveError!void {
             if (self.edge_actions.items.len == 0) return;
             const dialect = self.driver.dialect();
             inline for (info.edges) |edge| {
@@ -678,20 +694,20 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                         if (!std.mem.eql(u8, action.edge_name, edge.name)) continue;
                         switch (action.op) {
                             .add_ids => for (action.ids) |target_id| {
-                                var q = buildM2MAddQuery(self.allocator, dialect, step, info.table_name, target_id, self.predicates.items) catch |err| return mapBuildError(err);
+                                var q = buildM2MAddQuery(self.allocator, dialect, step, info.table_name, target_id, source_preds) catch |err| return mapBuildError(err);
                                 defer q.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
                             },
                             .remove_ids => {
                                 if (action.ids.len == 0) continue;
-                                var q = buildM2MRemoveQuery(self.allocator, dialect, step, info.table_name, action.ids, self.predicates.items) catch |err| return mapBuildError(err);
+                                var q = buildM2MRemoveQuery(self.allocator, dialect, step, info.table_name, action.ids, source_preds) catch |err| return mapBuildError(err);
                                 defer q.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
                             },
                             .clear => {
-                                var q = buildM2MClearQuery(self.allocator, dialect, step, info.table_name, self.predicates.items) catch |err| return mapBuildError(err);
+                                var q = buildM2MClearQuery(self.allocator, dialect, step, info.table_name, source_preds) catch |err| return mapBuildError(err);
                                 defer q.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
@@ -722,19 +738,19 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                         switch (action.op) {
                             .set_ids => {
                                 {
-                                    var dq = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, self.predicates.items) catch |err| return mapBuildError(err);
+                                    var dq = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, source_preds) catch |err| return mapBuildError(err);
                                     defer dq.deinit();
                                     self.ensureDeadline();
                                     _ = try self.driver.execCtx(&self.execution_context, dq.sql, dq.args);
                                 }
                                 if (action.ids.len == 0) continue;
-                                var aq = buildTargetAttachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, action.ids, self.predicates.items) catch |err| return mapBuildError(err);
+                                var aq = buildTargetAttachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, action.ids, source_preds) catch |err| return mapBuildError(err);
                                 defer aq.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, aq.sql, aq.args);
                             },
                             .clear => {
-                                var q = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, self.predicates.items) catch |err| return mapBuildError(err);
+                                var q = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, source_preds) catch |err| return mapBuildError(err);
                                 defer q.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
@@ -744,6 +760,60 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                     }
                 }
             }
+        }
+
+        /// Snapshot the primary keys matched by `builder`'s final WHERE/JOIN
+        /// clauses before executing the main UPDATE so `execEdgeActions` acts
+        /// on the exact updated rows even when a WHERE column is mutated or
+        /// optimistic locking / `Modify` narrows the match set.
+        fn fetchMatchedPKs(self: *Self, builder: *const sql.UpdateBuilder) SaveError!std.ArrayListUnmanaged(sql.Value) {
+            const pk_col = comptime pkColumn(info);
+            const pk_field_info = comptime findField(info, info.pk_field).?;
+            const is_int_pk = comptime pk_field_info.zig_type == i64;
+            const src_qual: ?[]const u8 = if (builder.joins.items.len > 0) (builder.alias orelse info.table_name) else null;
+
+            var sel = try sql.Select(self.allocator, self.driver.dialect(), &.{.{
+                .table = src_qual,
+                .name = pk_col,
+            }});
+            defer sel.deinit();
+
+            var tbl = sql.Table(info.table_name);
+            tbl.alias = builder.alias;
+            _ = sel.from(tbl);
+            for (builder.joins.items) |j| _ = try sel.join(j);
+            for (builder.wheres.items) |p| _ = try sel.where(p);
+            for (builder.qualified_wheres.items) |qp| _ = try sel.whereQualified(qp.pred, qp.qualifier);
+
+            var sq = sel.takeQuery() catch |err| return mapBuildError(err);
+            defer sq.deinit();
+
+            self.ensureDeadline();
+            var rows = try self.driver.queryCtx(&self.execution_context, sq.sql, sq.args);
+            defer rows.deinit();
+
+            var pks: std.ArrayListUnmanaged(sql.Value) = .empty;
+            errdefer {
+                for (pks.items) |v| {
+                    if (v == .string) self.allocator.free(v.string);
+                }
+                pks.deinit(self.allocator);
+            }
+            while (rows.next()) |row| {
+                const v: sql.Value = if (comptime is_int_pk)
+                    .{ .int = row.getInt(0) orelse return error.DriverFailed }
+                else blk: {
+                    const s = row.getString(0) orelse return error.DriverFailed;
+                    const duped = try self.allocator.dupe(u8, s);
+                    break :blk .{ .string = duped };
+                };
+                {
+                    errdefer if (v == .string) self.allocator.free(v.string);
+                    try pks.append(self.allocator, v);
+                }
+            }
+            if (rows.nextError()) |err| return err;
+            return pks;
         }
 
         /// Run the interceptor chain (`.update`). Interceptor errors
@@ -842,7 +912,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
 
             for (self.values.items) |fv| {
                 inline for (info.fields) |f| {
-                    if (std.mem.eql(u8, f.name, fv.name)) {
+                    if (std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) {
                         try validateSqlValue(f, fv.value);
                         if (f.immutable) return error.ImmutableField;
                     }
@@ -862,7 +932,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             var version_old_value: ?sql.Value = null;
             if (version_field) |vf| {
                 for (self.values.items) |fv| {
-                    if (std.mem.eql(u8, fv.name, vf.name)) {
+                    if (std.mem.eql(u8, fv.name, vf.name) or std.mem.eql(u8, fv.name, vf.column_name)) {
                         version_old_value = fv.value;
                         break;
                     }
@@ -883,7 +953,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 }
 
                 for (self.values.items) |fv| {
-                    if (version_locked and std.mem.eql(u8, fv.name, vf.name)) continue;
+                    if (version_locked and (std.mem.eql(u8, fv.name, vf.name) or std.mem.eql(u8, fv.name, vf.column_name))) continue;
                     _ = try builder.set(columnName(info, fv.name), fv.value);
                 }
 
@@ -897,24 +967,32 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             }
 
             // Auto-maintain updated_at (TimeMixin convention) unless the
-            // caller set it explicitly. Uses a dialect epoch expression so
-            // the stored value stays an integer (i64) like zent's Time type.
-            const has_updated_at = comptime blk: {
+            // caller set it explicitly (via `setFieldValue` or `setExpr*`).
+            // Uses the field's physical `column_name` so `StorageKey` works.
+            const updated_at_col: ?[]const u8 = comptime blk: {
                 for (info.fields) |f| {
-                    if (std.mem.eql(u8, f.name, "updated_at") and f.field_type == .time) break :blk true;
+                    if (std.mem.eql(u8, f.name, "updated_at") and f.field_type == .time) break :blk f.column_name;
                 }
-                break :blk false;
+                break :blk null;
             };
-            if (comptime has_updated_at) {
+            if (comptime updated_at_col) |ua_col| {
                 var explicit_updated_at = false;
                 for (self.values.items) |fv| {
-                    if (std.mem.eql(u8, fv.name, "updated_at")) {
+                    if (std.mem.eql(u8, fv.name, "updated_at") or std.mem.eql(u8, fv.name, ua_col)) {
                         explicit_updated_at = true;
                         break;
                     }
                 }
                 if (!explicit_updated_at) {
-                    _ = try builder.setExpr("updated_at", dialect_expr.nowSecs(self.driver.dialect()));
+                    for (self.expr_values.items) |fe| {
+                        if (std.mem.eql(u8, fe.name, "updated_at") or std.mem.eql(u8, fe.name, ua_col)) {
+                            explicit_updated_at = true;
+                            break;
+                        }
+                    }
+                }
+                if (!explicit_updated_at) {
+                    _ = try builder.setExpr(ua_col, dialect_expr.nowSecs(self.driver.dialect()));
                 }
             }
 
@@ -922,8 +1000,11 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 _ = try builder.setExprArgs(columnName(info, fe.name), fe.expr, fe.args);
             }
 
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
             for (self.predicates.items) |pred| {
-                _ = try builder.where(pred);
+                const scoped = try scopeHasNeighborsPred(infos, self.allocator, pred, &has_scope, self.privacy_ctx, self.interceptors);
+                _ = try builder.where(scoped);
             }
 
             // After SET/WHERE assembly so Modify can append expressions (ent
@@ -956,6 +1037,17 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 _ = try builder.setExpr(pk, pk);
             }
 
+            var matched_pks: std.ArrayListUnmanaged(sql.Value) = .empty;
+            defer {
+                for (matched_pks.items) |v| {
+                    if (v == .string) self.allocator.free(v.string);
+                }
+                matched_pks.deinit(self.allocator);
+            }
+            if (self.edge_actions.items.len > 0) {
+                matched_pks = try self.fetchMatchedPKs(&builder);
+            }
+
             const q = builder.query() catch |err| return mapBuildError(err);
             self.ensureDeadline();
             const start = nowUs();
@@ -978,8 +1070,12 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
 
             // Edge maintenance runs after the main UPDATE (matching
             // CreateBuilder.AddEdge, which inserts junction rows before its
-            // after-hooks) and is scoped by the same source predicates.
-            try self.execEdgeActions();
+            // after-hooks) and targets the exact PKs snapshotted before the
+            // UPDATE ran.
+            if (self.edge_actions.items.len > 0 and matched_pks.items.len > 0) {
+                const pk_preds = [_]sql.Predicate{sql.In(comptime pkColumn(info), matched_pks.items)};
+                try self.execEdgeActions(&pk_preds);
+            }
 
             // After hooks on success.
             rthook.globalAfter(&hook_ctx);
@@ -997,8 +1093,8 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                     self.allocator,
                     info,
                     self.values.items,
+                    self.expr_values.items,
                     q.args,
-                    self.values.items.len,
                     if (version_locked and version_field != null) version_field.?.name else null,
                 );
                 defer self.allocator.free(log_args);
@@ -1026,8 +1122,14 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
     };
 }
 
-/// Generate a Delete builder for an entity.
+/// Generate a Delete builder for an entity (single-entity graph fallback).
 pub fn DeleteBuilder(comptime info: TypeInfo) type {
+    return DeleteBuilderWithGraph(&.{info}, info);
+}
+
+/// Generate a graph-aware Delete builder for an entity so `.has_neighbors_with`
+/// WHERE predicates enforce target-table privacy policies and interceptors.
+pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
     return struct {
         const Self = @This();
 
@@ -1300,8 +1402,11 @@ pub fn DeleteBuilder(comptime info: TypeInfo) type {
                 }
             }
 
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
             for (self.predicates.items) |pred| {
-                _ = try builder.where(pred);
+                const scoped = try scopeHasNeighborsPred(infos, self.allocator, pred, &has_scope, self.privacy_ctx, self.interceptors);
+                _ = try builder.where(scoped);
             }
             // A row that is already trashed is not deleted a second time: the
             // statement answers "how many live rows this call moved to the
@@ -1409,8 +1514,11 @@ pub fn DeleteBuilder(comptime info: TypeInfo) type {
                 }
             }
 
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
             for (self.predicates.items) |pred| {
-                _ = try builder.where(pred);
+                const scoped = try scopeHasNeighborsPred(infos, self.allocator, pred, &has_scope, self.privacy_ctx, self.interceptors);
+                _ = try builder.where(scoped);
             }
 
             const q = builder.query() catch |err| return mapBuildError(err);
@@ -1746,8 +1854,15 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
     };
 }
 
-/// Generate a Bulk Delete builder for an entity.
+/// Generate a Bulk Delete builder for an entity (single-entity graph fallback).
 pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
+    return BulkDeleteBuilderWithGraph(&.{info}, info);
+}
+
+/// Generate a graph-aware Bulk Delete builder for an entity so
+/// `.has_neighbors_with` WHERE predicates enforce target-table privacy
+/// policies and interceptors.
+pub fn BulkDeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: TypeInfo) type {
     return struct {
         const Self = @This();
 
@@ -1934,8 +2049,11 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                 var builder = try sql.UpdateBuilder.initCapacity(self.allocator, self.driver.dialect(), info.table_name);
                 defer builder.deinit();
                 _ = try builder.setExpr("deleted_at", dialect_expr.nowSecs(self.driver.dialect()));
+                var has_scope: HasScopeBuf = .{};
+                defer has_scope.deinit(self.allocator);
                 for (g.items) |p| {
-                    _ = try builder.where(p);
+                    const scoped = try scopeHasNeighborsPred(infos, self.allocator, p, &has_scope, self.privacy_ctx, self.interceptors);
+                    _ = try builder.where(scoped);
                 }
                 // Only live rows. The count is "rows this call moved to the
                 // trash" — the same statement the hard path's DELETE makes —
@@ -2011,7 +2129,19 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
             // soft-delete path asks, so both paths answer alike. Reached after
             // the policy and the interceptor chain (both can contribute
             // predicates), which is where the statement has always been built.
-            const q = self.b.query() catch |err| return switch (err) {
+            try self.b.requirePredicate();
+            var scoped_b = try sql.BulkDeleteBuilder.init(self.allocator, self.driver.dialect(), info.table_name);
+            defer scoped_b.deinit();
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
+            for (self.b.groups.items, 0..) |g, gi| {
+                if (gi > 0) _ = try scoped_b.next();
+                for (g.items) |p| {
+                    const scoped = try scopeHasNeighborsPred(infos, self.allocator, p, &has_scope, self.privacy_ctx, self.interceptors);
+                    _ = try scoped_b.where(scoped);
+                }
+            }
+            const q = scoped_b.query() catch |err| return switch (err) {
                 error.NoPredicate => error.NoPredicate,
                 else => mapBuildError(err),
             };
@@ -2453,16 +2583,21 @@ test "maskSensitiveArgs masks sensitive field values in logs" {
         .{ .name = "api_key", .value = .{ .string = "sk-secret" } },
         .{ .name = "name", .value = .{ .string = "alice" } },
     };
+    const expr_values = [_]FieldExpr{
+        .{ .name = "api_key", .expr = "COALESCE(?, 'none')", .args = &.{.{ .string = "sk-expr-secret" }} },
+    };
     const args = [_]sql.Value{
         .{ .string = "sk-secret" },
         .{ .string = "alice" },
+        .{ .string = "sk-expr-secret" },
         .{ .int = 7 },
     };
-    const masked = try maskSensitiveArgs(allocator, info, &values, &args, 2, null);
+    const masked = try maskSensitiveArgs(allocator, info, &values, &expr_values, &args, null);
     defer allocator.free(masked);
     try std.testing.expectEqualStrings("***", masked[0].string);
     try std.testing.expectEqualStrings("alice", masked[1].string);
-    try std.testing.expectEqual(@as(i64, 7), masked[2].int);
+    try std.testing.expectEqualStrings("***", masked[2].string);
+    try std.testing.expectEqual(@as(i64, 7), masked[3].int);
 }
 
 test "AuditMixin auto-fills created_by/updated_by from privacy context" {
@@ -4646,4 +4781,73 @@ test "BulkUpdate Row with no sets returns error.NoFieldsToUpdate and 0-row batch
         try std.testing.expectError(error.NoFieldsToUpdate, bu.Save());
         try std.testing.expectEqual(HookCount.before_n, HookCount.after_n);
     }
+}
+
+test "UpdateBuilder edge actions still apply when main UPDATE mutates a WHERE column" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const TagBase = Schema("UpdMutTag", .{
+        .fields = &.{field.String("name")},
+    });
+    const Article = Schema("UpdMutArticle", .{
+        .fields = &.{field.String("status")},
+        .edges = &.{edge.To("tags", TagBase)},
+    });
+    const Tag = Schema("UpdMutTag", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("articles", Article)},
+    });
+    const g = comptime buildGraph(&.{ Article, Tag });
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+    const tag_id = blk: {
+        var c = try root.upd_mut_tag.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("name", "release");
+        var t = try c.Save();
+        defer root.upd_mut_tag.deinitRow(&t);
+        break :blk t.id;
+    };
+    const art_id = blk: {
+        var c = try root.upd_mut_article.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("status", "draft");
+        var a = try c.Save();
+        defer root.upd_mut_article.deinitRow(&a);
+        break :blk a.id;
+    };
+
+    // Mutate `status` (the WHERE column) AND attach a tag in the same Update:
+    // previously `execEdgeActions` re-ran `WHERE status = 'draft'` AFTER the
+    // UPDATE had already changed it to `'published'`, silently dropping the edge.
+    {
+        var u = root.upd_mut_article.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("status", .{ .string = "draft" }));
+        _ = try u.setFieldValue("status", "published");
+        _ = try u.AddEdgeIDs("tags", &.{tag_id});
+        try std.testing.expectEqual(@as(usize, 1), try u.Save());
+    }
+
+    var q = root.upd_mut_article.Query();
+    defer q.deinit();
+    _ = try q.Where(sql.EQ("id", .{ .int = art_id }));
+    _ = try q.WithEdge("tags");
+    var got = try q.Only();
+    defer root.upd_mut_article.deinitRow(&got);
+    try std.testing.expectEqualStrings("published", got.status);
+    const tags = got.edges.tags orelse return error.MissingTagEdge;
+    try std.testing.expectEqual(@as(usize, 1), tags.len);
+    try std.testing.expectEqual(tag_id, tags[0].id);
 }
