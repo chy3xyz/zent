@@ -30,7 +30,8 @@ const std = @import("std");
 const graph_mod = @import("../codegen/graph.zig");
 const client_mod = @import("../codegen/client.zig");
 const sql_driver = @import("../sql/driver.zig");
-const Value = @import("../sql/builder.zig").Value;
+const sql_builder = @import("../sql/builder.zig");
+const Value = sql_builder.Value;
 const deinitEntity = @import("../codegen/entity.zig").deinitEntity;
 const deinitEntityList = @import("../codegen/entity.zig").deinitEntityList;
 const zent_log = @import("../base/log.zig");
@@ -318,7 +319,7 @@ pub fn PageResult(comptime Accessor: type) type {
         total_pages: usize,
 
         pub fn deinit(self: *Self, comptime infos: []const graph_mod.TypeInfo, comptime info: graph_mod.TypeInfo, allocator: std.mem.Allocator) void {
-            deinitRows(infos, info, self.items, allocator);
+            deinitRows(infos, info, &self.items, allocator);
         }
     };
 }
@@ -334,16 +335,19 @@ pub fn paginated(
     const total_rows = try count(accessor, predicates);
     const safe_page = if (page == 0) 1 else page;
     const safe_size = if (page_size == 0) 10 else page_size;
-    const offset = (safe_page - 1) * safe_size;
+    const max_sql_int: usize = @intCast(std.math.maxInt(i64));
+    const clamped_size = @min(safe_size, max_sql_int);
+    const offset = @min(std.math.mul(usize, safe_page - 1, safe_size) catch max_sql_int, max_sql_int);
 
     var q = accessor.Query();
     defer q.deinit();
     _ = try q.Where(predicates);
-    _ = q.Limit(safe_size);
+    _ = q.Limit(clamped_size);
     _ = q.Offset(offset);
 
     const items = try q.All();
-    const total_pages = if (total_rows == 0) 0 else @as(usize, @intCast(@divFloor(total_rows + @as(i64, @intCast(safe_size)) - 1, @as(i64, @intCast(safe_size)))));
+    const total_u: usize = if (total_rows <= 0) 0 else @intCast(total_rows);
+    const total_pages: usize = if (total_u == 0) 0 else (total_u - 1) / safe_size + 1;
 
     return .{
         .items = items,
@@ -402,7 +406,9 @@ pub fn paginatedWithOptions(
     const total_rows = try count(accessor, predicates);
     const safe_page = if (page == 0) 1 else page;
     const safe_size = if (page_size == 0) 10 else page_size;
-    const offset = (safe_page - 1) * safe_size;
+    const max_sql_int: usize = @intCast(std.math.maxInt(i64));
+    const clamped_size = @min(safe_size, max_sql_int);
+    const offset = @min(std.math.mul(usize, safe_page - 1, safe_size) catch max_sql_int, max_sql_int);
 
     var q = accessor.Query();
     defer q.deinit();
@@ -412,19 +418,20 @@ pub fn paginatedWithOptions(
         if (!isValidField(@TypeOf(accessor).entity_info, col)) {
             return error.InvalidSortColumn;
         }
-        const sql_builder = @import("../sql/builder.zig");
+        const sql_col = graph_mod.columnName(@TypeOf(accessor).entity_info, col);
         if (opts.desc) {
-            _ = try q.OrderBy(&.{sql_builder.OrderDesc(col)});
+            _ = try q.OrderBy(&.{sql_builder.OrderDesc(sql_col)});
         } else {
-            _ = try q.OrderBy(&.{sql_builder.OrderAsc(col)});
+            _ = try q.OrderBy(&.{sql_builder.OrderAsc(sql_col)});
         }
     }
 
-    _ = q.Limit(safe_size);
+    _ = q.Limit(clamped_size);
     _ = q.Offset(offset);
 
     const items = try q.All();
-    const total_pages = if (total_rows == 0) 0 else @as(usize, @intCast(@divFloor(total_rows + @as(i64, @intCast(safe_size)) - 1, @as(i64, @intCast(safe_size)))));
+    const total_u: usize = if (total_rows <= 0) 0 else @intCast(total_rows);
+    const total_pages: usize = if (total_u == 0) 0 else (total_u - 1) / safe_size + 1;
 
     return .{
         .items = items,
@@ -451,11 +458,11 @@ pub fn latest(
     if (!isValidField(@TypeOf(accessor).entity_info, sort_col)) {
         return error.InvalidSortColumn;
     }
-    const sql_builder = @import("../sql/builder.zig");
+    const sql_col = graph_mod.columnName(@TypeOf(accessor).entity_info, sort_col);
     var q = accessor.Query();
     defer q.deinit();
     _ = try q.Where(predicates);
-    _ = try q.OrderBy(&.{sql_builder.OrderDesc(sort_col)});
+    _ = try q.OrderBy(&.{sql_builder.OrderDesc(sql_col)});
     return try q.First();
 }
 
@@ -676,7 +683,7 @@ pub fn CursorResult(comptime Accessor: type) type {
         has_more: bool,
 
         pub fn deinit(self: *Self, comptime infos: []const graph_mod.TypeInfo, comptime info: graph_mod.TypeInfo, allocator: std.mem.Allocator) void {
-            deinitRows(infos, info, self.items, allocator);
+            deinitRows(infos, info, &self.items, allocator);
         }
     };
 }
@@ -720,10 +727,13 @@ fn getEntityCursorVal(comptime Entity: type, entity: *const Entity, col_name: []
     inline for (@typeInfo(Entity).@"struct".field_names, @typeInfo(Entity).@"struct".field_types) |fname, FType| {
         if (std.mem.eql(u8, fname, col_name)) {
             const val = @field(entity, fname);
-            if (FType == i64 or FType == i32 or FType == u32 or FType == usize) {
-                return @intCast(val);
+            if (@typeInfo(FType) == .int) {
+                return std.math.cast(i64, val);
             } else if (@typeInfo(FType) == .optional) {
-                if (val) |v| return @intCast(v);
+                const Child = @typeInfo(FType).optional.child;
+                if (@typeInfo(Child) == .int) {
+                    if (val) |v| return std.math.cast(i64, v);
+                }
                 return null;
             }
         }
@@ -793,12 +803,12 @@ pub fn cursorPage(
         return error.InvalidCursorColumn;
     }
 
-    const safe_limit = if (limit == 0) 10 else limit;
+    const max_cursor_limit: usize = @intCast(std.math.maxInt(i64) - 1);
+    const safe_limit = @min(if (limit == 0) 10 else limit, max_cursor_limit);
     var q = accessor.Query();
     defer q.deinit();
     _ = try q.Where(predicates);
 
-    const sql_builder = @import("../sql/builder.zig");
     const cursor_sql = graph_mod.columnName(@TypeOf(accessor).entity_info, opts.cursor_col);
     if (opts.after) |after_val| {
         const p = if (opts.desc)
@@ -817,9 +827,9 @@ pub fn cursorPage(
     }
 
     if (opts.desc) {
-        _ = try q.OrderBy(&.{sql_builder.OrderDesc(opts.cursor_col)});
+        _ = try q.OrderBy(&.{sql_builder.OrderDesc(cursor_sql)});
     } else {
-        _ = try q.OrderBy(&.{sql_builder.OrderAsc(opts.cursor_col)});
+        _ = try q.OrderBy(&.{sql_builder.OrderAsc(cursor_sql)});
     }
 
     _ = q.Limit(safe_limit + 1);
@@ -974,7 +984,6 @@ pub fn updateWithVersion(
     _ = try upd.setExprArgs(version_field, expr, &.{.{ .int = 1 }});
 
     _ = try upd.Where(predicates);
-    const sql_builder = @import("../sql/builder.zig");
     _ = try upd.Where(.{sql_builder.EQ(col, .{ .int = expected_version })});
 
     const affected = try upd.Save();
@@ -1009,7 +1018,6 @@ pub fn batchSaveOrUpdate(
 
     for (items) |item| {
         const val = @field(item, match_field);
-        const sql_builder = @import("../sql/builder.zig");
         const match_pred = sql_builder.EQ(graph_mod.columnName(@TypeOf(accessor).entity_info, match_field), switch (@typeInfo(@TypeOf(val))) {
             .int, .comptime_int => .{ .int = @intCast(val) },
             else => .{ .string = val },
@@ -2453,4 +2461,78 @@ test "Where and crud_helpers support dynamic []sql.Predicate slices and single p
     const single_res = try all(client.task_item, preds.statusEQ(.{ .string = "completed" }));
     defer deinitRows(infos, info, single_res, allocator);
     try std.testing.expectEqual(@as(usize, 1), single_res.items.len);
+}
+
+test "crud_helpers: paginated/cursorPage avoid integer overflow, honor StorageKey sorting, support narrow int cursors, and deinit idempotently" {
+    const Schema = @import("../core/schema.zig").Schema;
+    const field = @import("../core/field.zig");
+    const fromSchema = graph_mod.fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const allocator = std.testing.allocator;
+    const RankedItem = Schema("RankedItem", .{
+        .fields = &.{
+            field.Int("rankScore").StorageKey("rank_score"),
+            field.String("label"),
+        },
+    });
+    const info = comptime fromSchema(RankedItem);
+    const infos = &[_]graph_mod.TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+    const client = client_mod.makeClient(infos, allocator, driver);
+
+    var a = try create(client.ranked_item, .{ .rankScore = 10, .label = "low" });
+    deinitEntity(infos, info, &a, allocator);
+    var b = try create(client.ranked_item, .{ .rankScore = 30, .label = "high" });
+    deinitEntity(infos, info, &b, allocator);
+    var c = try create(client.ranked_item, .{ .rankScore = 20, .label = "mid" });
+    deinitEntity(infos, info, &c, allocator);
+
+    // 1. paginated / paginatedWithOptions must not overflow on extreme page/page_size.
+    var p_big = try paginated(client.ranked_item, .{}, std.math.maxInt(usize), std.math.maxInt(usize));
+    try std.testing.expectEqual(@as(usize, 0), p_big.items.items.len);
+    try std.testing.expectEqual(@as(i64, 3), p_big.total);
+    try std.testing.expectEqual(@as(usize, 1), p_big.total_pages);
+    // Double deinit must be a safe no-op.
+    p_big.deinit(infos, info, allocator);
+    p_big.deinit(infos, info, allocator);
+
+    // 2. paginatedWithOptions and latest must resolve StorageKey for ORDER BY.
+    var p_sorted = try paginatedWithOptions(client.ranked_item, .{}, .{ .sort_col = "rankScore", .desc = true }, 1, 2);
+    defer p_sorted.deinit(infos, info, allocator);
+    try std.testing.expectEqual(@as(usize, 2), p_sorted.items.items.len);
+    try std.testing.expectEqual(@as(i64, 30), p_sorted.items.items[0].rankScore);
+    try std.testing.expectEqual(@as(i64, 20), p_sorted.items.items[1].rankScore);
+
+    var top = (try latest(client.ranked_item, .{}, "rankScore")) orelse return error.ExpectedRow;
+    defer deinitEntity(infos, info, &top, allocator);
+    try std.testing.expectEqual(@as(i64, 30), top.rankScore);
+
+    // 3. cursorPage with custom StorageKey must resolve column name for ORDER BY,
+    //    not overflow when limit == maxInt(usize), and deinit idempotently.
+    var cp1 = try cursorPage(client.ranked_item, .{}, .{ .cursor_col = "rankScore" }, 2);
+    try std.testing.expect(cp1.has_more);
+    try std.testing.expectEqual(@as(?i64, 20), cp1.next_cursor);
+    try std.testing.expectEqual(@as(i64, 10), cp1.items.items[0].rankScore);
+    try std.testing.expectEqual(@as(i64, 20), cp1.items.items[1].rankScore);
+    // Double deinit must be a safe no-op.
+    cp1.deinit(infos, info, allocator);
+    cp1.deinit(infos, info, allocator);
+
+    var cp_big = try cursorPage(client.ranked_item, .{}, .{ .cursor_col = "rankScore", .after = @as(i64, 20) }, std.math.maxInt(usize));
+    defer cp_big.deinit(infos, info, allocator);
+    try std.testing.expect(!cp_big.has_more);
+    try std.testing.expectEqual(@as(usize, 1), cp_big.items.items.len);
+    try std.testing.expectEqual(@as(?i64, 30), cp_big.next_cursor);
+
+    // 4. getEntityCursorVal handles narrow/wide integer fields without returning null or panicking.
+    const Narrow = struct { score: i16, big: u64 };
+    const narrow = Narrow{ .score = -42, .big = std.math.maxInt(u64) };
+    try std.testing.expectEqual(@as(?i64, -42), getEntityCursorVal(Narrow, &narrow, "score"));
+    try std.testing.expectEqual(@as(?i64, null), getEntityCursorVal(Narrow, &narrow, "big"));
 }

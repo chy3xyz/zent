@@ -5826,3 +5826,35 @@ test "Postgres: pool session reset clears leftover SET and temp table" {
         } else return error.UnexpectedNull;
     }
 }
+
+test "PostgreSQL: Tx.savepoint / savepointRollback / savepointRelease round-trip" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    _ = try drv.exec("DROP TABLE IF EXISTS zent_pg_sp_tx", &.{});
+    _ = try drv.exec("CREATE TABLE zent_pg_sp_tx (id INT PRIMARY KEY)", &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS zent_pg_sp_tx", &.{}) catch {};
+
+    var tx = try drv.beginTx();
+    defer tx.deinit();
+
+    _ = try tx.exec("INSERT INTO zent_pg_sp_tx (id) VALUES (1)", &.{});
+    try tx.savepoint("sp1");
+    _ = try tx.exec("INSERT INTO zent_pg_sp_tx (id) VALUES (2)", &.{});
+    try tx.savepointRollback("sp1");
+    _ = try tx.exec("INSERT INTO zent_pg_sp_tx (id) VALUES (3)", &.{});
+    try tx.savepointRelease("sp1");
+    try tx.commit();
+
+    try testing.expectError(error.TxFailed, tx.savepoint("sp_after"));
+
+    var rows = try drv.query("SELECT id FROM zent_pg_sp_tx ORDER BY id", &.{});
+    defer rows.deinit();
+    const r1 = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(i64, 1), r1.getInt(0).?);
+    const r2 = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(i64, 3), r2.getInt(0).?);
+    try testing.expect(rows.next() == null);
+    try testing.expect(rows.nextError() == null);
+}

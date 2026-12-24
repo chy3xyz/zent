@@ -422,13 +422,22 @@ pub const SQLiteDriver = struct {
             break :blk out.?;
         };
         defer {
-            if (owns_stmt) _ = c.sqlite3_finalize(stmt);
+            if (owns_stmt) {
+                _ = c.sqlite3_finalize(stmt);
+            } else {
+                // Always reset and clear bindings on cached statements so a
+                // statement that stopped at SQLITE_ROW (e.g. RETURNING/SELECT
+                // through exec) or errored does not hold an open read lock on
+                // tables or retain SQLITE_STATIC pointers to caller buffers.
+                _ = c.sqlite3_reset(stmt);
+                _ = c.sqlite3_clear_bindings(stmt);
+            }
         }
 
         // Reset before rebinding (needed when stmt came from cache).
         _ = c.sqlite3_reset(stmt);
         _ = c.sqlite3_clear_bindings(stmt);
-        try bindArgs(stmt, args);
+        try bindArgs(stmt, args, false);
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE and step_rc != c.SQLITE_ROW) {
             logSqliteError(self.db, "exec");
@@ -586,7 +595,10 @@ pub const SQLiteDriver = struct {
         // Reset before rebinding (needed when stmt came from cache).
         _ = c.sqlite3_reset(stmt);
         _ = c.sqlite3_clear_bindings(stmt);
-        try bindArgs(stmt, args);
+        // Lazy Rows are stepped after query() returns, so text/blob arguments
+        // must be copied (SQLITE_TRANSIENT) in case the caller frees or reuses
+        // its argument buffers before calling rows.next().
+        try bindArgs(stmt, args, true);
 
         const rows_ptr = try self.allocator.create(SQLiteRows);
         errdefer self.allocator.destroy(rows_ptr);
@@ -640,20 +652,23 @@ pub const SQLiteDriver = struct {
             }.f,
             .savepointFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *SQLiteDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "SAVEPOINT", name) catch |err| return toDriverError(err);
+                    const tx: *SQLiteTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "SAVEPOINT", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .savepointRollbackFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *SQLiteDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "ROLLBACK TO", name) catch |err| return toDriverError(err);
+                    const tx: *SQLiteTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "ROLLBACK TO", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .savepointReleaseFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *SQLiteDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "RELEASE", name) catch |err| return toDriverError(err);
+                    const tx: *SQLiteTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "RELEASE", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .ptr = tx_ptr,
@@ -1248,10 +1263,22 @@ fn prepareStmtQuery(db: *c.sqlite3, sql: []const u8) !*c.sqlite3_stmt {
 ///  - A statement with no parameters (`bind_parameter_count == 0`) therefore
 ///    requires `args.len == 0` and is otherwise unaffected: DDL and argument-less
 ///    SELECTs pass exactly as before.
-fn bindArgs(stmt: *c.sqlite3_stmt, args: []const Value) !void {
+// `SQLITE_TRANSIENT` is `((void(*)(void*))-1)` in C, which cannot be
+// represented as an aligned Zig function pointer on architectures where
+// function pointers require alignment (e.g. aarch64). Declaring the C entry
+// points with `isize` for the destructor sentinel matches the C ABI register
+// layout on every target without invoking UB or triggering alignment errors.
+extern "c" fn sqlite3_bind_text(stmt: *c.sqlite3_stmt, idx: c_int, text: [*]const u8, len: c_int, destructor: isize) c_int;
+extern "c" fn sqlite3_bind_blob(stmt: *c.sqlite3_stmt, idx: c_int, data: [*]const u8, len: c_int, destructor: isize) c_int;
+
+const sqlite_static: isize = 0;
+const sqlite_transient: isize = -1;
+
+fn bindArgs(stmt: *c.sqlite3_stmt, args: []const Value, transient: bool) !void {
     if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(args.len))) {
         return error.SqliteParamCountMismatch;
     }
+    const destructor: isize = if (transient) sqlite_transient else sqlite_static;
     for (args, 0..) |arg, i| {
         const idx: c_int = @intCast(i + 1);
         const rc = switch (arg) {
@@ -1259,8 +1286,8 @@ fn bindArgs(stmt: *c.sqlite3_stmt, args: []const Value) !void {
             .bool => |v| c.sqlite3_bind_int64(stmt, idx, if (v) 1 else 0),
             .int => |v| c.sqlite3_bind_int64(stmt, idx, v),
             .float => |v| c.sqlite3_bind_double(stmt, idx, v),
-            .string => |v| c.sqlite3_bind_text(stmt, idx, v.ptr, @intCast(v.len), null),
-            .bytes => |v| c.sqlite3_bind_blob(stmt, idx, v.ptr, @intCast(v.len), null),
+            .string => |v| sqlite3_bind_text(stmt, idx, v.ptr, @intCast(v.len), destructor),
+            .bytes => |v| sqlite3_bind_blob(stmt, idx, v.ptr, @intCast(v.len), destructor),
         };
         if (rc != c.SQLITE_OK) {
             // `SQLITE_RANGE` cannot reach here (the count was just compared), so
@@ -2023,4 +2050,84 @@ test "SQLite: savepoint rejects non-identifier names to prevent SQL injection" {
     try tx.commit();
     // Table is untouched.
     _ = try drv.exec("INSERT INTO sp_guard (id) VALUES (1)", &.{});
+}
+
+test "SQLite: Tx.savepoint / savepointRollback / savepointRelease work on active tx and reject committed tx" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE sp_tx (id INTEGER PRIMARY KEY, tag TEXT)", &.{});
+
+    var tx = try drv.beginTx();
+    defer tx.deinit();
+
+    _ = try tx.exec("INSERT INTO sp_tx (id, tag) VALUES (1, 'outer')", &.{});
+    try tx.savepoint("sp1");
+    _ = try tx.exec("INSERT INTO sp_tx (id, tag) VALUES (2, 'rolled_back')", &.{});
+    try tx.savepointRollback("sp1");
+    _ = try tx.exec("INSERT INTO sp_tx (id, tag) VALUES (3, 'kept')", &.{});
+    try tx.savepointRelease("sp1");
+    try tx.commit();
+
+    // Savepoint ops on a finished tx must fail cleanly rather than touch the driver.
+    try std.testing.expectError(error.TxFailed, tx.savepoint("sp_after"));
+    try std.testing.expectError(error.TxFailed, tx.savepointRollback("sp_after"));
+    try std.testing.expectError(error.TxFailed, tx.savepointRelease("sp_after"));
+
+    var rows = try drv.query("SELECT id FROM sp_tx ORDER BY id", &.{});
+    defer rows.deinit();
+    const r1 = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 1), r1.getInt(0).?);
+    const r2 = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 3), r2.getInt(0).?);
+    try std.testing.expect(rows.next() == null);
+    try std.testing.expect(rows.nextError() == null);
+}
+
+test "SQLite: query copies string and blob args (SQLITE_TRANSIENT) before returning lazy Rows" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE transient_t (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)", &.{});
+    _ = try drv.exec(
+        "INSERT INTO transient_t (id, name, payload) VALUES (1, ?, ?)",
+        &.{ .{ .string = "alice" }, .{ .bytes = "\x01\x02\x03\x04" } },
+    );
+
+    var name_buf = [_]u8{ 'a', 'l', 'i', 'c', 'e' };
+    var blob_buf = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
+    var rows = try drv.query(
+        "SELECT id FROM transient_t WHERE name = ? AND payload = ?",
+        &.{ .{ .string = &name_buf }, .{ .bytes = &blob_buf } },
+    );
+    defer rows.deinit();
+
+    // Mutate caller buffers before stepping the lazy Rows iterator. With
+    // SQLITE_STATIC SQLite would read the overwritten bytes and miss the row.
+    @memset(&name_buf, 'X');
+    @memset(&blob_buf, 0xFF);
+
+    const row = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 1), row.getInt(0).?);
+    try std.testing.expect(rows.next() == null);
+    try std.testing.expect(rows.nextError() == null);
+}
+
+test "SQLite: cached exec resets statements that stop at SQLITE_ROW so subsequent DDL does not lock" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    drv.cache = .{};
+
+    _ = try drv.exec("CREATE TABLE cached_exec_t (id INTEGER PRIMARY KEY)", &.{});
+    _ = try drv.exec("INSERT INTO cached_exec_t (id) VALUES (1)", &.{});
+
+    // Stepping a SELECT via exec() stops at SQLITE_ROW. Without resetting the
+    // cached stmt on exit, the open read cursor blocks DROP TABLE with SQLITE_LOCKED.
+    const res = try drv.exec("SELECT id FROM cached_exec_t WHERE id = ?", &.{.{ .int = 1 }});
+    try std.testing.expect(!res.rows_affected_known);
+
+    _ = try drv.exec("DROP TABLE cached_exec_t", &.{});
 }

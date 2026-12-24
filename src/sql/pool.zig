@@ -1557,6 +1557,24 @@ pub fn ConnPool(comptime D: type) type {
             wrapper.pool.allocator.destroy(wrapper);
         }
 
+        fn pooledSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!void {
+            const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
+            if (wrapper.finished) return error.TxFailed;
+            return wrapper.tx.savepointFn.?(wrapper.tx.ptr, name);
+        }
+
+        fn pooledSavepointRollback(ptr: *anyopaque, name: []const u8) driver.Error!void {
+            const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
+            if (wrapper.finished) return error.TxFailed;
+            return wrapper.tx.savepointRollbackFn.?(wrapper.tx.ptr, name);
+        }
+
+        fn pooledSavepointRelease(ptr: *anyopaque, name: []const u8) driver.Error!void {
+            const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
+            if (wrapper.finished) return error.TxFailed;
+            return wrapper.tx.savepointReleaseFn.?(wrapper.tx.ptr, name);
+        }
+
         fn mergeExecutionContext(pool: *Self, ctx: ?*const driver.ExecutionContext) driver.ExecutionContext {
             var merged: driver.ExecutionContext = .{};
             if (ctx) |cx| merged.deadline_ns = cx.deadline_ns;
@@ -1668,6 +1686,9 @@ pub fn ConnPool(comptime D: type) type {
                 .commitFn = pooledCommit,
                 .rollbackFn = pooledRollback,
                 .deinitFn = pooledTxDeinit,
+                .savepointFn = if (tx.savepointFn != null) pooledSavepoint else null,
+                .savepointRollbackFn = if (tx.savepointRollbackFn != null) pooledSavepointRollback else null,
+                .savepointReleaseFn = if (tx.savepointReleaseFn != null) pooledSavepointRelease else null,
                 .ptr = wrapper,
             };
         }
@@ -1693,6 +1714,9 @@ pub fn ConnPool(comptime D: type) type {
                 .commitFn = pooledCommit,
                 .rollbackFn = pooledRollback,
                 .deinitFn = pooledTxDeinit,
+                .savepointFn = if (tx.savepointFn != null) pooledSavepoint else null,
+                .savepointRollbackFn = if (tx.savepointRollbackFn != null) pooledSavepointRollback else null,
+                .savepointReleaseFn = if (tx.savepointReleaseFn != null) pooledSavepointRelease else null,
                 .ptr = wrapper,
             };
         }
@@ -5046,4 +5070,47 @@ test "ConnPool: dialect-native connect errors map to ConnectionFailed, not PoolE
 
         try std.testing.expectError(error.ConnectionFailed, pool.borrow());
     }
+}
+
+test "ConnPool: pooled Tx forwards savepoint, savepointRollback, and savepointRelease" {
+    const allocator = std.testing.allocator;
+    const sqlite = @import("sqlite.zig");
+    var pool = try ConnPool(sqlite.SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !sqlite.SQLiteDriver {
+                return sqlite.SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .reset_session_on_release = false,
+    });
+    defer pool.deinit();
+
+    const drv = pool.asDriver();
+    _ = try drv.exec("CREATE TABLE pooled_sp (id INTEGER PRIMARY KEY)", &.{});
+
+    {
+        var tx = try drv.beginTx();
+        defer tx.deinit();
+        _ = try tx.exec("INSERT INTO pooled_sp (id) VALUES (1)", &.{});
+        try tx.savepoint("sp1");
+        _ = try tx.exec("INSERT INTO pooled_sp (id) VALUES (2)", &.{});
+        try tx.savepointRollback("sp1");
+        _ = try tx.exec("INSERT INTO pooled_sp (id) VALUES (3)", &.{});
+        try tx.savepointRelease("sp1");
+        try tx.commit();
+
+        try std.testing.expectError(error.TxFailed, tx.savepoint("sp_done"));
+    }
+
+    var rows = try drv.query("SELECT id FROM pooled_sp ORDER BY id", &.{});
+    defer rows.deinit();
+    const r1 = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 1), r1.getInt(0).?);
+    const r2 = rows.next() orelse return error.NoRow;
+    try std.testing.expectEqual(@as(i64, 3), r2.getInt(0).?);
+    try std.testing.expect(rows.next() == null);
+    try std.testing.expect(rows.nextError() == null);
 }

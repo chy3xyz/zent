@@ -1021,20 +1021,23 @@ pub const PostgresDriver = struct {
             .deinitFn = PostgresTx.deinit,
             .savepointFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *PostgresDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "SAVEPOINT", name) catch |err| return toDriverError(err);
+                    const tx: *PostgresTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "SAVEPOINT", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .savepointRollbackFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *PostgresDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "ROLLBACK TO", name) catch |err| return toDriverError(err);
+                    const tx: *PostgresTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "ROLLBACK TO", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .savepointReleaseFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *PostgresDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "RELEASE", name) catch |err| return toDriverError(err);
+                    const tx: *PostgresTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "RELEASE", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .ptr = tx_ptr,

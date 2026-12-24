@@ -930,20 +930,23 @@ pub const MySQLDriver = struct {
             .deinitFn = MySQLTx.deinit,
             .savepointFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *MySQLDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "SAVEPOINT", name) catch |err| return toDriverError(err);
+                    const tx: *MySQLTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "SAVEPOINT", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .savepointRollbackFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *MySQLDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "ROLLBACK TO", name) catch |err| return toDriverError(err);
+                    const tx: *MySQLTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "ROLLBACK TO SAVEPOINT", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .savepointReleaseFn = struct {
                 fn f(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                    const self_ptr: *MySQLDriver = @ptrCast(@alignCast(ptr));
-                    return execSavepointStmt(self_ptr, "RELEASE", name) catch |err| return toDriverError(err);
+                    const tx: *MySQLTx = @ptrCast(@alignCast(ptr));
+                    if (tx.state != .active) return error.TxFailed;
+                    return execSavepointStmt(tx.driver, "RELEASE SAVEPOINT", name) catch |err| return toDriverError(err);
                 }
             }.f,
             .ptr = tx_ptr,
@@ -1072,13 +1075,13 @@ const MySQLSavepoint = struct {
 
     fn commit(self: *MySQLSavepoint) !void {
         if (!self.active) return;
-        try execSavepointStmt(self.driver, "RELEASE", self.name);
+        try execSavepointStmt(self.driver, "RELEASE SAVEPOINT", self.name);
         self.active = false;
     }
 
     fn rollback(self: *MySQLSavepoint) !void {
         if (!self.active) return;
-        try execSavepointStmt(self.driver, "ROLLBACK TO", self.name);
+        try execSavepointStmt(self.driver, "ROLLBACK TO SAVEPOINT", self.name);
         self.active = false;
     }
 
