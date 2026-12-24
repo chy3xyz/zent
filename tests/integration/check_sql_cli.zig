@@ -341,3 +341,37 @@ test "check_sql: parseMysqlDsn handles passwords with '@', query strings, and IP
     try testing.expectEqual(@as(u32, 3306), p2.port);
     try testing.expectEqualStrings("mydb", p2.db);
 }
+
+test "Pass 26 check_sql: unclosed block comment, ident-embedded $, and full redactDsn forms" {
+    const allocator = testing.allocator;
+
+    // 1. Unclosed `/* ...` must be kept as a statement (not silently dropped!).
+    {
+        const stmts = try cli.splitStatements(allocator, "/* unclosed comment\nSELECT 1;");
+        defer allocator.free(stmts);
+        try testing.expectEqual(@as(usize, 1), stmts.len);
+        try testing.expect(std.mem.startsWith(u8, stmts[0].text, "/* unclosed"));
+    }
+
+    // 2. `$` inside identifiers must NOT trigger dollar-quoting across semicolons.
+    {
+        const stmts = try cli.splitStatements(allocator, "SELECT foo$bar$baz FROM t; SELECT 2;");
+        defer allocator.free(stmts);
+        try testing.expectEqual(@as(usize, 2), stmts.len);
+    }
+
+    // 3. redactDsn covers `?password=...`, passwords containing `/` or `?`, and `password = ...`
+    {
+        const q_pw = try cli.redactDsn(allocator, "postgres://admin@host:5432/db?password=secret123&sslmode=require");
+        defer allocator.free(q_pw);
+        try testing.expectEqualStrings("postgres://admin@host:5432/db?password=***&sslmode=require", q_pw);
+
+        const slash_pw = try cli.redactDsn(allocator, "postgres://admin:p/a?ss@host:5432/db");
+        defer allocator.free(slash_pw);
+        try testing.expectEqualStrings("postgres://admin:***@host:5432/db", slash_pw);
+
+        const spaced_kv = try cli.redactDsn(allocator, "host=127.0.0.1 password = 'my secret' dbname=zent");
+        defer allocator.free(spaced_kv);
+        try testing.expectEqualStrings("host=127.0.0.1 password = *** dbname=zent", spaced_kv);
+    }
+}

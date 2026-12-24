@@ -351,7 +351,15 @@ pub fn splitStatements(allocator: std.mem.Allocator, source: []const u8) ![]Stat
         }
         if (byte == '/' and i + 1 < source.len and source[i + 1] == '*') {
             const from = i;
-            i = skipBlockComment(source, i);
+            const res = skipBlockComment(source, i);
+            if (!res.terminated and start == null) {
+                // Keep unterminated block comments (and any trailing SQL) as a
+                // statement so the driver reports a syntax error instead of the
+                // splitter silently dropping them and returning exit 0.
+                start = from;
+                start_line = line;
+            }
+            i = res.end;
             line += newlinesIn(source[from..i]);
             continue;
         }
@@ -407,11 +415,16 @@ fn skipLineComment(source: []const u8, start: usize) usize {
     return std.mem.indexOfScalarPos(u8, source, start, '\n') orelse source.len;
 }
 
+const BlockCommentResult = struct {
+    end: usize,
+    terminated: bool,
+};
+
 /// End of a `/* comment */`, past the closing delimiter. Nesting is honoured
 /// the way PostgreSQL honours it: SQLite and MySQL do not nest, and a nested
 /// comment is a syntax error for them either way, so reading it as one comment
 /// keeps the statement intact for the engine that allows it.
-fn skipBlockComment(source: []const u8, start: usize) usize {
+fn skipBlockComment(source: []const u8, start: usize) BlockCommentResult {
     var depth: usize = 0;
     var i = start;
     while (i + 1 < source.len) {
@@ -423,12 +436,12 @@ fn skipBlockComment(source: []const u8, start: usize) usize {
         if (source[i] == '*' and source[i + 1] == '/') {
             depth -= 1;
             i += 2;
-            if (depth == 0) return i;
+            if (depth == 0) return .{ .end = i, .terminated = true };
             continue;
         }
         i += 1;
     }
-    return source.len;
+    return .{ .end = source.len, .terminated = false };
 }
 
 /// End of a quoted run: a string literal, or an identifier quoted with `"` or a
@@ -458,6 +471,11 @@ fn skipQuoted(source: []const u8, start: usize, quote: u8) usize {
 /// connection exists — so dollar-quoting is honoured everywhere. Outside
 /// PostgreSQL it only fires on text that would not be valid SQL anyway.
 fn skipDollarQuoted(source: []const u8, start: usize) ?usize {
+    // A `$` embedded inside an identifier (e.g. `foo$bar$baz`) never opens a
+    // dollar-quoted string.
+    if (start > 0 and (std.ascii.isAlphanumeric(source[start - 1]) or source[start - 1] == '_' or source[start - 1] == '$')) {
+        return null;
+    }
     var i = start + 1;
     while (i < source.len and (std.ascii.isAlphanumeric(source[i]) or source[i] == '_')) : (i += 1) {}
     if (i >= source.len or source[i] != '$') return null;
@@ -561,52 +579,109 @@ pub const MysqlDsn = struct {
 };
 
 /// Redact credentials from a DSN before logging it to stdout/stderr.
-/// Handles URI form (`scheme://user:secret@host/db` -> `scheme://user:***@host/db`)
-/// and PostgreSQL keyword/value form (`password=secret` / `password='secret'` -> `password=***`).
+/// Handles URI form (`scheme://user:secret@host/db`, including passwords
+/// containing `/` or `?`, plus `?password=...` query parameters) and
+/// PostgreSQL keyword/value form (`password=secret`, `password = 'secret'`).
 /// DSNs without passwords (e.g. `sqlite::memory:`, `sqlite:app.db`) are returned verbatim.
 pub fn redactDsn(allocator: std.mem.Allocator, dsn: []const u8) ![]u8 {
-    // 1. URI form: scheme://userinfo@authority...
+    // 1. URI form: scheme://userinfo@authority/path?query
     if (std.mem.indexOf(u8, dsn, "://")) |scheme_end| {
         const after_scheme = scheme_end + 3;
+        var out = std.array_list.Managed(u8).init(allocator);
+        errdefer out.deinit();
+
+        // Find the `@` separating userinfo from host. Normally it precedes any
+        // `/` or `?`, but an unencoded password can itself contain `/` or `?`
+        // (e.g. `postgres://u:p/a?s@host/db`): fall back to the last `@` before
+        // any `=` query assignment when the userinfo starts with `user:`.
         const authority_end = std.mem.indexOfAnyPos(u8, dsn, after_scheme, "/?") orelse dsn.len;
-        if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..authority_end], '@')) |rel_at| {
-            const at = after_scheme + rel_at;
+        const at_opt: ?usize = blk: {
+            if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..authority_end], '@')) |rel| {
+                break :blk after_scheme + rel;
+            }
+            const eq_pos = std.mem.indexOfScalarPos(u8, dsn, after_scheme, '=') orelse dsn.len;
+            if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..eq_pos], '@')) |rel| {
+                const cand = after_scheme + rel;
+                if (std.mem.indexOfScalar(u8, dsn[after_scheme..cand], ':') != null) {
+                    break :blk cand;
+                }
+            }
+            break :blk null;
+        };
+
+        var rest_start: usize = after_scheme;
+        if (at_opt) |at| {
             if (std.mem.indexOfScalar(u8, dsn[after_scheme..at], ':')) |rel_colon| {
                 const colon = after_scheme + rel_colon;
-                return allocator.print("{s}:***{s}", .{ dsn[0..colon], dsn[at..] });
+                try out.appendSlice(dsn[0..colon]);
+                try out.appendSlice(":***");
+                rest_start = at;
+            } else {
+                try out.appendSlice(dsn[0..at]);
+                rest_start = at;
             }
+        } else {
+            try out.appendSlice(dsn[0..after_scheme]);
         }
-        return allocator.dupe(u8, dsn);
+
+        // Redact `?password=...` / `&password=...` query parameters in the tail.
+        const tail = dsn[rest_start..];
+        if (std.mem.indexOfScalar(u8, tail, '?')) |q_rel| {
+            try out.appendSlice(tail[0 .. q_rel + 1]);
+            var qi: usize = q_rel + 1;
+            while (qi < tail.len) {
+                const at_param_start = (qi == q_rel + 1 or tail[qi - 1] == '&');
+                const key = "password=";
+                if (at_param_start and qi + key.len <= tail.len and std.ascii.eqlIgnoreCase(tail[qi .. qi + key.len], key)) {
+                    try out.appendSlice(tail[qi .. qi + key.len]);
+                    try out.appendSlice("***");
+                    qi += key.len;
+                    while (qi < tail.len and tail[qi] != '&' and tail[qi] != '#') : (qi += 1) {}
+                    continue;
+                }
+                try out.append(tail[qi]);
+                qi += 1;
+            }
+        } else {
+            try out.appendSlice(tail);
+        }
+        return out.toOwnedSlice();
     }
 
-    // 2. libpq keyword/value conninfo: redact `password=...` (unquoted or `'...'`).
+    // 2. libpq keyword/value conninfo: redact `password = ...` (unquoted or `'...'`).
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
     var i: usize = 0;
     while (i < dsn.len) {
         const at_word_start = (i == 0 or std.ascii.isWhitespace(dsn[i - 1]));
-        const key = "password=";
+        const key = "password";
         if (at_word_start and i + key.len <= dsn.len and std.ascii.eqlIgnoreCase(dsn[i .. i + key.len], key)) {
-            try out.appendSlice(dsn[i .. i + key.len]);
-            try out.appendSlice("***");
-            i += key.len;
-            if (i < dsn.len and dsn[i] == '\'') {
-                i += 1;
-                while (i < dsn.len) {
-                    if (dsn[i] == '\\' and i + 1 < dsn.len) {
-                        i += 2;
-                        continue;
-                    }
-                    if (dsn[i] == '\'') {
-                        i += 1;
-                        break;
-                    }
+            var j = i + key.len;
+            while (j < dsn.len and std.ascii.isWhitespace(dsn[j])) : (j += 1) {}
+            if (j < dsn.len and dsn[j] == '=') {
+                j += 1;
+                while (j < dsn.len and std.ascii.isWhitespace(dsn[j])) : (j += 1) {}
+                try out.appendSlice(dsn[i..j]);
+                try out.appendSlice("***");
+                i = j;
+                if (i < dsn.len and dsn[i] == '\'') {
                     i += 1;
+                    while (i < dsn.len) {
+                        if (dsn[i] == '\\' and i + 1 < dsn.len) {
+                            i += 2;
+                            continue;
+                        }
+                        if (dsn[i] == '\'') {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while (i < dsn.len and !std.ascii.isWhitespace(dsn[i])) : (i += 1) {}
                 }
-            } else {
-                while (i < dsn.len and !std.ascii.isWhitespace(dsn[i])) : (i += 1) {}
+                continue;
             }
-            continue;
         }
         try out.append(dsn[i]);
         i += 1;
@@ -664,12 +739,20 @@ pub fn parseMysqlDsn(allocator: std.mem.Allocator, s: []const u8) !MysqlDsn {
         port = try std.fmt.parseInt(u32, host_port[c + 1 ..], 10);
     }
 
+    const user_copy = try allocator.dupe(u8, user);
+    errdefer allocator.free(user_copy);
+    const pass_copy = try allocator.dupe(u8, pass);
+    errdefer allocator.free(pass_copy);
+    const host_copy = try allocator.dupe(u8, host);
+    errdefer allocator.free(host_copy);
+    const db_copy = try allocator.dupe(u8, db);
+
     return MysqlDsn{
-        .user = try allocator.dupe(u8, user),
-        .pass = try allocator.dupe(u8, pass),
-        .host = try allocator.dupe(u8, host),
+        .user = user_copy,
+        .pass = pass_copy,
+        .host = host_copy,
         .port = port,
-        .db = try allocator.dupe(u8, db),
+        .db = db_copy,
     };
 }
 

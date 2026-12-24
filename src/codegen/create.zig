@@ -391,7 +391,12 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             const pk_col = pkColumn(info);
             const upsert_conflict_cols: []const []const u8 = mapped_conflict orelse &[_][]const u8{pk_col};
             const pk_is_integer = comptime @FieldType(Entity, info.pk_field) == i64;
-            const upsert_suffix: []const u8 = try buildUpsertSuffix(self.allocator, or_replace, is_postgres, is_sqlite, is_mysql, columns.items, upsert_conflict_cols, pk_col, pk_is_integer, self.upsert_set_exprs, info.table_name);
+            // On SQLite, `SaveOrUpdateOn(&.{"email"})` or custom `upsert_set_exprs`
+            // must use `ON CONFLICT (...) DO UPDATE SET ...` rather than destructive
+            // `INSERT OR REPLACE` (which DELETEs + re-INSERTs, changing rowid and
+            // firing ON DELETE CASCADE).
+            const sqlite_use_replace = is_sqlite and conflict_columns == null and self.upsert_set_exprs == null;
+            const upsert_suffix: []const u8 = try buildUpsertSuffix(self.allocator, or_replace, is_postgres, sqlite_use_replace, is_mysql, columns.items, upsert_conflict_cols, pk_col, pk_is_integer, self.upsert_set_exprs, info.table_name);
             defer if (upsert_suffix.len > 0) self.allocator.free(upsert_suffix);
 
             const ignore_suffix: []const u8 = if (ignore_conflicts and is_postgres) " ON CONFLICT DO NOTHING" else "";
@@ -429,7 +434,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                 // can propagate it. The mode flags are the ones the factories
                 // set.
                 var builder = try sql.InsertBuilder.initCapacity(self.allocator, dialect, info.table_name);
-                if (or_replace and is_sqlite and self.upsert_set_exprs == null) {
+                if (or_replace and sqlite_use_replace) {
                     builder.or_replace = true;
                 } else if (ignore_conflicts and is_sqlite) {
                     builder.or_ignore = true;
@@ -577,12 +582,13 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     });
                 } else {
                     // Textual primary key (uuid) on MySQL: no RETURNING — keep
-                    // the caller-provided id from the values. Presence was
-                    // established above; the `orelse` keeps the two from
-                    // drifting into a panic instead of the named error.
-                    @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
+                    // the caller-provided id from the values unless `SaveIgnore`
+                    // skipped an existing row (`rows_affected == 0`), in which
+                    // case leave the pk at its zero value just like SQLite/PG.
                     if (ignore_conflicts and res.rows_affected_known and res.rows_affected == 0) {
                         row_inserted = false;
+                    } else {
+                        @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
                     }
                 }
 
@@ -666,8 +672,12 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                                 var ib = try sql.InsertBuilder.initCapacity(self.allocator, self.driver.dialect(), ji.junction_table);
                                 defer ib.deinit();
                                 _ = try ib.columns(&.{ ji.source_col, ji.target_col });
+                                const source_pk_val: sql.Value = if (comptime @FieldType(Entity, info.pk_field) == i64)
+                                    .{ .int = @field(entity, info.pk_field) }
+                                else
+                                    .{ .string = @field(entity, info.pk_field) };
                                 _ = try ib.values(&.{
-                                    .{ .int = @field(entity, info.pk_field) },
+                                    source_pk_val,
                                     .{ .int = target_id },
                                 });
                                 var iq = ib.takeQuery() catch |err| return mapBuildError(err);
@@ -1059,7 +1069,7 @@ fn buildUpsertSuffix(
     allocator: std.mem.Allocator,
     or_replace: bool,
     is_postgres: bool,
-    is_sqlite: bool,
+    sqlite_use_replace: bool,
     is_mysql: bool,
     columns: []const []const u8,
     conflict_columns: []const []const u8,
@@ -1068,11 +1078,10 @@ fn buildUpsertSuffix(
     update_exprs: ?[]const UpsertSetExpr,
     table_name: []const u8,
 ) ![]const u8 {
-    // SQLite single-row upsert normally goes through INSERT OR REPLACE, but
-    // a custom SET expr needs the ON CONFLICT form (SQLite ≥3.24 supports
-    // the PG spelling) — REPLACE cannot express per-column update math.
-    const sqlite_expr_path = is_sqlite and update_exprs != null;
-    if (!or_replace or (is_sqlite and !sqlite_expr_path)) return "";
+    // Plain SQLite single-row `SaveOrUpdate()` uses `INSERT OR REPLACE` and
+    // needs no suffix; `SaveOrUpdateOn(...)`, `SaveOrUpdateOnWith(...)`, and
+    // bulk upserts pass `sqlite_use_replace = false` and emit `ON CONFLICT`.
+    if (!or_replace or sqlite_use_replace) return "";
     if (is_mysql) {
         var buf = std.array_list.Managed(u8).init(allocator);
         errdefer buf.deinit();
@@ -3443,5 +3452,78 @@ test "BulkInsert auto-fills AuditMixin created_by and updated_by from privacy co
     for (rows.items) |r| {
         try std.testing.expectEqual(@as(?i64, 42), r.created_by);
         try std.testing.expectEqual(@as(?i64, 42), r.updated_by);
+    }
+}
+
+test "Pass 26 create: SQLite SaveOrUpdateOn preserves id (ON CONFLICT DO UPDATE) and UUID PK with M2M compiles" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const client_mod = @import("client.zig");
+
+    // 1. SQLite SaveOrUpdateOn(&.{"email"}) must use ON CONFLICT DO UPDATE (not
+    //    destructive INSERT OR REPLACE) so the original row id is preserved.
+    {
+        const User = Schema("P26UpsertUser", .{
+            .fields = &.{
+                field.String("email").Unique(),
+                field.String("name"),
+            },
+        });
+        const g = comptime buildGraph(&.{User});
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+        const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+
+        var b1 = try cli.Create();
+        defer b1.deinit();
+        _ = try b1.setFieldValue("email", "a@example.com");
+        _ = try b1.setFieldValue("name", "Alice");
+        var e1 = try b1.SaveOrUpdateOn(&.{"email"});
+        defer cli.deinitRow(&e1);
+
+        var b2 = try cli.Create();
+        defer b2.deinit();
+        _ = try b2.setFieldValue("email", "a@example.com");
+        _ = try b2.setFieldValue("name", "Alice Updated");
+        var e2 = try b2.SaveOrUpdateOn(&.{"email"});
+        defer cli.deinitRow(&e2);
+
+        // ON CONFLICT DO UPDATE preserves the original primary key id!
+        try std.testing.expectEqual(e1.id, e2.id);
+        try std.testing.expectEqualStrings("Alice Updated", e2.name);
+    }
+
+    // 2. UUID/String PK entity with an M2M edge compiles and saves cleanly.
+    {
+        const Tag = Schema("P26Tag", .{
+            .fields = &.{field.String("label")},
+        });
+        const Doc = Schema("P26UuidDoc", .{
+            .fields = &.{
+                field.UUID("id"),
+                field.String("title"),
+            },
+            .edges = &.{edge.To("tags", Tag)},
+        });
+        const g = comptime buildGraph(&.{ Doc, Tag });
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+        const doc_cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+        var cb = try doc_cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", "uuid-001");
+        _ = try cb.setFieldValue("title", "hello");
+        var saved = try cb.Save();
+        defer doc_cli.deinitRow(&saved);
+        try std.testing.expectEqualStrings("uuid-001", saved.id);
     }
 }

@@ -400,6 +400,9 @@ fn hasWithPredOffender(comptime target: TypeInfo, pred: sql.Predicate) ?[]const 
         .in_subquery => |op| {
             if (!targetColumnKnown(target, op.column)) return op.column;
         },
+        .in_select => |op| {
+            if (!targetColumnKnown(target, op.column)) return op.column;
+        },
         .and_ => |op| {
             if (hasWithPredOffender(target, op.left.*)) |column| return column;
             if (hasWithPredOffender(target, op.right.*)) |column| return column;
@@ -416,7 +419,6 @@ fn hasWithPredOffender(comptime target: TypeInfo, pred: sql.Predicate) ?[]const 
         .exists_fn,
         .not_exists_fn,
         .has_neighbors_with,
-        .in_select,
         .has_edge,
         => {},
     }
@@ -943,4 +945,34 @@ test "Predicates: Has<Edge>() and NotHas<Edge>() exclude soft-deleted M2M target
         try std.testing.expectEqual(@as(usize, 1), rows.items.len);
         try std.testing.expectEqualStrings("bob", rows.items[0].name);
     }
+}
+
+test "Pass 26 predicate: HasEdgeWith validates in_select column against target schema" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Dialect = @import("../base/dialect.zig").Dialect;
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+
+    const Car = Schema("P26Car", .{
+        .fields = &.{field.String("model")},
+    });
+    const Owner = Schema("P26Owner", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("cars", Car)},
+    });
+    const g = comptime buildGraph(&.{ Owner, Car });
+    const preds = comptime makePredicates(g.types, g.types[0]);
+
+    const bad = [_]sql.Predicate{.{ .in_select = .{
+        .column = "nonexistent_col",
+        .table = "p26_car",
+        .select_column = "model",
+        .preds = &.{},
+    } }};
+    const p = preds.HasCarsWith(&bad);
+
+    var b = sql.Builder.init(std.testing.allocator, Dialect.sqlite);
+    defer b.deinit();
+    try std.testing.expectError(error.UnknownField, p.appendTo(&b));
 }

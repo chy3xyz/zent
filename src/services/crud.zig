@@ -148,15 +148,11 @@ pub fn CrudService(
             _ = try b.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
             const affected = try b.Save();
             var found = affected > 0;
-            if (!found) {
+            if (!found and self.client.driver.dialect().kind() == .mysql) {
                 // MySQL reports *changed* rows (CLIENT_FOUND_ROWS is off), so an
                 // idempotent PUT answers 0 although the row exists; SQLite and
-                // PostgreSQL report *matched* rows and never reach this branch.
-                // The contract above is "false = row missing", so the zero path
-                // re-checks existence with the same (tenant, id) scope instead
-                // of trusting the count — the shape updateWithVersion already
-                // uses for its optimistic-lock zero. One extra query, only on
-                // the zero path, only on MySQL in practice.
+                // PostgreSQL report *matched* rows so 0 unambiguously means no
+                // row matched and skips the extra COUNT round-trip.
                 var q = self.client.Query();
                 defer q.deinit();
                 _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
@@ -212,33 +208,111 @@ pub fn CrudService(
             return ids;
         }
 
-        /// Batch upsert (`INSERT … ON CONFLICT DO UPDATE` / `ON DUPLICATE KEY
-        /// UPDATE`): one multi-row statement per chunk on SQLite/PostgreSQL,
-        /// one statement per row on MySQL. The conflict key (id) is written, so
-        /// rows with an existing id update and new ids insert, and the returned
-        /// ids are the ones each row actually got. Caller deinits the returned
-        /// id list. No CrudEvent is emitted (insert-vs-update is
-        /// indistinguishable from the returned ids).
+        /// Tenant-safe batch upsert.
         ///
-        /// `tenant_id` is a **parameter** and is the value written to
-        /// `tenant_col`, as in `insertMany`: the entity's own tenant field is
-        /// skipped, not copied.
+        /// - Rows with `id == 0` are inserted via `BulkInsert` without a PK so
+        ///   the database auto-generates positive ids (never inserting literal
+        ///   `id = 0` which collides on multi-row SQLite/PostgreSQL batches).
+        /// - Rows with `id != 0` first run a tenant-scoped `UPDATE` (`WHERE
+        ///   tenant_col = ? AND id = ?`, skipping immutable fields and
+        ///   `tenant_col`). If no row matched under `tenant_id`, a plain
+        ///   `INSERT` with that `id` and `tenant_id` runs — which succeeds for
+        ///   a genuinely absent id and fails with a PK unique violation if
+        ///   another tenant already owns that id (preventing cross-tenant row
+        ///   hijacking).
+        ///
+        /// Result ids preserve `entities` order. Caller deinits the returned list.
         pub fn upsertMany(self: *Self, entities: []const Entity, tenant_id: i64) !std.array_list.Managed(i64) {
-            var b = try self.client.BulkInsert();
-            defer b.deinit();
-            for (entities) |e| {
-                _ = try b.setFieldValue(tenant_col, tenant_id);
+            var out = try std.array_list.Managed(i64).initCapacity(self.allocator, entities.len);
+            errdefer out.deinit();
+            out.appendNTimesAssumeCapacity(0, entities.len);
+
+            var new_indices = std.ArrayListUnmanaged(usize).empty;
+            defer new_indices.deinit(self.allocator);
+            try new_indices.ensureTotalCapacity(self.allocator, entities.len);
+
+            // 1. Batch-insert all `id == 0` rows without PK so the DB generates ids.
+            var new_count: usize = 0;
+            for (entities, 0..) |e, idx| {
+                if (@field(e, info.pk_field) == 0) {
+                    new_indices.appendAssumeCapacity(idx);
+                    new_count += 1;
+                }
+            }
+            if (new_count > 0) {
+                var bi = try self.client.BulkInsert();
+                defer bi.deinit();
+                for (new_indices.items) |idx| {
+                    const e = entities[idx];
+                    _ = try bi.setFieldValue(tenant_col, tenant_id);
+                    inline for (info.fields) |f| {
+                        if (!f.is_id and
+                            !std.mem.eql(u8, f.name, "created_by") and
+                            !std.mem.eql(u8, f.name, "updated_by") and
+                            !std.mem.eql(u8, f.name, tenant_col))
+                        {
+                            _ = try bi.setFieldValue(f.name, @field(e, f.name));
+                        }
+                    }
+                    _ = try bi.Next();
+                }
+                const inserted = try bi.Save();
+                defer inserted.deinit();
+                for (new_indices.items, inserted.items) |idx, new_id| {
+                    out.items[idx] = new_id;
+                }
+            }
+
+            // 2. For `id != 0` rows: tenant-scoped UPDATE first, else plain INSERT.
+            for (entities, 0..) |e, idx| {
+                const pk = @field(e, info.pk_field);
+                if (pk == 0) continue;
+
+                var ub = self.client.Update();
+                defer ub.deinit();
+                inline for (info.fields) |f| {
+                    if (!f.is_id and
+                        !f.immutable and
+                        !std.mem.eql(u8, f.name, tenant_col) and
+                        !std.mem.eql(u8, f.name, "created_by") and
+                        !std.mem.eql(u8, f.name, "updated_by"))
+                    {
+                        _ = try ub.setFieldValue(f.name, @field(e, f.name));
+                    }
+                }
+                _ = try ub.Where(.{ self.tenantPred(tenant_id), self.idPred(pk) });
+                const affected = try ub.Save();
+                var matched = affected > 0;
+                if (!matched and self.client.driver.dialect().kind() == .mysql) {
+                    var q = self.client.Query();
+                    defer q.deinit();
+                    _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(pk) });
+                    matched = (try q.Count()) > 0;
+                }
+                if (matched) {
+                    out.items[idx] = pk;
+                    continue;
+                }
+
+                // Plain INSERT (not ON CONFLICT DO UPDATE): succeeds if `pk` is
+                // absent, rejects with UniqueViolation if owned by another tenant.
+                var cb = try self.client.Create();
+                defer cb.deinit();
+                _ = try cb.setFieldValue(tenant_col, tenant_id);
                 inline for (info.fields) |f| {
                     if (!std.mem.eql(u8, f.name, "created_by") and
                         !std.mem.eql(u8, f.name, "updated_by") and
                         !std.mem.eql(u8, f.name, tenant_col))
                     {
-                        _ = try b.setFieldValue(f.name, @field(e, f.name));
+                        _ = try cb.setFieldValue(f.name, @field(e, f.name));
                     }
                 }
-                _ = try b.Next();
+                var created = try cb.Save();
+                defer zent_deinit(infos, info, &created, self.allocator);
+                out.items[idx] = @field(created, info.pk_field);
             }
-            return b.SaveOrUpdate();
+
+            return out;
         }
     };
 }
@@ -932,4 +1006,33 @@ test "CrudService.update skips immutable fields and works with custom pk_field" 
     try std.testing.expectEqual(id, fetched.item_id);
     try std.testing.expectEqualStrings("IMM-1", fetched.code);
     try std.testing.expectEqualStrings("v2", fetched.name);
+
+    // Pass 26: upsertMany must preserve immutable fields, handle multiple id==0
+    // new rows cleanly, and refuse cross-tenant row hijacking.
+    const batch_ids = try svc.upsertMany(&.{
+        .{ .item_id = 0, .tenant_id = 5, .code = "NEW-1", .name = "n1" },
+        .{ .item_id = 0, .tenant_id = 5, .code = "NEW-2", .name = "n2" },
+        .{ .item_id = id, .tenant_id = 5, .code = "HIJACK", .name = "v3" },
+    }, 5);
+    defer batch_ids.deinit();
+    try std.testing.expectEqual(@as(usize, 3), batch_ids.items.len);
+    try std.testing.expect(batch_ids.items[0] > 0);
+    try std.testing.expect(batch_ids.items[1] > 0);
+    try std.testing.expect(batch_ids.items[0] != batch_ids.items[1]);
+    try std.testing.expectEqual(id, batch_ids.items[2]);
+
+    var after_own = (try svc.getOwned(allocator, 5, id)).?;
+    defer root.custom_pk_item.deinitRowWith(allocator, &after_own);
+    try std.testing.expectEqualStrings("IMM-1", after_own.code);
+    try std.testing.expectEqualStrings("v3", after_own.name);
+
+    // Tenant 99 attempting to upsert tenant 5's PK must fail (not hijack!).
+    try std.testing.expectError(error.UniqueViolation, svc.upsertMany(&.{
+        .{ .item_id = id, .tenant_id = 99, .code = "STOLEN", .name = "pwned" },
+    }, 99));
+    // Verify tenant 5's row is completely untouched.
+    var still_t5 = (try svc.getOwned(allocator, 5, id)).?;
+    defer root.custom_pk_item.deinitRowWith(allocator, &still_t5);
+    try std.testing.expectEqual(@as(i64, 5), still_t5.tenant_id);
+    try std.testing.expectEqualStrings("v3", still_t5.name);
 }
