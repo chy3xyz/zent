@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.6] - 2026-12-24
+
 ### Changed
 
 - **PostgreSQL hot-path stack binding, 1-RTT session reset, and O(1) cell reads.**
