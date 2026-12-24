@@ -857,10 +857,11 @@ fn alterTableAddColumnSQL(
             );
             return error.NotNullNeedsDefault;
         };
-        try buf.appendSlice(" NOT NULL");
-        try buf.print(" DEFAULT {s}", .{dv});
+        try buf.appendSlice(" NOT NULL DEFAULT ");
+        try ddl_mod.appendDefaultValue(dialect, &buf, dv);
     } else if (backfill) |dv| {
-        try buf.print(" DEFAULT {s}", .{dv});
+        try buf.appendSlice(" DEFAULT ");
+        try ddl_mod.appendDefaultValue(dialect, &buf, dv);
     }
 
     // UNIQUE is intentionally NOT appended: SQLite's ALTER TABLE ADD

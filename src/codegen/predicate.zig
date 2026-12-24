@@ -470,10 +470,12 @@ pub fn lowerHasEdge(
     switch (pred.*) {
         .has_edge => |*h| {
             var lowered = false;
-            for (edge_steps) |es| {
-                if (std.mem.eql(u8, es.name, h.edge_name)) {
+            inline for (info.edges, 0..) |e, ei| {
+                if (!lowered and std.mem.eql(u8, e.name, h.edge_name)) {
+                    const es = edge_steps[ei];
                     if (h.pred) |nested| {
-                        try lowerHasEdge(infos, info, allocator, @constCast(nested));
+                        const target_info = comptime edgeTargetInfo(infos, info, e);
+                        try lowerHasEdge(infos, target_info, allocator, @constCast(nested));
                         const preds = try allocator.alloc(sql.Predicate, 1);
                         preds[0] = nested.*;
                         allocator.destroy(nested);
@@ -482,7 +484,6 @@ pub fn lowerHasEdge(
                         pred.* = .{ .has_neighbors_with = .{ .step = es.step, .preds = &.{}, .soft_delete = es.soft_delete, .render = graph_neighbors.appendHasNeighborsWith } };
                     }
                     lowered = true;
-                    break;
                 }
             }
             if (!lowered) return error.UnknownEdge;

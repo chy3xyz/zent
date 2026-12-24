@@ -483,14 +483,18 @@ pub const Predicate = union(enum) {
             },
             .like_escaped => |p| {
                 // Inline literal with full escaping of the escape char,
-                // LIKE wildcards and quotes — no injection surface, no
-                // pre-escaped allocation needed.
-                // MySQL: use '!' as escape character because '\' would
-                // escape the closing quote in string literals.
-                const escape: u8 = switch ((b.dialect).kind()) {
-                    .mysql => '!',
-                    .sqlite, .postgres, .unknown => p.escape,
-                };
+                // LIKE wildcards, quotes, and (on MySQL/MariaDB) backslashes.
+                // MySQL/MariaDB default sql_mode (`NO_BACKSLASH_ESCAPES` off)
+                // treats `\` as a string-literal escape character, so using `!`
+                // as the LIKE escape without also doubling `\` let `\'` escape
+                // the closing quote and break out of the literal.
+                const is_mysql = b.dialect.kind() == .mysql;
+                const escape: u8 = if (is_mysql)
+                    '!'
+                else if (p.escape == '\'')
+                    '\\'
+                else
+                    p.escape;
                 if (p.fold) try b.writeString("LOWER(");
                 try b.qualifiedIdent(p.column);
                 if (p.fold) try b.writeByte(')');
@@ -498,7 +502,7 @@ pub const Predicate = union(enum) {
                 if (p.fold) try b.writeString("LOWER(");
                 try b.writeByte('\'');
                 if (p.mode == .contains or p.mode == .suffix) try b.writeByte('%');
-                try writeLikeEscaped(b, p.needle, escape);
+                try writeLikeEscaped(b, p.needle, escape, is_mysql);
                 if (p.mode == .contains or p.mode == .prefix) try b.writeByte('%');
                 try b.writeByte('\'');
                 if (p.fold) try b.writeByte(')');
@@ -857,12 +861,17 @@ pub fn ContainsFoldEscaped(column: []const u8, needle: []const u8) Predicate {
     return .{ .like_escaped = .{ .column = column, .needle = needle, .fold = true } };
 }
 
-fn writeLikeEscaped(b: *Builder, needle: []const u8, escape: u8) !void {
+fn writeLikeEscaped(b: *Builder, needle: []const u8, escape: u8, escape_backslash: bool) !void {
     for (needle) |c| {
         if (c == '\'') {
             // SQL string literals escape quotes by doubling, not backslash.
             try b.writeByte('\'');
             try b.writeByte('\'');
+        } else if (escape_backslash and c == '\\') {
+            // MySQL/MariaDB default sql_mode interprets `\` inside string
+            // literals; doubling prevents `\'` from escaping the closing quote.
+            try b.writeByte('\\');
+            try b.writeByte('\\');
         } else if (c == escape or c == '%' or c == '_') {
             try b.writeByte(escape);
             try b.writeByte(c);
@@ -3536,6 +3545,61 @@ test "UpdateBuilder.join renders UPDATE…FROM on SQLite/PostgreSQL and JOIN on 
         try std.testing.expectEqualStrings(
             "UPDATE \"orders\" AS \"o\" SET \"status\" = ? FROM \"customer\" \"c\" WHERE \"o\".\"buyer_id\" = \"c\".\"id\" AND \"c\".\"deleted_at\" IS NULL",
             q.sql,
+        );
+    }
+}
+
+test "MySQL like_escaped doubles backslashes and escapes quote escape char" {
+    const allocator = std.testing.allocator;
+
+    // MySQL default NO_BACKSLASH_ESCAPES=OFF interprets `\` inside string
+    // literals, so a payload with `\'` or a trailing `\` must double every
+    // backslash in the pattern (MySQL uses `!` as the LIKE ESCAPE char).
+    {
+        var b = Builder.init(allocator, Dialect.mysql);
+        defer b.deinit();
+        try ContainsEscaped("name", "\\' OR 1=1 -- ").appendTo(&b);
+        try std.testing.expectEqualStrings(
+            "`name` LIKE '%\\\\'' OR 1=1 -- %' ESCAPE '!'",
+            b.query().sql,
+        );
+    }
+    // Trailing backslash suffix must not escape the closing quote on MySQL.
+    {
+        var b = Builder.init(allocator, Dialect.mysql);
+        defer b.deinit();
+        try HasSuffixEscaped("name", "\\").appendTo(&b);
+        try std.testing.expectEqualStrings(
+            "`name` LIKE '%\\\\' ESCAPE '!'",
+            b.query().sql,
+        );
+    }
+    // Single-quote as custom escape char on non-MySQL falls back to `\` so
+    // `ESCAPE '...'` cannot terminate early.
+    for ([_]Dialect{ Dialect.sqlite, Dialect.postgres }) |d| {
+        var b = Builder.init(allocator, d);
+        defer b.deinit();
+        const p: Predicate = .{ .like_escaped = .{
+            .column = "name",
+            .needle = "a%b",
+            .escape = '\'',
+            .mode = .contains,
+        } };
+        try p.appendTo(&b);
+        try std.testing.expectEqualStrings(
+            "\"name\" LIKE '%a\\%b%' ESCAPE '\\'",
+            b.query().sql,
+        );
+    }
+    // SQLite & PostgreSQL follow standard_conforming_strings (no `\` doubling
+    // beyond LIKE-escaping the escape char itself).
+    for ([_]Dialect{ Dialect.sqlite, Dialect.postgres }) |d| {
+        var b = Builder.init(allocator, d);
+        defer b.deinit();
+        try ContainsEscaped("name", "\\'").appendTo(&b);
+        try std.testing.expectEqualStrings(
+            "\"name\" LIKE '%\\\\''%' ESCAPE '\\'",
+            b.query().sql,
         );
     }
 }

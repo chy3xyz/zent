@@ -494,7 +494,7 @@ pub fn createTableSQLAllocWithServer(
 
         if (col.default_value) |dv| {
             try buf.appendSlice(" DEFAULT ");
-            try buf.appendSlice(dv);
+            try appendDefaultValue(dialect, &buf, dv);
         } else if (auditTimestampDefault(col, dialect)) |dv2| {
             try buf.appendSlice(" DEFAULT ");
             try buf.appendSlice(dv2);
@@ -1098,6 +1098,22 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
     }
 }
 
+/// Append a `DEFAULT` expression, doubling embedded backslashes inside
+/// single-quoted string literals on MySQL/MariaDB where `NO_BACKSLASH_ESCAPES`
+/// is off by default (preventing `\'` from escaping the closing quote).
+pub fn appendDefaultValue(dialect: Dialect, buf: *std.array_list.Managed(u8), dv: []const u8) !void {
+    if (dialect.kind() == .mysql and dv.len >= 2 and dv[0] == '\'' and dv[dv.len - 1] == '\'') {
+        try buf.append('\'');
+        for (dv[1 .. dv.len - 1]) |ch| {
+            if (ch == '\\') try buf.append('\\');
+            try buf.append(ch);
+        }
+        try buf.append('\'');
+        return;
+    }
+    try buf.appendSlice(dv);
+}
+
 /// SQL string literal for a field default: single quotes doubled so a value
 /// like `O'Reilly` renders as `'O''Reilly'` rather than terminating the
 /// literal early (CREATE/ALTER both emit `DEFAULT {s}` from this).
@@ -1142,6 +1158,31 @@ test "defaultValueStr doubles single quotes inside string defaults" {
     try std.testing.expectEqualStrings("'alice'", defaultValueStr(fromSchema(Plain).fields[1]).?);
     try std.testing.expectEqualStrings("'O''Reilly'", defaultValueStr(fromSchema(Quoted).fields[1]).?);
     try std.testing.expectEqualStrings("'a''b''c'", defaultValueStr(fromSchema(Multi).fields[1]).?);
+}
+
+test "appendDefaultValue doubles backslashes inside MySQL string defaults only" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const Backslash = Schema("DefBackslash", .{
+        .fields = &.{field.String("pat").Default("a\\'")},
+    });
+    const info = comptime fromSchema(Backslash);
+    const tbl = comptime tableFromTypeInfo(info);
+
+    const mysql_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.mysql);
+    defer allocator.free(mysql_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "DEFAULT 'a\\\\'''") != null);
+
+    const pg_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.postgres);
+    defer allocator.free(pg_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, pg_ddl, "DEFAULT 'a\\'''") != null);
+
+    const sqlite_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.sqlite);
+    defer allocator.free(sqlite_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, "DEFAULT 'a\\'''") != null);
 }
 
 /// Log what the error name cannot carry — which table, which column, which

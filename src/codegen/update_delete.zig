@@ -72,6 +72,58 @@ fn maskSensitiveArgs(
     return out;
 }
 
+/// Copy `args` from a `sql.BulkUpdateBuilder` statement and mask values that
+/// belong to `.Sensitive()` fields (mirroring `BulkUpdateBuilder.writeStatement`
+/// column order: for each distinct column in first-appearance order, each row
+/// setting that column binds `r.id` then `s.value`).
+fn maskBulkUpdateArgs(
+    allocator: std.mem.Allocator,
+    comptime info: TypeInfo,
+    rows: []const sql.BulkUpdateRow,
+    args: []const sql.Value,
+) ![]sql.Value {
+    const out = try allocator.dupe(sql.Value, args);
+    errdefer allocator.free(out);
+
+    var columns = std.array_list.Managed([]const u8).init(allocator);
+    defer columns.deinit();
+    for (rows) |r| {
+        for (r.sets.items) |s| {
+            var found = false;
+            for (columns.items) |c| {
+                if (std.mem.eql(u8, c, s.column)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try columns.append(s.column);
+        }
+    }
+
+    var arg_idx: usize = 0;
+    for (columns.items) |col| {
+        var col_sensitive = false;
+        inline for (info.fields) |f| {
+            if (f.sensitive and std.mem.eql(u8, f.column_name, col)) {
+                col_sensitive = true;
+            }
+        }
+        for (rows) |r| {
+            for (r.sets.items) |s| {
+                if (std.mem.eql(u8, s.column, col)) {
+                    // Each `WHEN ? THEN ?` pair binds `r.id` then `s.value`.
+                    if (col_sensitive and arg_idx + 1 < out.len) {
+                        out[arg_idx + 1] = .{ .string = "***" };
+                    }
+                    arg_idx += 2;
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 fn findTypeInfo(comptime infos: []const TypeInfo, comptime name: []const u8) TypeInfo {
     for (infos) |ti| {
         if (std.mem.eql(u8, ti.name, name)) return ti;
@@ -1641,14 +1693,33 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
             }
 
             if (self.logger.onExec) |log| {
-                log(.{
-                    .sql = q.sql,
-                    .args = q.args,
-                    .duration_us = duration_us,
-                    .rows_affected = res.rows_affected,
-                    .rows_affected_known = res.rows_affected_known,
-                    .table_name = info.table_name,
-                });
+                const has_sensitive = comptime blk: {
+                    for (info.fields) |f| {
+                        if (f.sensitive) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (has_sensitive) {
+                    const log_args = try maskBulkUpdateArgs(self.allocator, info, self.b.rows.items, q.args);
+                    defer self.allocator.free(log_args);
+                    log(.{
+                        .sql = q.sql,
+                        .args = log_args,
+                        .duration_us = duration_us,
+                        .rows_affected = res.rows_affected,
+                        .rows_affected_known = res.rows_affected_known,
+                        .table_name = info.table_name,
+                    });
+                } else {
+                    log(.{
+                        .sql = q.sql,
+                        .args = q.args,
+                        .duration_us = duration_us,
+                        .rows_affected = res.rows_affected,
+                        .rows_affected_known = res.rows_affected_known,
+                        .table_name = info.table_name,
+                    });
+                }
             }
 
             return res.rows_affected;
@@ -4125,5 +4196,105 @@ test "Update.Modify join + scope.appendUpdateForClient skips soft-deleted neighb
         var row = try q.Only();
         defer deinitEntity(infos, order_info, &row, allocator);
         try std.testing.expectEqualStrings("open", row.status);
+    }
+}
+
+test "BulkUpdateBuilder redacts .Sensitive() fields in logger.onExec" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+
+    const Cred = Schema("BulkSensCred", .{
+        .fields = &.{
+            field.String("label"),
+            field.String("token").Sensitive(),
+        },
+    });
+    const graph = comptime buildGraph(&.{Cred});
+    const infos = graph.types;
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var id1: i64 = 0;
+    var id2: i64 = 0;
+    {
+        var c1 = try root.bulk_sens_cred.Create();
+        defer c1.deinit();
+        _ = try c1.setFieldValue("label", "a");
+        _ = try c1.setFieldValue("token", "old-1");
+        var r1 = try c1.Save();
+        defer root.bulk_sens_cred.deinitRow(&r1);
+        id1 = r1.id;
+
+        var c2 = try root.bulk_sens_cred.Create();
+        defer c2.deinit();
+        _ = try c2.setFieldValue("label", "b");
+        _ = try c2.setFieldValue("token", "old-2");
+        var r2 = try c2.Save();
+        defer root.bulk_sens_cred.deinitRow(&r2);
+        id2 = r2.id;
+    }
+
+    const Capture = struct {
+        var calls: usize = 0;
+        var saw_raw_secret: bool = false;
+        var masked_count: usize = 0;
+        var saw_plain_label: bool = false;
+
+        fn onExec(ctx: LogContext) void {
+            calls += 1;
+            if (ctx.args) |args| {
+                for (args) |arg| {
+                    if (arg == .string) {
+                        if (std.mem.eql(u8, arg.string, "super-secret-1") or std.mem.eql(u8, arg.string, "super-secret-2")) {
+                            saw_raw_secret = true;
+                        }
+                        if (std.mem.eql(u8, arg.string, "***")) {
+                            masked_count += 1;
+                        }
+                        if (std.mem.eql(u8, arg.string, "new-a")) {
+                            saw_plain_label = true;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    Capture.calls = 0;
+    Capture.saw_raw_secret = false;
+    Capture.masked_count = 0;
+    Capture.saw_plain_label = false;
+
+    var bu = root.bulk_sens_cred.BulkUpdate();
+    defer bu.deinit();
+    bu.logger = .{ .onExec = Capture.onExec };
+    _ = try bu.Row(id1);
+    _ = try bu.setFieldValue("label", "new-a");
+    _ = try bu.setFieldValue("token", "super-secret-1");
+    _ = try bu.Row(id2);
+    _ = try bu.setFieldValue("label", "new-b");
+    _ = try bu.setFieldValue("token", "super-secret-2");
+    try std.testing.expectEqual(@as(usize, 2), try bu.Save());
+
+    try std.testing.expectEqual(@as(usize, 1), Capture.calls);
+    try std.testing.expect(!Capture.saw_raw_secret);
+    try std.testing.expectEqual(@as(usize, 2), Capture.masked_count);
+    try std.testing.expect(Capture.saw_plain_label);
+
+    // Real DB values were written intact (redaction is log-only).
+    {
+        var q = root.bulk_sens_cred.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("id", .{ .int = id1 })});
+        var r = try q.Only();
+        defer root.bulk_sens_cred.deinitRow(&r);
+        try std.testing.expectEqualStrings("super-secret-1", r.token);
     }
 }

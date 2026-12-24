@@ -2165,6 +2165,132 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return result;
         }
 
+        const HasScopeBuf = struct {
+            slices: std.ArrayListUnmanaged([]sql.Predicate) = .empty,
+            nodes: std.ArrayListUnmanaged(*sql.Predicate) = .empty,
+
+            fn deinit(self: *HasScopeBuf, allocator: std.mem.Allocator) void {
+                for (self.slices.items) |sl| allocator.free(sl);
+                self.slices.deinit(allocator);
+                for (self.nodes.items) |nd| allocator.destroy(nd);
+                self.nodes.deinit(allocator);
+            }
+        };
+
+        fn containsHasNeighbors(pred: sql.Predicate) bool {
+            return switch (pred) {
+                .has_neighbors_with => true,
+                .and_ => |pair| containsHasNeighbors(pair.left.*) or containsHasNeighbors(pair.right.*),
+                .or_ => |pair| containsHasNeighbors(pair.left.*) or containsHasNeighbors(pair.right.*),
+                .not_ => |inner| containsHasNeighbors(inner.*),
+                else => false,
+            };
+        }
+
+        /// Enforce target-table privacy policies and query interceptors inside
+        /// `.has_neighbors_with` EXISTS predicates (`WhereEntQL("has(...)" /
+        /// "not_has(...)")` and typed `Has<Edge>With(...)`), recursing into
+        /// compound trees and multi-hop `has(a, has(b))`. Temporary slices/nodes
+        /// live in `buf` for the duration of SQL generation only — never handed
+        /// to `entql.deinitPred`, so policy-owned slices are never freed.
+        fn scopeHasNeighborsPred(self: *Self, pred: sql.Predicate, buf: *HasScopeBuf) !sql.Predicate {
+            if (!containsHasNeighbors(pred)) return pred;
+            return switch (pred) {
+                .has_neighbors_with => |h| blk: {
+                    var combined: std.ArrayListUnmanaged(sql.Predicate) = .empty;
+                    errdefer combined.deinit(self.allocator);
+                    for (h.preds) |child| {
+                        const scoped_child = try self.scopeHasNeighborsPred(child, buf);
+                        try combined.append(self.allocator, scoped_child);
+                    }
+                    var matched_target = false;
+                    inline for (infos) |ti| {
+                        if (!matched_target and std.mem.eql(u8, ti.table_name, h.step.to_table)) {
+                            // `h.soft_delete` already carries the target's soft-delete
+                            // filter inside `appendHasNeighborsWith`; pass
+                            // `with_trashed = true` here so `deleted_at IS NULL` is
+                            // not emitted twice.
+                            try appendTargetScopePreds(
+                                ti,
+                                &combined,
+                                self.allocator,
+                                self.privacy_ctx,
+                                self.interceptors,
+                                true,
+                                .query,
+                            );
+                            matched_target = true;
+                        }
+                    }
+                    if (combined.items.len == 0) {
+                        combined.deinit(self.allocator);
+                        break :blk pred;
+                    }
+                    const slice = try combined.toOwnedSlice(self.allocator);
+                    {
+                        errdefer self.allocator.free(slice);
+                        try buf.slices.append(self.allocator, slice);
+                    }
+                    var copy = h;
+                    copy.preds = slice;
+                    break :blk .{ .has_neighbors_with = copy };
+                },
+                .and_ => |pair| blk: {
+                    const left_scoped = try self.scopeHasNeighborsPred(pair.left.*, buf);
+                    const right_scoped = try self.scopeHasNeighborsPred(pair.right.*, buf);
+                    const left_node = try self.allocator.create(sql.Predicate);
+                    {
+                        errdefer self.allocator.destroy(left_node);
+                        left_node.* = left_scoped;
+                        try buf.nodes.append(self.allocator, left_node);
+                    }
+                    const right_node = try self.allocator.create(sql.Predicate);
+                    {
+                        errdefer self.allocator.destroy(right_node);
+                        right_node.* = right_scoped;
+                        try buf.nodes.append(self.allocator, right_node);
+                    }
+                    break :blk .{ .and_ = .{ .left = left_node, .right = right_node } };
+                },
+                .or_ => |pair| blk: {
+                    const left_scoped = try self.scopeHasNeighborsPred(pair.left.*, buf);
+                    const right_scoped = try self.scopeHasNeighborsPred(pair.right.*, buf);
+                    const left_node = try self.allocator.create(sql.Predicate);
+                    {
+                        errdefer self.allocator.destroy(left_node);
+                        left_node.* = left_scoped;
+                        try buf.nodes.append(self.allocator, left_node);
+                    }
+                    const right_node = try self.allocator.create(sql.Predicate);
+                    {
+                        errdefer self.allocator.destroy(right_node);
+                        right_node.* = right_scoped;
+                        try buf.nodes.append(self.allocator, right_node);
+                    }
+                    break :blk .{ .or_ = .{ .left = left_node, .right = right_node } };
+                },
+                .not_ => |inner| blk: {
+                    const scoped_inner = try self.scopeHasNeighborsPred(inner.*, buf);
+                    const node = try self.allocator.create(sql.Predicate);
+                    {
+                        errdefer self.allocator.destroy(node);
+                        node.* = scoped_inner;
+                        try buf.nodes.append(self.allocator, node);
+                    }
+                    break :blk .{ .not_ = node };
+                },
+                else => pred,
+            };
+        }
+
+        fn appendScopedPredicates(self: *Self, selector: *sql.Selector, buf: *HasScopeBuf) !void {
+            if (self.predicates.items.len == 0) return;
+            for (self.predicates.items) |pred| {
+                const scoped = try self.scopeHasNeighborsPred(pred, buf);
+                _ = try selector.where(scoped);
+            }
+        }
+
         fn buildGroupedCountQuery(self: *Self, comptime field_name: []const u8) !sql.OwnedQuery {
             const t = sql.Table(info.table_name);
             const col = comptime columnName(info, field_name);
@@ -2173,11 +2299,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{ key_col, cnt_col });
             errdefer selector.deinit();
             _ = selector.from(t);
-            if (self.predicates.items.len > 0) {
-                for (self.predicates.items) |pred| {
-                    _ = try selector.where(pred);
-                }
-            }
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
+            try self.appendScopedPredicates(&selector, &has_scope);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -2441,11 +2565,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{ key_col, val_col });
             errdefer selector.deinit();
             _ = selector.from(t);
-            if (self.predicates.items.len > 0) {
-                for (self.predicates.items) |pred| {
-                    _ = try selector.where(pred);
-                }
-            }
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
+            try self.appendScopedPredicates(&selector, &has_scope);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -2664,11 +2786,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             _ = selector.from(t);
             _ = selector.setDistinct(self.distinct);
 
-            if (self.predicates.items.len > 0) {
-                for (self.predicates.items) |pred| {
-                    _ = try selector.where(pred);
-                }
-            }
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
+            try self.appendScopedPredicates(&selector, &has_scope);
             // The cursor's column spellings qualify like every outer-side
             // reference when a join is present (a bare `id` is ambiguous the
             // moment both sides of the join own one).
@@ -2961,11 +3081,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{count_col});
             errdefer selector.deinit();
             _ = selector.from(t);
-            if (self.predicates.items.len > 0) {
-                for (self.predicates.items) |pred| {
-                    _ = try selector.where(pred);
-                }
-            }
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
+            try self.appendScopedPredicates(&selector, &has_scope);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -3000,11 +3118,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{agg_col});
             errdefer selector.deinit();
             _ = selector.from(t);
-            if (self.predicates.items.len > 0) {
-                for (self.predicates.items) |pred| {
-                    _ = try selector.where(pred);
-                }
-            }
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
+            try self.appendScopedPredicates(&selector, &has_scope);
             if (info.soft_delete and !self.with_trashed) {
                 _ = try selector.where(sql.IsNull("deleted_at"));
             }
@@ -7037,4 +7153,239 @@ test "GroupBy Aggregate Having Scan filters groups" {
     try std.testing.expectEqual(@as(usize, 1), rows.items.len);
     try std.testing.expectEqualStrings("a", rows.items[0].value);
     try std.testing.expectEqual(@as(i64, 2), rows.items[0].n);
+}
+
+test "WhereEntQL has/not_has enforces target privacy policy and tenant interceptor (including multi-hop)" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+
+    const PolicyHelpers = struct {
+        const deny_pred = sql.Raw("1 = 0");
+        fn requireMember(ctx: privacy.PrivacyContext) ?*const anyopaque {
+            if (ctx.role) |r| {
+                if (std.mem.eql(u8, r, "member")) return null;
+            }
+            return @ptrCast(&deny_pred);
+        }
+    };
+    const project_policy = comptime privacy.Policy{ .rules = &.{privacy.Filter(PolicyHelpers.requireMember)} };
+
+    const OrgBase = Schema("EntqlOrg", .{ .fields = &.{field.String("name")} });
+    const ProjectBase = Schema("EntqlProject", .{
+        .fields = &.{ field.Int("entql_org_id"), field.Int("tenant_id"), field.String("title") },
+    });
+    const SecretNote = Schema("EntqlSecretNote", .{
+        .fields = &.{ field.Int("entql_org_id"), field.String("body") },
+        .edges = &.{edge.From("org", OrgBase).Field("entql_org_id")},
+        .policy = privacy.OnQuery,
+    });
+    const Task = Schema("EntqlTask", .{
+        .fields = &.{ field.Int("entql_project_id"), field.Int("tenant_id"), field.String("label") },
+        .edges = &.{edge.From("project", ProjectBase).Field("entql_project_id")},
+    });
+    const Project = Schema("EntqlProject", .{
+        .fields = &.{ field.Int("entql_org_id"), field.Int("tenant_id"), field.String("title") },
+        .edges = &.{
+            edge.From("org", OrgBase).Field("entql_org_id"),
+            edge.To("tasks", Task),
+        },
+        .policy = project_policy,
+    });
+    const Org = Schema("EntqlOrg", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{
+            edge.To("projects", Project),
+            edge.To("notes", SecretNote),
+        },
+    });
+
+    const graph = comptime buildGraph(&.{ Org, Project, Task, SecretNote });
+    const infos = graph.types;
+    const org_info = comptime fromSchema(Org);
+    const proj_info = comptime fromSchema(Project);
+    const task_info = comptime fromSchema(Task);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    var root = client_mod.makeClient(infos, allocator, driver.asDriver());
+    defer client_mod.DeinitClient(infos, &root);
+
+    // Seed Org1 (tenant 1 project + tenant 1 task) and Org2 (tenant 2 project + tenant 2 task).
+    const allow_ctx = privacy.PrivacyContext{ .role = "member" };
+    var org1_id: i64 = 0;
+    var org2_id: i64 = 0;
+    {
+        var c = try root.entql_org.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("name", "org1");
+        var r = try c.Save();
+        defer deinitEntity(infos, org_info, &r, allocator);
+        org1_id = r.id;
+    }
+    {
+        var c = try root.entql_org.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("name", "org2");
+        var r = try c.Save();
+        defer deinitEntity(infos, org_info, &r, allocator);
+        org2_id = r.id;
+    }
+    var p1_id: i64 = 0;
+    var p2_id: i64 = 0;
+    const proj_client = root.entql_project.withContext(allow_ctx);
+    {
+        var c = try proj_client.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("entql_org_id", org1_id);
+        _ = try c.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try c.setFieldValue("title", "p1");
+        var r = try c.Save();
+        defer deinitEntity(infos, proj_info, &r, allocator);
+        p1_id = r.id;
+    }
+    {
+        var c = try proj_client.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("entql_org_id", org2_id);
+        _ = try c.setFieldValue("tenant_id", @as(i64, 2));
+        _ = try c.setFieldValue("title", "p2");
+        var r = try c.Save();
+        defer deinitEntity(infos, proj_info, &r, allocator);
+        p2_id = r.id;
+    }
+    {
+        var c = try root.entql_task.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("entql_project_id", p1_id);
+        _ = try c.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try c.setFieldValue("label", "t1");
+        var r = try c.Save();
+        defer deinitEntity(infos, task_info, &r, allocator);
+    }
+    {
+        var c = try root.entql_task.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("entql_project_id", p2_id);
+        _ = try c.setFieldValue("tenant_id", @as(i64, 2));
+        _ = try c.setFieldValue("label", "t2");
+        var r = try c.Save();
+        defer deinitEntity(infos, task_info, &r, allocator);
+    }
+
+    // 1. Missing PrivacyContext fails closed on target policy across All, not_has, Count, Exist.
+    {
+        var q = root.entql_org.Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects)");
+        try std.testing.expectError(error.PrivacyDenied, q.All());
+    }
+    {
+        var q = root.entql_org.Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("not_has(projects)");
+        try std.testing.expectError(error.PrivacyDenied, q.All());
+    }
+    {
+        var q = root.entql_org.Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects)");
+        try std.testing.expectError(error.PrivacyDenied, q.Count());
+    }
+    {
+        var q = root.entql_org.Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects)");
+        try std.testing.expectError(error.PrivacyDenied, q.Exist());
+    }
+    // Explicit `.deny` policy (`OnQuery` on `SecretNote`) fails closed even with a context.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(notes)");
+        try std.testing.expectError(error.PrivacyDenied, q.All());
+    }
+    // Policy filter (`guest` role -> static `1 = 0`) hides all target rows without invalid-free.
+    {
+        var q = root.entql_org.withContext(.{ .role = "guest" }).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects)");
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 0), rows.items.len);
+    }
+
+    // 2. Attach tenant-1 interceptor for projects & tasks.
+    const TenantScope = struct {
+        fn run(_: ?*anyopaque, ctx: *intercept.QueryView) anyerror!void {
+            if (std.mem.eql(u8, ctx.table_name, "entql_project") or std.mem.eql(u8, ctx.table_name, "entql_task")) {
+                try ctx.whereEq("tenant_id", .{ .int = 1 });
+            }
+        }
+    };
+    try client_mod.UseInterceptor(infos, &root, .{ .intercept = TenantScope.run });
+
+    // `has(projects)` sees only tenant 1's projects -> Org1 only.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects)");
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("org1", rows.items[0].name);
+    }
+    // `not_has(projects)` treats tenant 2's project as invisible -> Org2 matches.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("not_has(projects)");
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("org2", rows.items[0].name);
+    }
+    // Caller-supplied `tenant_id = 2` cannot override interceptor's `tenant_id = 1`.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects, tenant_id = 2)");
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 0), rows.items.len);
+    }
+    // Count() enforces target scoping too.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects)");
+        try std.testing.expectEqual(@as(i64, 1), try q.Count());
+    }
+    // 2-hop nested `has(projects, has(tasks))`: lowers inner edge against Project
+    // (not Org) and scopes both Project and Task to tenant 1.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects, has(tasks))");
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("org1", rows.items[0].name);
+    }
+    // 2-hop with mismatched inner tenant returns 0 rows.
+    {
+        var q = root.entql_org.withContext(allow_ctx).Query();
+        defer q.deinit();
+        _ = try q.WhereEntQL("has(projects, has(tasks, tenant_id = 2))");
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 0), rows.items.len);
+    }
 }
