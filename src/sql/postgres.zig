@@ -4,6 +4,7 @@ const Value = @import("builder.zig").Value;
 const Dialect = @import("../base/dialect.zig").Dialect;
 const driver = @import("driver.zig");
 const cache_mod = @import("cache.zig");
+const sql_ident = @import("ident.zig");
 const zent_log = @import("../base/log.zig");
 
 const PreparedCache = cache_mod.PreparedCache;
@@ -251,11 +252,12 @@ pub const PostgresDriver = struct {
     /// Named prepared statements created by the cache survive `RESET ALL`.
     pub fn resetSession(self: *PostgresDriver) !void {
         try self.ensureAlive();
-        // Execute all four cleanup statements in one simple-query round trip
-        // (PQexec runs semicolon-separated commands sequentially and returns
-        // the first error or the final status).
+        // Execute all four cleanup statements in one simple-query round trip.
+        // Drop temp objects and reset GUCs (search_path, role, statement_timeout)
+        // BEFORE unlocking advisory locks, and schema-qualify `pg_catalog.` so a
+        // previous borrower cannot shadow `pg_advisory_unlock_all()` via pg_temp.
         try self.execSimple(
-            "SELECT pg_advisory_unlock_all(); DISCARD TEMP; RESET ALL; SET client_encoding TO 'UTF8'",
+            "DISCARD TEMP; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); SET client_encoding TO 'UTF8'",
         );
         self.current_statement_timeout_ms = null;
         self.session_dirty = false;
@@ -1208,6 +1210,7 @@ fn releaseStmt(ctx: *PostgresDriver, s: *PostgresDriver.PgStmt) void {
 }
 
 fn execSavepointStmt(d: *PostgresDriver, stmt: []const u8, name: []const u8) !void {
+    try sql_ident.validateIdent(name);
     const sql = try d.allocator.print("{s} \"{s}\"", .{ stmt, name });
     defer d.allocator.free(sql);
     _ = try d.exec(sql, &.{});

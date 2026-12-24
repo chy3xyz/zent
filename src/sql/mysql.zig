@@ -4,6 +4,7 @@ const Value = @import("builder.zig").Value;
 const Dialect = @import("../base/dialect.zig").Dialect;
 const driver = @import("driver.zig");
 const cache = @import("cache.zig");
+const sql_ident = @import("ident.zig");
 const zent_log = @import("../base/log.zig");
 
 /// The value `mysql_affected_rows` and `mysql_stmt_affected_rows` return when
@@ -1058,6 +1059,7 @@ pub const MySQLDriver = struct {
 };
 
 fn execSavepointStmt(d: *MySQLDriver, stmt: []const u8, name: []const u8) !void {
+    try sql_ident.validateIdent(name);
     const sql = try d.allocator.print("{s} `{s}`", .{ stmt, name });
     defer d.allocator.free(sql);
     _ = try d.exec(sql, &.{});

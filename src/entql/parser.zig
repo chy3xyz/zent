@@ -217,6 +217,11 @@ const Lexer = struct {
 // Parser
 // ------------------------------------------------------------------
 
+/// Maximum nesting depth for recursive EntQL constructs (`(...)`, `NOT ...`,
+/// `has(edge, ...)`). Bounds parser and `deinitPred` stack depth against
+/// untrusted user input passed through `WhereEntQL`.
+pub const max_depth: usize = 64;
+
 const ParseError = error{
     UnexpectedToken,
     ExpectedExpression,
@@ -231,12 +236,23 @@ const ParseError = error{
     UnknownToken,
     InvalidCharacter,
     Overflow,
+    MaxDepthExceeded,
 };
 
 const ParserContext = struct {
     lexer: Lexer,
     allocator: std.mem.Allocator,
     current: Token,
+    depth: usize = 0,
+
+    fn enterDepth(self: *ParserContext) ParseError!void {
+        if (self.depth >= max_depth) return ParseError.MaxDepthExceeded;
+        self.depth += 1;
+    }
+
+    fn leaveDepth(self: *ParserContext) void {
+        self.depth -= 1;
+    }
 
     fn init(allocator: std.mem.Allocator, input: []const u8) !ParserContext {
         var lex = Lexer.init(input);
@@ -369,6 +385,8 @@ fn parseNot(ctx: *ParserContext) ParseError!sql.Predicate {
     const tok = ctx.peek();
     switch (tok) {
         .kw_not => {
+            try ctx.enterDepth();
+            defer ctx.leaveDepth();
             _ = try ctx.next(); // consume NOT
             const inner = try parseNot(ctx);
             errdefer deinitPred(ctx.allocator, &inner);
@@ -384,6 +402,8 @@ fn parsePrimary(ctx: *ParserContext) ParseError!sql.Predicate {
     const tok = ctx.peek();
     switch (tok) {
         .lparen => {
+            try ctx.enterDepth();
+            defer ctx.leaveDepth();
             _ = try ctx.next(); // consume (
             const inner = try parseExpr(ctx);
             errdefer deinitPred(ctx.allocator, &inner);
@@ -423,6 +443,8 @@ fn parseHasEdge(ctx: *ParserContext, is_not: bool) ParseError!sql.Predicate {
     };
     if (ctx.peek() == .comma) {
         if (is_not) return ParseError.ExpectedRParen; // not_has takes no predicate
+        try ctx.enterDepth();
+        defer ctx.leaveDepth();
         _ = try ctx.next(); // consume ,
         const inner = try parseExpr(ctx);
         errdefer deinitPred(ctx.allocator, &inner);
@@ -1034,4 +1056,38 @@ test "EntQL: a rejected expression frees the tree it built" {
     // the path added with that check.
     try std.testing.expectError(error.UnexpectedToken, parse(allocator, "a IN (1, 2) zzz"));
     try std.testing.expectError(error.UnexpectedToken, parse(allocator, "name CONTAINS 'x' zzz"));
+}
+
+test "EntQL: excessive nesting depth fails with MaxDepthExceeded without leaking" {
+    const allocator = std.testing.allocator;
+
+    // 1. Nested parentheses beyond max_depth.
+    {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(allocator);
+        for (0..max_depth + 2) |_| try buf.append(allocator, '(');
+        try buf.appendSlice(allocator, "a = 1");
+        for (0..max_depth + 2) |_| try buf.append(allocator, ')');
+        try std.testing.expectError(error.MaxDepthExceeded, parse(allocator, buf.items));
+    }
+
+    // 2. Chained NOT beyond max_depth (frees partially-allocated nodes).
+    {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(allocator);
+        for (0..max_depth + 2) |_| try buf.appendSlice(allocator, "NOT ");
+        try buf.appendSlice(allocator, "a = 1");
+        try std.testing.expectError(error.MaxDepthExceeded, parse(allocator, buf.items));
+    }
+
+    // 3. Exactly at max_depth still succeeds cleanly.
+    {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(allocator);
+        for (0..max_depth) |_| try buf.append(allocator, '(');
+        try buf.appendSlice(allocator, "a = 1");
+        for (0..max_depth) |_| try buf.append(allocator, ')');
+        const pred = try parse(allocator, buf.items);
+        deinitPred(allocator, &pred);
+    }
 }

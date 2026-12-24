@@ -4,6 +4,7 @@ const Value = @import("builder.zig").Value;
 const Dialect = @import("../base/dialect.zig").Dialect;
 const driver = @import("driver.zig");
 const cache = @import("cache.zig");
+const sql_ident = @import("ident.zig");
 const zent_log = @import("../base/log.zig");
 
 pub const SQLiteDriver = struct {
@@ -846,6 +847,7 @@ fn sqliteErrnoToDriver(db: *c.sqlite3, fallback: driver.Error) driver.Error {
 }
 
 fn execSavepointStmt(d: *SQLiteDriver, stmt: []const u8, name: []const u8) !void {
+    try sql_ident.validateIdent(name);
     const sql = try d.allocator.print("{s} \"{s}\"", .{ stmt, name });
     defer d.allocator.free(sql);
     _ = try d.exec(sql, &.{});
@@ -1988,4 +1990,37 @@ test "SQLite: a referenced table cannot be dropped while its children point at i
     // Child first, and the parent goes.
     _ = try drv.exec("DROP TABLE fk_child", &.{});
     _ = try drv.exec("DROP TABLE fk_parent", &.{});
+}
+
+test "SQLite: savepoint rejects non-identifier names to prevent SQL injection" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE sp_guard (id INTEGER PRIMARY KEY)", &.{});
+    var tx = try drv.beginTx();
+    defer tx.deinit();
+
+    // Valid identifier works.
+    var sp = try drv.beginSavepoint("sp_ok_1");
+    try sp.commit();
+    sp.deinit();
+
+    // Malicious / non-identifier names are rejected before any SQL runs.
+    const bad_names = [_][]const u8{
+        "",
+        "1bad",
+        "sp\"; DROP TABLE sp_guard; --",
+        "sp name",
+        "sp`x",
+        "sp\x00x",
+    };
+    for (bad_names) |bad| {
+        try std.testing.expectError(error.InvalidIdentifier, drv.beginSavepoint(bad));
+        try std.testing.expectError(error.DriverFailed, tx.savepoint(bad));
+    }
+
+    try tx.commit();
+    // Table is untouched.
+    _ = try drv.exec("INSERT INTO sp_guard (id) VALUES (1)", &.{});
 }

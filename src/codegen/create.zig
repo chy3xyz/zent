@@ -1501,14 +1501,45 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                     }
                     if (rows.nextError()) |e| return e;
                     if (self.logger.onExec) |log| {
-                        log(.{
-                            .sql = full_sql,
-                            .args = query.args,
-                            .duration_us = nowUs() - start,
-                            .rows_affected = chunk_ids,
-                            .rows_affected_known = true,
-                            .table_name = info.table_name,
-                        });
+                        const has_sensitive = comptime blk: {
+                            for (info.fields) |f| {
+                                if (f.sensitive) break :blk true;
+                            }
+                            break :blk false;
+                        };
+                        if (has_sensitive) {
+                            const log_args = try self.allocator.alloc(sql.Value, query.args.len);
+                            defer self.allocator.free(log_args);
+                            @memcpy(log_args, query.args);
+                            for (first_row.items, 0..) |fv, ci| {
+                                inline for (info.fields) |f| {
+                                    if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
+                                        var ri: usize = 0;
+                                        while (ri < rows_in_chunk) : (ri += 1) {
+                                            const idx = ri * cols_per_row + ci;
+                                            if (idx < log_args.len) log_args[idx] = .{ .string = "***" };
+                                        }
+                                    }
+                                }
+                            }
+                            log(.{
+                                .sql = full_sql,
+                                .args = log_args,
+                                .duration_us = nowUs() - start,
+                                .rows_affected = chunk_ids,
+                                .rows_affected_known = true,
+                                .table_name = info.table_name,
+                            });
+                        } else {
+                            log(.{
+                                .sql = full_sql,
+                                .args = query.args,
+                                .duration_us = nowUs() - start,
+                                .rows_affected = chunk_ids,
+                                .rows_affected_known = true,
+                                .table_name = info.table_name,
+                            });
+                        }
                     }
                 } else {
                     // MySQL has no RETURNING, and one statement cannot answer a
@@ -1539,14 +1570,41 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         const start = nowUs();
                         const res = try self.driver.execCtx(&self.execution_context, full_sql, query.args);
                         if (self.logger.onExec) |log| {
-                            log(.{
-                                .sql = full_sql,
-                                .args = query.args,
-                                .duration_us = nowUs() - start,
-                                .rows_affected = res.rows_affected,
-                                .rows_affected_known = res.rows_affected_known,
-                                .table_name = info.table_name,
-                            });
+                            const has_sensitive = comptime blk: {
+                                for (info.fields) |f| {
+                                    if (f.sensitive) break :blk true;
+                                }
+                                break :blk false;
+                            };
+                            if (has_sensitive) {
+                                const log_args = try self.allocator.alloc(sql.Value, query.args.len);
+                                defer self.allocator.free(log_args);
+                                @memcpy(log_args, query.args);
+                                for (first_row.items, 0..) |fv, ci| {
+                                    inline for (info.fields) |f| {
+                                        if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
+                                            if (ci < log_args.len) log_args[ci] = .{ .string = "***" };
+                                        }
+                                    }
+                                }
+                                log(.{
+                                    .sql = full_sql,
+                                    .args = log_args,
+                                    .duration_us = nowUs() - start,
+                                    .rows_affected = res.rows_affected,
+                                    .rows_affected_known = res.rows_affected_known,
+                                    .table_name = info.table_name,
+                                });
+                            } else {
+                                log(.{
+                                    .sql = full_sql,
+                                    .args = query.args,
+                                    .duration_us = nowUs() - start,
+                                    .rows_affected = res.rows_affected,
+                                    .rows_affected_known = res.rows_affected_known,
+                                    .table_name = info.table_name,
+                                });
+                            }
                         }
                         try ids.append(res.last_insert_id orelse return error.MissingLastInsertId);
                     }
@@ -2751,4 +2809,62 @@ test "the bulk-insert chunk cap is SQLite's 999, not the PostgreSQL/MySQL 65535"
     try std.testing.expectEqual(@as(usize, 999), maxBindParams(Dialect{ .name = "cockroach" }));
     // The spelling mistake itself, pinned so it cannot come back as a literal.
     try std.testing.expectEqual(@as(usize, 999), maxBindParams(Dialect{ .name = "sqlite" }));
+}
+
+test "BulkInsertBuilder masks sensitive fields in logger.onExec args" {
+    const schema = @import("../core/schema.zig").Schema;
+    const field = @import("../core/field.zig");
+    const fromSchema = @import("graph.zig").fromSchema;
+    const EntityGen = @import("entity.zig").Entity;
+    const SecretAccount = schema("SecretAccount", .{
+        .fields = &.{
+            field.String("username"),
+            field.String("api_key").Sensitive(),
+        },
+    });
+    const info = comptime fromSchema(SecretAccount);
+    const infos = &[_]TypeInfo{info};
+    const AccountEntity = comptime EntityGen(infos, info);
+
+    var drv = try @import("../sql/sqlite.zig").SQLiteDriver.open(std.testing.allocator, ":memory:");
+    defer drv.close();
+    _ = try drv.exec("CREATE TABLE \"secret_account\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"username\" TEXT NOT NULL, \"api_key\" TEXT NOT NULL)", &.{});
+
+    const Seen = struct {
+        var saw_secret: bool = false;
+        var mask_count: usize = 0;
+        var call_count: usize = 0;
+        fn onExec(ctx: LogContext) void {
+            call_count += 1;
+            if (ctx.args) |log_args| {
+                for (log_args) |a| {
+                    if (a == .string) {
+                        if (std.mem.indexOf(u8, a.string, "sk-live-") != null) saw_secret = true;
+                        if (std.mem.eql(u8, a.string, "***")) mask_count += 1;
+                    }
+                }
+            }
+        }
+    };
+    Seen.saw_secret = false;
+    Seen.mask_count = 0;
+    Seen.call_count = 0;
+
+    var bulk = try BulkInsertBuilder(infos, info, AccountEntity).init(std.testing.allocator, drv.asDriver(), &.{}, null);
+    defer bulk.deinit();
+    bulk.logger = .{ .onExec = Seen.onExec };
+
+    _ = try bulk.setFieldValue("username", "alice");
+    _ = try bulk.setFieldValue("api_key", "sk-live-secret-1");
+    _ = try bulk.Next();
+    _ = try bulk.setFieldValue("username", "bob");
+    _ = try bulk.setFieldValue("api_key", "sk-live-secret-2");
+
+    var ids = try bulk.Save();
+    defer ids.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), ids.items.len);
+    try std.testing.expectEqual(@as(usize, 1), Seen.call_count);
+    try std.testing.expect(!Seen.saw_secret);
+    try std.testing.expectEqual(@as(usize, 2), Seen.mask_count);
 }
