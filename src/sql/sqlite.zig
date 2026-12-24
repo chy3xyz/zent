@@ -185,21 +185,43 @@ pub const SQLiteDriver = struct {
     /// Drop session leftovers so a pooled connection can be reused safely.
     ///
     /// Temp tables/views and attached databases belong to the previous
-    /// borrower. Prepared statements on the main schema stay cached: the
-    /// drops run through `sqlite3_exec` so `isDDL` does not evict the cache.
-    /// Foreign-key enforcement and the busy timeout are restored to the
-    /// values this handle was opened with.
+    /// borrower. Prepared statements on the main schema stay cached: all
+    /// inspection and cleanup run directly through `sqlite3_prepare_v2` /
+    /// `sqlite3_exec` under a single mutex acquisition, avoiding `SQLiteRows`
+    /// heap allocations and keeping internal maintenance queries out of the
+    /// user statement cache. Foreign-key enforcement and the busy timeout are
+    /// restored to the values this handle was opened with.
     pub fn resetSession(self: *SQLiteDriver) !void {
-        try self.dropTempObjects();
-        try self.detachExtraDatabases();
         self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.dropTempObjectsLocked();
+        try self.detachExtraDatabasesLocked();
         _ = c.sqlite3_busy_timeout(self.db, self.default_busy_timeout);
-        self.mutex.unlock();
-        if (self.enforce_foreign_keys) try self.enforceForeignKeys();
+        if (self.enforce_foreign_keys) try self.enforceForeignKeysLocked();
         self.session_dirty = false;
     }
 
-    fn dropTempObjects(self: *SQLiteDriver) !void {
+    fn enforceForeignKeysLocked(self: *SQLiteDriver) !void {
+        var errmsg: [*c]u8 = null;
+        const exec_rc = c.sqlite3_exec(self.db, "PRAGMA foreign_keys = ON", null, null, &errmsg);
+        if (errmsg) |msg| c.sqlite3_free(msg);
+        if (exec_rc != c.SQLITE_OK) {
+            logSqliteError(self.db, "enforce foreign_keys");
+            return error.SqliteExecFailed;
+        }
+        const read_sql = "PRAGMA foreign_keys";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, read_sql.ptr, @intCast(read_sql.len), @ptrCast(&stmt), null) != c.SQLITE_OK or stmt == null) {
+            logSqliteError(self.db, "read foreign_keys");
+            return error.SqlitePrepareFailed;
+        }
+        defer _ = c.sqlite3_finalize(stmt);
+        const step_rc = c.sqlite3_step(stmt);
+        if (step_rc != c.SQLITE_ROW) return error.SqliteForeignKeysUnknown;
+        if (c.sqlite3_column_int64(stmt, 0) == 0) return error.SqliteForeignKeysNotEnabled;
+    }
+
+    fn dropTempObjectsLocked(self: *SQLiteDriver) !void {
         const Pair = struct { kind: []u8, name: []u8 };
         var items: std.ArrayListUnmanaged(Pair) = .empty;
         defer {
@@ -210,58 +232,86 @@ pub const SQLiteDriver = struct {
             items.deinit(self.allocator);
         }
 
-        var rows = try self.query(
-            "SELECT type, name FROM sqlite_temp_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
-            &.{},
-        );
-        defer rows.deinit();
-        while (rows.next()) |row| {
-            const kind = row.getText(0) orelse continue;
-            const name = row.getText(1) orelse continue;
-            const kind_copy = try self.allocator.dupe(u8, kind);
-            {
-                errdefer self.allocator.free(kind_copy);
-                const name_copy = try self.allocator.dupe(u8, name);
+        const q = "SELECT type, name FROM sqlite_temp_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, q.ptr, @intCast(q.len), @ptrCast(&stmt), null) != c.SQLITE_OK or stmt == null) {
+            logSqliteError(self.db, "prepare drop temp objects");
+            return error.SqlitePrepareFailed;
+        }
+        {
+            defer _ = c.sqlite3_finalize(stmt);
+            while (true) {
+                const rc = c.sqlite3_step(stmt);
+                if (rc == c.SQLITE_DONE) break;
+                if (rc != c.SQLITE_ROW) {
+                    logSqliteError(self.db, "step drop temp objects");
+                    return error.SqliteStepFailed;
+                }
+                const kind_ptr = c.sqlite3_column_text(stmt, 0) orelse continue;
+                const name_ptr = c.sqlite3_column_text(stmt, 1) orelse continue;
+                const kind_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                const name_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const kind_copy = try self.allocator.dupe(u8, kind_ptr[0..kind_len]);
                 {
-                    errdefer self.allocator.free(name_copy);
-                    try items.append(self.allocator, .{ .kind = kind_copy, .name = name_copy });
+                    errdefer self.allocator.free(kind_copy);
+                    const name_copy = try self.allocator.dupe(u8, name_ptr[0..name_len]);
+                    {
+                        errdefer self.allocator.free(name_copy);
+                        try items.append(self.allocator, .{ .kind = kind_copy, .name = name_copy });
+                    }
                 }
             }
         }
-        if (rows.nextError()) |err| return err;
 
         for (items.items) |p| {
             const verb: []const u8 = if (std.mem.eql(u8, p.kind, "view")) "DROP VIEW IF EXISTS " else "DROP TABLE IF EXISTS ";
-            try self.execBareQuoted(verb, p.name);
+            try self.execBareQuotedLocked(verb, p.name);
         }
     }
 
-    fn detachExtraDatabases(self: *SQLiteDriver) !void {
+    fn detachExtraDatabasesLocked(self: *SQLiteDriver) !void {
         var names: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
             for (names.items) |n| self.allocator.free(n);
             names.deinit(self.allocator);
         }
-        var rows = try self.query("PRAGMA database_list", &.{});
-        defer rows.deinit();
-        while (rows.next()) |row| {
-            const name = row.getText(1) orelse continue;
-            if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "temp")) continue;
-            const copy = try self.allocator.dupe(u8, name);
-            {
-                errdefer self.allocator.free(copy);
-                try names.append(self.allocator, copy);
+
+        const q = "PRAGMA database_list";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, q.ptr, @intCast(q.len), @ptrCast(&stmt), null) != c.SQLITE_OK or stmt == null) {
+            logSqliteError(self.db, "prepare database_list");
+            return error.SqlitePrepareFailed;
+        }
+        {
+            defer _ = c.sqlite3_finalize(stmt);
+            while (true) {
+                const rc = c.sqlite3_step(stmt);
+                if (rc == c.SQLITE_DONE) break;
+                if (rc != c.SQLITE_ROW) {
+                    logSqliteError(self.db, "step database_list");
+                    return error.SqliteStepFailed;
+                }
+                const name_ptr = c.sqlite3_column_text(stmt, 1) orelse continue;
+                const name_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+                const name = name_ptr[0..name_len];
+                if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "temp")) continue;
+                const copy = try self.allocator.dupe(u8, name);
+                {
+                    errdefer self.allocator.free(copy);
+                    try names.append(self.allocator, copy);
+                }
             }
         }
-        if (rows.nextError()) |err| return err;
+
         for (names.items) |name| {
-            try self.execBareQuoted("DETACH DATABASE ", name);
+            try self.execBareQuotedLocked("DETACH DATABASE ", name);
         }
     }
 
-    /// Run `prefix` + quoted identifier through `sqlite3_exec`, bypassing the
-    /// statement cache and the DDL eviction `exec` would trigger.
-    fn execBareQuoted(self: *SQLiteDriver, prefix: []const u8, ident: []const u8) !void {
+    /// Run `prefix` + quoted identifier through `sqlite3_exec` while the caller
+    /// already holds `self.mutex`, bypassing the statement cache and DDL
+    /// eviction.
+    fn execBareQuotedLocked(self: *SQLiteDriver, prefix: []const u8, ident: []const u8) !void {
         var sql: std.ArrayListUnmanaged(u8) = .empty;
         defer sql.deinit(self.allocator);
         try sql.appendSlice(self.allocator, prefix);
@@ -274,8 +324,6 @@ pub const SQLiteDriver = struct {
         const sql_z = try self.allocator.dupeSentinel(u8, sql.items, 0);
         defer self.allocator.free(sql_z);
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
         var errmsg: [*c]u8 = null;
         const rc = c.sqlite3_exec(self.db, sql_z.ptr, null, null, &errmsg);
         if (errmsg) |msg| c.sqlite3_free(msg);
@@ -1309,7 +1357,7 @@ test "SQLite: a failed bind returns the taken cache slot instead of stranding it
     // Cache the statement through the exec path (`getOrPrepare` inserts it).
     _ = try drv.exec("SELECT ? UNION SELECT ?", &.{ .{ .int = 1 }, .{ .int = 2 } });
     try std.testing.expectEqual(@as(usize, 1), drv.cache.?.len);
-    const cached_handle = drv.cache.?.entries[0].stmt;
+    const cached_handle = drv.cache.?.stmts[0];
 
     // A bind failure on the cached SQL: the take already happened.
     try std.testing.expectError(
@@ -1319,10 +1367,10 @@ test "SQLite: a failed bind returns the taken cache slot instead of stranding it
 
     // The slot is back: same length, no entry taken, handle not finalized.
     try std.testing.expectEqual(@as(usize, 1), drv.cache.?.len);
-    for (drv.cache.?.entries[0..drv.cache.?.len]) |e| {
-        try std.testing.expect(!e.taken);
+    for (drv.cache.?.taken[0..drv.cache.?.len]) |t| {
+        try std.testing.expect(!t);
     }
-    try std.testing.expect(drv.cache.?.entries[0].stmt == cached_handle);
+    try std.testing.expect(drv.cache.?.stmts[0] == cached_handle);
 
     // The next query for the same SQL is a hit again — it takes this very
     // entry, answers from it, and gives the slot back through Rows.deinit.
@@ -1336,10 +1384,10 @@ test "SQLite: a failed bind returns the taken cache slot instead of stranding it
     }
     // deinit returned the slot: same length, nothing taken, same handle.
     try std.testing.expectEqual(@as(usize, 1), drv.cache.?.len);
-    for (drv.cache.?.entries[0..drv.cache.?.len]) |e| {
-        try std.testing.expect(!e.taken);
+    for (drv.cache.?.taken[0..drv.cache.?.len]) |t| {
+        try std.testing.expect(!t);
     }
-    try std.testing.expect(drv.cache.?.entries[0].stmt == cached_handle);
+    try std.testing.expect(drv.cache.?.stmts[0] == cached_handle);
 }
 
 test "SQLite: query() alone warms the prepare cache" {

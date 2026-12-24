@@ -179,7 +179,9 @@ const ConcurrentStats = struct {
     }
 
     fn p99WaitMs(self: *const @This()) u32 {
-        const n = @min(self.sample_i.load(.monotonic), self.sample.len);
+        // Explicit `usize` avoids Zig 0.17 narrowing `@min(usize, 256)` to a
+        // 9-bit integer where `n * 99` overflows (256 * 99 = 25344 > 511).
+        const n: usize = @min(self.sample_i.load(.monotonic), self.sample.len);
         if (n == 0) return 0;
         var tmp: [256]u32 = undefined;
         @memcpy(tmp[0..n], self.sample[0..n]);

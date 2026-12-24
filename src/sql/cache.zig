@@ -112,20 +112,20 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             released_uncached: usize = 0,
         };
 
-        const Entry = struct {
-            sql_len: usize,
-            /// Wyhash of the stored SQL — compared before the byte scan so
-            /// cold-tail hits skip `eql` on near-identical ORM prefixes.
-            sql_hash: u64,
-            sql_buf: [max_sql_len]u8,
-            stmt: Handle,
-            /// True while a query() Rows iterator owns the statement. Taken
-            /// entries keep their slot (and SQL key) reserved: they are
-            /// invisible to lookups and never chosen for eviction.
-            taken: bool,
-        };
-
-        entries: [capacity]Entry = undefined,
+        // Structure-of-Arrays (SoA) storage: keeping `sql_hashes`, `sql_lens`,
+        // and `taken` in compact parallel arrays lets `findEntry` scan all
+        // slots within a handful of contiguous cache lines instead of striding
+        // across `max_sql_len`-byte SQL buffers (~2 KiB apart).
+        /// Wyhash of each slot's SQL — checked before length and bytes so
+        /// cold-tail hits skip `eql` on near-identical ORM prefixes.
+        sql_hashes: [capacity]u64 = undefined,
+        sql_lens: [capacity]usize = undefined,
+        /// True while a query() Rows iterator owns the statement. Taken
+        /// entries keep their slot (and SQL key) reserved: they are invisible
+        /// to lookups and never chosen for eviction.
+        taken: [capacity]bool = undefined,
+        stmts: [capacity]Handle = undefined,
+        sql_bufs: [capacity][max_sql_len]u8 = undefined,
         len: usize = 0,
         /// LRU order: index 0 is MRU, index len-1 is LRU.
         order: [capacity]usize = undefined,
@@ -148,8 +148,10 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             return std.hash.Wyhash.hash(0, sql);
         }
 
-        inline fn sqlEql(e: *const Entry, sql: []const u8, hash: u64) bool {
-            return e.sql_hash == hash and e.sql_len == sql.len and std.mem.eql(u8, e.sql_buf[0..e.sql_len], sql);
+        inline fn sqlEqlAt(self: *const Self, idx: usize, sql: []const u8, hash: u64) bool {
+            return self.sql_hashes[idx] == hash and
+                self.sql_lens[idx] == sql.len and
+                std.mem.eql(u8, self.sql_bufs[idx][0..self.sql_lens[idx]], sql);
         }
 
         inline fn cacheable(sql: []const u8) bool {
@@ -157,27 +159,27 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         }
 
         fn writeEntry(self: *Self, idx: usize, sql: []const u8, stmt: Handle) void {
-            self.entries[idx].sql_len = sql.len;
-            self.entries[idx].sql_hash = sqlHash(sql);
-            @memcpy(self.entries[idx].sql_buf[0..sql.len], sql);
-            self.entries[idx].stmt = stmt;
-            self.entries[idx].taken = false;
+            self.sql_lens[idx] = sql.len;
+            self.sql_hashes[idx] = sqlHash(sql);
+            @memcpy(self.sql_bufs[idx][0..sql.len], sql);
+            self.stmts[idx] = stmt;
+            self.taken[idx] = false;
         }
 
         /// Find a non-taken entry whose SQL byte-matches `sql`.
         fn findEntry(self: *Self, sql: []const u8) ?usize {
-            // Linear scan (small capacity; fine for ≤ ~64 entries). Hash +
-            // length short-circuit almost all byte compares — ORM SQL shares
-            // long common prefixes, so length alone is a weak filter.
+            // Linear scan over contiguous SoA metadata arrays (all 16 hashes
+            // fit in 2 cache lines). Hash + length short-circuit almost all
+            // byte compares — ORM SQL shares long common prefixes.
             const hash = sqlHash(sql);
-            for (self.entries[0..self.len], 0..) |*e, i| {
-                if (e.taken) {
+            for (0..self.len) |i| {
+                if (self.taken[i]) {
                     // Checked-out entries are rare: at most one per in-flight
                     // Rows iterator.
                     @branchHint(.cold);
                     continue;
                 }
-                if (sqlEql(e, sql, hash)) return i;
+                if (self.sqlEqlAt(i, sql, hash)) return i;
             }
             return null;
         }
@@ -187,8 +189,8 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         /// one), so its second scan costs nothing on the hit path.
         fn hasTakenEntry(self: *Self, sql: []const u8) bool {
             const hash = sqlHash(sql);
-            for (self.entries[0..self.len]) |*e| {
-                if (e.taken and sqlEql(e, sql, hash)) return true;
+            for (0..self.len) |i| {
+                if (self.taken[i] and self.sqlEqlAt(i, sql, hash)) return true;
             }
             return false;
         }
@@ -225,8 +227,8 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             while (p > 0) {
                 p -= 1;
                 const idx = self.order[p];
-                if (self.entries[idx].taken) continue;
-                deinitFn(deinitCtx, self.entries[idx].stmt);
+                if (self.taken[idx]) continue;
+                deinitFn(deinitCtx, self.stmts[idx]);
                 self.writeEntry(idx, sql, stmt);
                 self.moveToFront(idx);
                 self.counts.evictions += 1;
@@ -255,7 +257,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                 @branchHint(.likely);
                 self.counts.hits += 1;
                 self.moveToFront(i);
-                return .{ .stmt = self.entries[i].stmt, .cached = true };
+                return .{ .stmt = self.stmts[i], .cached = true };
             } else {
                 @branchHint(.cold);
                 self.countMiss(sql);
@@ -292,8 +294,8 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             if (self.findEntry(sql)) |i| {
                 @branchHint(.likely);
                 self.counts.hits += 1;
-                self.entries[i].taken = true;
-                return .{ .stmt = self.entries[i].stmt, .slot = i };
+                self.taken[i] = true;
+                return .{ .stmt = self.stmts[i], .slot = i };
             } else {
                 @branchHint(.cold);
                 self.countMiss(sql);
@@ -304,7 +306,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                     return .{ .stmt = stmt, .slot = null };
                 }
                 if (self.insert(sql, stmt, deinitCtx, deinitFn)) |idx| {
-                    self.entries[idx].taken = true;
+                    self.taken[idx] = true;
                     return .{ .stmt = stmt, .slot = idx };
                 }
                 return .{ .stmt = stmt, .slot = null };
@@ -317,8 +319,8 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         /// cache while the statement was checked out); in that case the
         /// statement is released via `deinitFn` instead of being re-cached.
         pub fn returnStmt(self: *Self, slot: usize, stmt: Handle, deinitCtx: anytype, deinitFn: anytype) void {
-            if (slot < self.len and self.entries[slot].taken and self.entries[slot].stmt == stmt) {
-                self.entries[slot].taken = false;
+            if (slot < self.len and self.taken[slot] and self.stmts[slot] == stmt) {
+                self.taken[slot] = false;
                 self.moveToFront(slot);
                 self.counts.returned += 1;
             } else {
@@ -351,9 +353,9 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         /// iterator), but their slots are dropped — a later `returnStmt` sees
         /// the stale slot and releases the handle instead of re-caching it.
         pub fn evictAll(self: *Self, deinitCtx: anytype, deinitFn: anytype) void {
-            for (self.entries[0..self.len]) |*e| {
-                if (!e.taken) {
-                    deinitFn(deinitCtx, e.stmt);
+            for (0..self.len) |i| {
+                if (!self.taken[i]) {
+                    deinitFn(deinitCtx, self.stmts[i]);
                     self.counts.invalidations += 1;
                 }
             }
@@ -543,7 +545,7 @@ test "PreparedCache: takeOrPrepare miss inserts so a later take hits" {
     const t1 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
     try std.testing.expect(t1.slot != null);
     try std.testing.expectEqual(@as(usize, 1), cch.len);
-    try std.testing.expect(cch.entries[t1.slot.?].taken);
+    try std.testing.expect(cch.taken[t1.slot.?]);
     try std.testing.expectEqual(@as(usize, 1), ctx.prepare_count);
     var st = cch.stats();
     try std.testing.expectEqual(@as(usize, 1), st.misses);
@@ -551,7 +553,7 @@ test "PreparedCache: takeOrPrepare miss inserts so a later take hits" {
     try std.testing.expectEqual(@as(usize, 0), st.hits);
 
     cch.returnStmt(t1.slot.?, t1.stmt, &ctx, testDeinitCount);
-    try std.testing.expect(!cch.entries[t1.slot.?].taken);
+    try std.testing.expect(!cch.taken[t1.slot.?]);
     try std.testing.expectEqual(@as(usize, 1), cch.stats().returned);
 
     const t2 = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
@@ -609,7 +611,7 @@ test "PreparedCache: releaseTaken puts a taken slot back on a failure path" {
     // Nothing was burned: same length, nothing finalized, nothing taken.
     try std.testing.expectEqual(@as(usize, 1), cch.len);
     try std.testing.expectEqual(@as(usize, 0), ctx.evict_count);
-    for (cch.entries[0..cch.len]) |e| try std.testing.expect(!e.taken);
+    for (cch.taken[0..cch.len]) |t_flag| try std.testing.expect(!t_flag);
 
     // The same SQL is a hit again — the failed consumer prepared nothing.
     const again = try cch.takeOrPrepare("SELECT 1", &ctx, testPrepare, &ctx, testDeinitCount);
@@ -1319,12 +1321,11 @@ fn expectCacheStressInvariants(state: *CacheStressState) !void {
     }
     for (seen[0..cch.len]) |s| try testing.expect(s);
     for (0..cch.len) |i| {
-        const e = &cch.entries[i];
-        try testing.expect(!e.taken);
-        const raw = c.sqlite3_sql(e.stmt);
+        try testing.expect(!cch.taken[i]);
+        const raw = c.sqlite3_sql(cch.stmts[i]);
         try testing.expect(raw != null);
-        try testing.expect(std.mem.eql(u8, e.sql_buf[0..e.sql_len], std.mem.span(raw)));
-        for (0..i) |j| try testing.expect(cch.entries[j].stmt != e.stmt);
+        try testing.expect(std.mem.eql(u8, cch.sql_bufs[i][0..cch.sql_lens[i]], std.mem.span(raw)));
+        for (0..i) |j| try testing.expect(cch.stmts[j] != cch.stmts[i]);
     }
 }
 

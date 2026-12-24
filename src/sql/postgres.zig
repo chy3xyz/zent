@@ -1760,7 +1760,7 @@ test "Postgres query-path shape: getOrPrepare hits share one entry and nothing i
     try std.testing.expectEqual(p1.stmt, p2.stmt);
     try std.testing.expectEqual(@as(usize, 1), prepare_count);
     try std.testing.expectEqual(@as(usize, 1), cch.len);
-    for (cch.entries[0..cch.len]) |e| try std.testing.expect(!e.taken);
+    for (cch.taken[0..cch.len]) |t| try std.testing.expect(!t);
 }
 
 test "PostgresDriver cache different SQL different entries" {
