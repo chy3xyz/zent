@@ -111,10 +111,11 @@ pub fn forTable(
     try appendTargetScopePreds(info, &preds, allocator, privacy_ctx, interceptors, opts.with_trashed, opts.op);
 
     if (opts.arg_index == 0) return error.InvalidArgIndex;
-    // Force `?` when asked: the fragment then cannot collide with any numbered
-    // placeholder, and renumbering is the caller's explicit responsibility.
-    const render_dialect: Dialect = if (opts.marker == .question)
-        .{ .name = "sqlite3" }
+    // Force `?` when asked: PostgreSQL uses `$N` so switch to SQLite's `?`
+    // while keeping standard double-quote identifier quoting; MySQL already
+    // uses `?` and must keep its own dialect for backticks and escaping.
+    const render_dialect: Dialect = if (opts.marker == .question and dialect.kind() == .postgres)
+        Dialect.sqlite
     else
         dialect;
     var b = try sql.Builder.initCapacity(allocator, 256, 8, render_dialect);
@@ -209,10 +210,165 @@ pub fn writeClause(fragment: sql.OwnedQuery, writer: anytype, has_where: bool) !
 /// When the table contributes no scope at all the head is returned unchanged,
 /// so this is safe to call unconditionally — forgetting to append the scope is
 /// the failure mode this API exists to remove.
+fn isSqlWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn matchDollarQuoteTag(sql_str: []const u8, start: usize) ?usize {
+    if (start >= sql_str.len or sql_str[start] != '$') return null;
+    if (start + 1 < sql_str.len and sql_str[start + 1] == '$') return start + 2;
+    if (start + 1 >= sql_str.len) return null;
+    const first = sql_str[start + 1];
+    if (!(std.ascii.isAlphabetic(first) or first == '_')) return null;
+    var j = start + 2;
+    while (j < sql_str.len and (std.ascii.isAlphanumeric(sql_str[j]) or sql_str[j] == '_')) : (j += 1) {}
+    if (j < sql_str.len and sql_str[j] == '$') return j + 1;
+    return null;
+}
+
+const WhereScan = struct {
+    /// Byte offset right after the top-level `WHERE` keyword (including spaces).
+    body_start: ?usize = null,
+    /// Byte offset where the `WHERE` predicate ends (before GROUP/ORDER/LIMIT/etc. or EOF).
+    body_end: usize = 0,
+    /// True if a top-level `OR` appears inside `[body_start..body_end]`.
+    has_top_level_or: bool = false,
+    /// True if the input ends inside an unterminated `--` line comment.
+    ends_in_line_comment: bool = false,
+};
+
+fn scanWhereForClause(head: []const u8) WhereScan {
+    var out = WhereScan{ .body_end = head.len };
+    var depth: usize = 0;
+    var i: usize = 0;
+    var in_where = false;
+
+    while (i < head.len) {
+        const ch = head[i];
+        // Quoted strings / identifiers (`'...'`, `"..."`, `` `...` ``)
+        if (ch == '\'' or ch == '"' or ch == '`') {
+            const quote = ch;
+            i += 1;
+            while (i < head.len) {
+                const c = head[i];
+                i += 1;
+                if (c == quote) {
+                    if (i < head.len and head[i] == quote) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Line comment (`-- ...`)
+        if (ch == '-' and i + 1 < head.len and head[i + 1] == '-') {
+            i += 2;
+            while (i < head.len and head[i] != '\n') : (i += 1) {}
+            if (i >= head.len) {
+                out.ends_in_line_comment = true;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (`/* ... */`)
+        if (ch == '/' and i + 1 < head.len and head[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < head.len) : (i += 1) {
+                if (head[i] == '*' and head[i + 1] == '/') {
+                    i += 2;
+                    break;
+                }
+            } else {
+                i = head.len;
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted string (`$$...$$` / `$tag$...$tag$`)
+        if (ch == '$' and (i == 0 or !isSqlWordChar(head[i - 1]))) {
+            if (matchDollarQuoteTag(head, i)) |tag_end| {
+                const tag = head[i..tag_end];
+                if (std.mem.indexOfPos(u8, head, tag_end, tag)) |close_pos| {
+                    i = close_pos + tag.len;
+                } else {
+                    i = head.len;
+                }
+                continue;
+            }
+        }
+        if (ch == '(') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (ch == ')') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and isSqlWordChar(ch)) {
+            const start = i;
+            while (i < head.len and isSqlWordChar(head[i])) : (i += 1) {}
+            const word = head[start..i];
+            if (std.ascii.eqlIgnoreCase(word, "WHERE")) {
+                var ws = i;
+                while (ws < head.len and (head[ws] == ' ' or head[ws] == '\t' or head[ws] == '\r' or head[ws] == '\n')) : (ws += 1) {}
+                out.body_start = ws;
+                out.body_end = head.len;
+                out.has_top_level_or = false;
+                in_where = true;
+            } else if (in_where) {
+                if (std.ascii.eqlIgnoreCase(word, "OR")) {
+                    out.has_top_level_or = true;
+                } else if (std.ascii.eqlIgnoreCase(word, "GROUP") or
+                    std.ascii.eqlIgnoreCase(word, "ORDER") or
+                    std.ascii.eqlIgnoreCase(word, "HAVING") or
+                    std.ascii.eqlIgnoreCase(word, "LIMIT") or
+                    std.ascii.eqlIgnoreCase(word, "OFFSET") or
+                    std.ascii.eqlIgnoreCase(word, "UNION") or
+                    std.ascii.eqlIgnoreCase(word, "INTERSECT") or
+                    std.ascii.eqlIgnoreCase(word, "EXCEPT") or
+                    std.ascii.eqlIgnoreCase(word, "FOR") or
+                    std.ascii.eqlIgnoreCase(word, "FETCH"))
+                {
+                    out.body_end = start;
+                    in_where = false;
+                }
+            }
+            continue;
+        }
+        if (depth == 0 and in_where and ch == ';') {
+            out.body_end = i;
+            in_where = false;
+        }
+        i += 1;
+    }
+    return out;
+}
+
 pub fn withClause(fragment: sql.OwnedQuery, allocator: std.mem.Allocator, head: []const u8, has_where: bool) ![]u8 {
     if (fragment.sql.len == 0) return allocator.dupe(u8, head);
-    return allocator.print("{s}{s}{s}", .{
+    const scan = scanWhereForClause(head);
+    const nl: []const u8 = if (scan.ends_in_line_comment) "\n" else "";
+    if (has_where) {
+        if (scan.body_start) |body_start| {
+            if (scan.has_top_level_or and body_start < scan.body_end) {
+                const prefix = head[0..body_start];
+                const raw_body = std.mem.trimEnd(u8, head[body_start..scan.body_end], " \t\r\n");
+                const suffix = head[scan.body_end..];
+                const body_nl: []const u8 = if (scanWhereForClause(raw_body).ends_in_line_comment) "\n" else "";
+                if (suffix.len == 0) {
+                    return allocator.print("{s}({s}{s}) AND {s}", .{ prefix, raw_body, body_nl, fragment.sql });
+                }
+                return allocator.print("{s}({s}{s}) AND {s} {s}", .{ prefix, raw_body, body_nl, fragment.sql, suffix });
+            }
+        }
+    }
+    return allocator.print("{s}{s}{s}{s}", .{
         head,
+        nl,
         if (has_where) " AND " else " WHERE ",
         fragment.sql,
     });
@@ -668,4 +824,47 @@ test "scope.appendToUpdate qualifies soft-delete onto an UpdateBuilder" {
     var owned = try builder.takeQuery();
     defer owned.deinit();
     try testing.expect(std.mem.indexOf(u8, owned.sql, "\"c\".\"deleted_at\" IS NULL") != null);
+}
+
+test "Pass 25 scope: withClause wraps top-level OR, survives line comments, and preserves MySQL backticks under .question" {
+    const Order = schema("ScopeP25Order", .{
+        .fields = &.{field.Int("app_id")},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+
+    // 1. `.marker = .question` keeps MySQL backtick quoting intact.
+    {
+        var frag = try forTable(infos, "scope_p25_order", testing.allocator, Dialect.mysql, null, null, .{
+            .alias = "o",
+            .marker = .question,
+        });
+        defer frag.deinit();
+        try testing.expectEqualStrings("(`o`.`deleted_at` IS NULL)", frag.sql);
+    }
+
+    // 2. `withClause` wraps WHERE body containing top-level OR so scope applies to both branches.
+    {
+        var frag = try forTable(infos, "scope_p25_order", testing.allocator, Dialect.sqlite, null, null, .{});
+        defer frag.deinit();
+        const stmt = try withClause(frag, testing.allocator, "SELECT * FROM scope_p25_order WHERE a = 1 OR b = 2", true);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_p25_order WHERE (a = 1 OR b = 2) AND (\"deleted_at\" IS NULL)",
+            stmt,
+        );
+    }
+
+    // 3. Trailing `--` line comment does not swallow the appended scope clause.
+    {
+        var frag = try forTable(infos, "scope_p25_order", testing.allocator, Dialect.sqlite, null, null, .{});
+        defer frag.deinit();
+        const stmt = try withClause(frag, testing.allocator, "SELECT * FROM scope_p25_order -- note", false);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_p25_order -- note\n WHERE (\"deleted_at\" IS NULL)",
+            stmt,
+        );
+    }
 }

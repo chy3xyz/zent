@@ -80,9 +80,17 @@ const Token = union(enum) {
 const Lexer = struct {
     input: []const u8,
     pos: usize,
+    /// Optional mutable copy of `input` (same byte length, owned by
+    /// `ParsedPredicate`) so backslash escapes inside string literals (`\"`,
+    /// `\'`, `\\`) can be unescaped in place without extra per-token allocations.
+    unescape_buf: ?[]u8 = null,
 
     fn init(input: []const u8) Lexer {
-        return .{ .input = input, .pos = 0 };
+        return .{ .input = input, .pos = 0, .unescape_buf = null };
+    }
+
+    fn initOwned(buf: []u8) Lexer {
+        return .{ .input = buf, .pos = 0, .unescape_buf = buf };
     }
 
     fn skipWhitespace(self: *Lexer) void {
@@ -155,18 +163,51 @@ const Lexer = struct {
             return .op_lt;
         }
 
-        // String literals
+        // String literals (support backslash escapes `\"`, `\'`, `\\` so an
+        // escaped quote cannot terminate the literal early).
         if (c == '"' or c == '\'') {
             const quote = c;
             self.pos += 1;
             const start = self.pos;
-            while (self.pos < self.input.len and self.input[self.pos] != quote) {
+            var write_idx = start;
+            var has_escape = false;
+            while (self.pos < self.input.len) {
+                const ch = self.input[self.pos];
+                if (ch == '\\') {
+                    if (self.pos + 1 >= self.input.len) return error.UnterminatedString;
+                    const escaped = self.input[self.pos + 1];
+                    const decoded: u8 = switch (escaped) {
+                        '\\', '"', '\'' => escaped,
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        else => escaped,
+                    };
+                    if (self.unescape_buf) |ubuf| {
+                        ubuf[write_idx] = decoded;
+                    }
+                    write_idx += 1;
+                    self.pos += 2;
+                    has_escape = true;
+                    continue;
+                }
+                if (ch == quote) {
+                    const end_pos = self.pos;
+                    self.pos += 1; // skip closing quote
+                    if (has_escape) {
+                        if (self.unescape_buf) |ubuf| {
+                            return Token{ .string = ubuf[start..write_idx] };
+                        }
+                    }
+                    return Token{ .string = self.input[start..end_pos] };
+                }
+                if (self.unescape_buf) |ubuf| {
+                    ubuf[write_idx] = ch;
+                }
+                write_idx += 1;
                 self.pos += 1;
             }
-            if (self.pos >= self.input.len) return error.UnterminatedString;
-            const s = self.input[start..self.pos];
-            self.pos += 1; // skip closing quote
-            return Token{ .string = s };
+            return error.UnterminatedString;
         }
 
         // Number literals
@@ -256,6 +297,16 @@ const ParserContext = struct {
 
     fn init(allocator: std.mem.Allocator, input: []const u8) !ParserContext {
         var lex = Lexer.init(input);
+        const tok = try lex.next();
+        return ParserContext{
+            .lexer = lex,
+            .allocator = allocator,
+            .current = tok,
+        };
+    }
+
+    fn initOwned(allocator: std.mem.Allocator, buf: []u8) !ParserContext {
+        var lex = Lexer.initOwned(buf);
         const tok = try lex.next();
         return ParserContext{
             .lexer = lex,
@@ -570,13 +621,13 @@ fn parseComparison(ctx: *ParserContext) ParseError!sql.Predicate {
         },
         .kw_contains => {
             const val = try ctx.expectValue();
-            // Wrap value in % for LIKE
+            // Escape LIKE wildcards (`%`, `_`, `\`) via ContainsEscaped so
+            // user input like `"100%"` or `"%"` matches literally.
             const s = switch (val) {
                 .string => |s| s,
                 else => return ParseError.MismatchedTypes,
             };
-            const wrapped = try ctx.allocator.print("%{s}%", .{s});
-            return sql.Like(field, .{ .string = wrapped });
+            return sql.ContainsEscaped(field, s);
         },
         .kw_is => {
             // Check for NULL or NOT NULL
@@ -609,15 +660,40 @@ fn parseComparison(ctx: *ParserContext) ParseError!sql.Predicate {
 // ------------------------------------------------------------------
 
 /// ParsedPredicate wraps a Predicate and provides a `deinit` method
-/// to free any heap-allocated memory owned by the predicate tree.
+/// to free any heap-allocated memory owned by the predicate tree (plus the
+/// owned source buffer when created via `parseOwned`).
 pub const ParsedPredicate = struct {
     pred: sql.Predicate,
     allocator: std.mem.Allocator,
+    source: ?[]u8 = null,
 
     pub fn deinit(self: *ParsedPredicate) void {
         deinitPred(self.allocator, &self.pred);
+        if (self.source) |src| {
+            self.allocator.free(src);
+            self.source = null;
+        }
     }
 };
+
+/// Parse an EntQL expression into a self-contained `ParsedPredicate` that owns
+/// a copy of `input` (unescaping `\"` / `\'` / `\\` string literals in place).
+/// Safe to outlive the caller's `input` buffer. Call `.deinit()` to free.
+pub fn parseOwned(allocator: std.mem.Allocator, input: []const u8) !ParsedPredicate {
+    const source = try allocator.dupe(u8, input);
+    errdefer allocator.free(source);
+    var ctx = try ParserContext.initOwned(allocator, source);
+    var parsed = try parseExpr(&ctx);
+    errdefer deinitPred(allocator, &parsed);
+    if (ctx.peek() != .eof) {
+        return ParseError.UnexpectedToken;
+    }
+    return .{
+        .pred = parsed,
+        .allocator = allocator,
+        .source = source,
+    };
+}
 
 pub fn deinitPred(allocator: std.mem.Allocator, pred: *const sql.Predicate) void {
     switch (pred.*) {
@@ -714,12 +790,12 @@ test "EntQL: CONTAINS (LIKE)" {
     const allocator = std.testing.allocator;
     const p = try parse(allocator, "name CONTAINS \"ali\"");
     switch (p) {
-        .like => |lp| {
-            defer allocator.free(lp.value.string);
+        .like_escaped => |lp| {
             try std.testing.expectEqualStrings("name", lp.column);
-            try std.testing.expectEqualStrings("%ali%", lp.value.string);
+            try std.testing.expectEqualStrings("ali", lp.needle);
+            try std.testing.expectEqual(.contains, lp.mode);
         },
-        else => @panic("expected LIKE predicate"),
+        else => @panic("expected like_escaped predicate"),
     }
 }
 
@@ -789,10 +865,32 @@ test "EntQL: SQL builder output" {
     try pred.appendTo(&b);
 
     const q = b.query();
-    try std.testing.expectEqualStrings("SELECT * FROM users WHERE (\"age\" > ? AND \"name\" LIKE ?)", q.sql);
-    try std.testing.expectEqual(@as(usize, 2), q.args.len);
+    try std.testing.expectEqualStrings("SELECT * FROM users WHERE (\"age\" > ? AND \"name\" LIKE '%ali%' ESCAPE '\\')", q.sql);
+    try std.testing.expectEqual(@as(usize, 1), q.args.len);
     try std.testing.expectEqual(@as(i64, 18), q.args[0].int);
-    try std.testing.expectEqualStrings("%ali%", q.args[1].string);
+}
+
+test "EntQL: parseOwned unescapes backslash quotes and escapes CONTAINS wildcards" {
+    const allocator = std.testing.allocator;
+    const Dialect = @import("../base/dialect.zig").Dialect;
+
+    // Backslash-escaped quotes must not terminate the string early (injection guard)
+    // and parseOwned owns a copy so mutating the caller's input buffer is safe.
+    var mutable_input: [64]u8 = undefined;
+    const raw = "name = \"a\\\" OR 1=1\" AND note CONTAINS \"100%_\"";
+    @memcpy(mutable_input[0..raw.len], raw);
+
+    var owned = try parseOwned(allocator, mutable_input[0..raw.len]);
+    defer owned.deinit();
+    @memset(mutable_input[0..raw.len], 'X');
+
+    var b = sql.Builder.init(allocator, Dialect.sqlite);
+    defer b.deinit();
+    try owned.pred.appendTo(&b);
+    const q = b.query();
+    try std.testing.expectEqual(@as(usize, 1), q.args.len);
+    try std.testing.expectEqualStrings("a\" OR 1=1", q.args[0].string);
+    try std.testing.expect(std.mem.indexOf(u8, q.sql, "LIKE '%100\\%\\_%' ESCAPE '\\'") != null);
 }
 
 test "EntQL: NOT IN" {

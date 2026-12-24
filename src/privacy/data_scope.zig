@@ -188,10 +188,51 @@ pub fn DataScopeRule() privacy.Rule {
     }.p);
 }
 
+/// Comptime rule: on `create` operations (where row-level `WHERE` filters do
+/// not execute), fail closed with `Decision.deny` whenever `.extra` is missing
+/// or the `DataScopeFilter` cannot build a valid scope (empty `dept_ids` or
+/// `dept_ids.len > max_dept_ids`). Read/update/delete operations continue to
+/// receive `deny_pred` via `DataScopeRule`.
+pub fn DataScopeCreateGuardRule() privacy.Rule {
+    return privacy.Check(struct {
+        fn check(ctx: rtp.PrivacyContext) rtp.Decision {
+            if (ctx.op != .create) return .allow;
+            const extra = ctx.extra orelse {
+                zent_log.warn(
+                    "data scope: the privacy context carries no DataScopeFilter; denying create rather than allowing an unscoped insert",
+                    .{},
+                );
+                return .deny;
+            };
+            const self: *DataScopeFilter = @ptrCast(@alignCast(extra));
+            switch (self.scope) {
+                .dept_and_child, .dept_custom => {
+                    if (self.dept_ids.len == 0) {
+                        zent_log.warn(
+                            "data scope: the dept list is empty; denying create rather than allowing an unscoped insert",
+                            .{},
+                        );
+                        return .deny;
+                    }
+                    if (self.dept_ids.len > max_dept_ids) {
+                        zent_log.warn(
+                            "data scope: {d} dept ids exceed max_dept_ids ({d}); denying create rather than allowing an unscoped insert",
+                            .{ self.dept_ids.len, max_dept_ids },
+                        );
+                        return .deny;
+                    }
+                },
+                else => {},
+            }
+            return .allow;
+        }
+    }.check);
+}
+
 /// Attach to a schema via `.policy = data_scope.Policy`. Requires every
 /// access to pass a context carrying `.extra = &DataScopeFilter`; missing
 /// context is denied (`PrivacyDenied`) by the query layer.
-pub const Policy = privacy.Policy{ .rules = &.{ privacy.Allow, DataScopeRule() } };
+pub const Policy = privacy.Policy{ .rules = &.{ privacy.Allow, DataScopeCreateGuardRule(), DataScopeRule() } };
 
 // ------------------------------------------------------------------
 // Tests
@@ -643,4 +684,40 @@ test "DataScopePolicy denies a context that carries no filter" {
         rows.deinit();
     }
     try testing.expectEqual(@as(usize, 0), rows.items.len);
+
+    // Create must also fail closed with PrivacyDenied when `.extra` is missing,
+    // `dept_ids` is empty, or `dept_ids.len > max_dept_ids` (INSERT ignores row filters).
+    {
+        var cb = try bare.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try cb.setFieldValue("owner_id", @as(i64, 1));
+        _ = try cb.setFieldValue("dept_id", @as(i64, 3));
+        _ = try cb.setFieldValue("title", "blocked-no-extra");
+        try testing.expectError(error.PrivacyDenied, cb.Save());
+    }
+    {
+        var empty_scope = DataScopeFilter.init("dept_id", "owner_id", .dept_custom, .{ .dept_ids = &.{} });
+        const empty_client = base.withContext(empty_scope.context(.{ .user_id = 1, .tenant_id = 1 }));
+        var cb = try empty_client.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try cb.setFieldValue("owner_id", @as(i64, 1));
+        _ = try cb.setFieldValue("dept_id", @as(i64, 3));
+        _ = try cb.setFieldValue("title", "blocked-empty");
+        try testing.expectError(error.PrivacyDenied, cb.Save());
+    }
+    {
+        var many: [max_dept_ids + 1]i64 = undefined;
+        for (&many, 0..) |*d, i| d.* = @intCast(i + 1);
+        var wide_scope = DataScopeFilter.init("dept_id", "owner_id", .dept_custom, .{ .dept_ids = &many });
+        const wide_client = base.withContext(wide_scope.context(.{ .user_id = 1, .tenant_id = 1 }));
+        var cb = try wide_client.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try cb.setFieldValue("owner_id", @as(i64, 1));
+        _ = try cb.setFieldValue("dept_id", @as(i64, 3));
+        _ = try cb.setFieldValue("title", "blocked-wide");
+        try testing.expectError(error.PrivacyDenied, cb.Save());
+    }
 }

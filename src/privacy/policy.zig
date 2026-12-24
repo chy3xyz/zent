@@ -25,6 +25,16 @@ pub fn Filter(comptime predicate: anytype) Rule {
     }.call } };
 }
 
+/// Create a dynamic decision rule from a comptime check function.
+/// The function receives a `PrivacyContext` and returns `.allow` or `.deny`.
+pub fn Check(comptime check_fn: anytype) Rule {
+    return .{ .check = struct {
+        fn call(ctx: PrivacyContext) Decision {
+            return check_fn(ctx);
+        }
+    }.call };
+}
+
 /// Privacy policy that can be attached to a schema.
 /// Carries an ordered list of rules evaluated with AND semantics
 /// via runtime.privacy.evalPolicy.

@@ -918,6 +918,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// The element values are shallow copies of the ones in `predicates`;
         /// deinit releases their internal allocations here, then the array.
         entql_owned: std.array_list.Managed(sql.Predicate),
+        /// Owned copies of EntQL input strings backing slices inside `entql_owned`.
+        entql_inputs: std.ArrayListUnmanaged([]u8) = .empty,
         order_terms: std.array_list.Managed(sql.Order),
         limit_val: ?usize,
         offset_val: ?usize,
@@ -990,6 +992,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const entql = @import("../entql/parser.zig");
             for (self.entql_owned.items) |*p| entql.deinitPred(self.allocator, p);
             self.entql_owned.deinit();
+            for (self.entql_inputs.items) |src| self.allocator.free(src);
+            self.entql_inputs.deinit(self.allocator);
             self.predicates.deinit();
             self.order_terms.deinit();
             self.with_edges.deinit(self.allocator);
@@ -1035,21 +1039,26 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         pub fn WhereEntQL(self: *Self, input: []const u8) !*Self {
             const entql = @import("../entql/parser.zig");
             const lowerHasEdge = @import("predicate.zig").lowerHasEdge;
-            var parsed = try entql.parse(self.allocator, input);
-            errdefer entql.deinitPred(self.allocator, &parsed);
+            var owned = try entql.parseOwned(self.allocator, input);
+            errdefer owned.deinit();
             // Validated and rewritten before lowering: that step rewrites
             // `has(...)` into the tuple form, and the edge name — the only
             // thing that says which entity a nested ident belongs to — is
             // gone from it afterwards. The rewrite here is also what maps an
             // API-name ident onto its physical column (StorageKey).
-            try validateEntqlFields(infos, info, &parsed);
-            try lowerHasEdge(infos, info, self.allocator, &parsed);
-            // Reserve both slots before moving `parsed` so an OOM on the second
-            // append cannot leave a freed predicate tree inside `predicates`.
+            try validateEntqlFields(infos, info, &owned.pred);
+            try lowerHasEdge(infos, info, self.allocator, &owned.pred);
+            // Reserve all slots before moving ownership so an OOM cannot leave
+            // a freed predicate tree or leaked source buffer behind.
             try self.entql_owned.ensureUnusedCapacity(1);
+            try self.entql_inputs.ensureUnusedCapacity(self.allocator, 1);
             try self.predicates.ensureUnusedCapacity(1);
-            self.predicates.appendAssumeCapacity(parsed);
-            self.entql_owned.appendAssumeCapacity(parsed);
+            self.predicates.appendAssumeCapacity(owned.pred);
+            self.entql_owned.appendAssumeCapacity(owned.pred);
+            if (owned.source) |src| {
+                self.entql_inputs.appendAssumeCapacity(src);
+                owned.source = null;
+            }
             return self;
         }
 
@@ -3883,7 +3892,7 @@ fn entqlColumnFor(comptime scoped: TypeInfo, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, f.name, name)) return f.column_name;
     }
     inline for (scoped.fields) |f| {
-        if (std.mem.eql(u8, f.column_name, name)) return name;
+        if (std.mem.eql(u8, f.column_name, name)) return f.column_name;
     }
     return null;
 }

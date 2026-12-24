@@ -54,6 +54,10 @@ pub const Rule = union(enum) {
     deny,
     allow,
     filter: FilterRule,
+    /// Dynamic allow/deny check invoked with the request's `PrivacyContext`.
+    /// Unlike `filter`, a `.deny` returned here blocks operations that do not
+    /// carry a `WHERE` clause (such as `Create` and `BulkInsert`).
+    check: *const fn (PrivacyContext) Decision,
     /// Applies `decision` only when ctx.op matches `op`; otherwise the rule
     /// is skipped. Flat on purpose (an `on: {op, rule}` would recurse).
     ///
@@ -106,6 +110,9 @@ pub fn evalPolicy(
                     result.filters[result.filter_count] = pred;
                     result.filter_count += 1;
                 }
+            },
+            .check => |check_fn| {
+                if (check_fn(ctx) == .deny) return .{ .decision = .deny };
             },
             .on_op => |o| {
                 // Operation-specific rule: active only for its own op.
