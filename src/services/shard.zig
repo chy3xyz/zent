@@ -131,8 +131,11 @@ pub const StringShardRouter = struct {
         if (key.len == 0) return error.EmptyShardKey;
         if (shard_index >= self.shard_count) return error.InvalidShardIndex;
         // Lookup by content: updating an existing entry keeps the owned key.
-        if (self.key_map.contains(key)) {
-            try self.key_map.put(key, shard_index);
+        // Do NOT call `key_map.put(key, shard_index)`: `HashMap.put` overwrites
+        // `key_ptr.*` with the caller's borrowed slice, leaking the previously
+        // duped key and causing `deinit()` to free a non-owned slice.
+        if (self.key_map.getPtr(key)) |val_ptr| {
+            val_ptr.* = shard_index;
             return;
         }
         const owned = try self.allocator.dupe(u8, key);
@@ -608,4 +611,24 @@ test "StringShardRouter hash distribution is not collapsed onto one shard" {
         if (s) distinct += 1;
     }
     try testing.expect(distinct >= 2);
+}
+
+test "StringShardRouter.assign updating an existing key keeps owned key without leak or invalid free" {
+    var router = try StringShardRouter.init(testing.allocator, 4);
+    defer router.deinit();
+
+    try router.assign("conv_1", 0);
+    // Overwrite using a stack-local slice: previously `key_map.put` replaced
+    // the owned heap key with the stack slice, leaking the original dupe and
+    // calling `allocator.free` on stack memory in `deinit()`.
+    {
+        var stack_buf: [6]u8 = "conv_1".*;
+        try router.assign(&stack_buf, 2);
+        @memset(&stack_buf, 'X');
+    }
+    try testing.expectEqual(@as(usize, 2), try router.route("conv_1"));
+
+    // Overwrite again via `move` and string literal.
+    try testing.expect(try router.move("conv_1", 3));
+    try testing.expectEqual(@as(usize, 3), try router.route("conv_1"));
 }

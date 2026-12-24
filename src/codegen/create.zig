@@ -700,9 +700,19 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
         fn valueToType(comptime T: type, comptime ft: @import("../core/field.zig").FieldType, value: sql.Value, allocator: std.mem.Allocator, entity: *Entity) error{ OutOfMemory, TypeMismatch }!T {
             _ = ft;
             return switch (@typeInfo(T)) {
-                .int => @intCast(value.int),
-                .bool => value.bool,
-                .float => @floatCast(value.float),
+                .int => switch (value) {
+                    .int => |v| std.math.cast(T, v) orelse return error.TypeMismatch,
+                    else => return error.TypeMismatch,
+                },
+                .bool => switch (value) {
+                    .bool => |v| v,
+                    else => return error.TypeMismatch,
+                },
+                .float => switch (value) {
+                    .float => |v| @floatCast(v),
+                    .int => |v| @floatFromInt(v),
+                    else => return error.TypeMismatch,
+                },
                 else => {
                     if (T == []const u8) {
                         // A `[]const u8` field is built from whichever of the
@@ -2867,4 +2877,52 @@ test "BulkInsertBuilder masks sensitive fields in logger.onExec args" {
     try std.testing.expectEqual(@as(usize, 1), Seen.call_count);
     try std.testing.expect(!Seen.saw_secret);
     try std.testing.expectEqual(@as(usize, 2), Seen.mask_count);
+}
+
+test "CreateBuilder.setValue with mismatched sql.Value tag returns TypeMismatch instead of panicking" {
+    const Schema = @import("../core/schema.zig").Schema;
+    const field = @import("../core/field.zig");
+    const fromSchema = @import("graph.zig").fromSchema;
+    const EntityGen = @import("entity.zig").Entity;
+
+    const TypedRow = Schema("TypedRow", .{ .fields = &.{
+        field.Int("age"),
+        field.Bool("active"),
+        field.Float("score"),
+    } });
+    const info = comptime fromSchema(TypedRow);
+    const infos = &[_]TypeInfo{info};
+    const RowEntity = comptime EntityGen(infos, info);
+
+    var drv = try @import("../sql/sqlite.zig").SQLiteDriver.open(std.testing.allocator, ":memory:");
+    defer drv.close();
+    _ = try drv.exec("CREATE TABLE \"typed_row\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"age\" INTEGER NOT NULL, \"active\" INTEGER NOT NULL, \"score\" REAL NOT NULL)", &.{});
+
+    // Dynamic `setValue()` bypasses `setFieldValue`'s comptime type check; a wrong
+    // `sql.Value` tag must surface as `error.TypeMismatch`, not panic on an
+    // active-tag mismatch in `valueToType`.
+    {
+        var cb = CreateBuilder(infos, info, RowEntity).init(std.testing.allocator, drv.asDriver(), &.{}, null);
+        defer cb.deinit();
+        _ = try cb.setValue("age", .{ .string = "oops" });
+        _ = try cb.setValue("active", .{ .bool = true });
+        _ = try cb.setValue("score", .{ .float = 1.5 });
+        try std.testing.expectError(error.TypeMismatch, cb.Save());
+    }
+    {
+        var cb = CreateBuilder(infos, info, RowEntity).init(std.testing.allocator, drv.asDriver(), &.{}, null);
+        defer cb.deinit();
+        _ = try cb.setValue("age", .{ .int = 20 });
+        _ = try cb.setValue("active", .{ .int = 1 });
+        _ = try cb.setValue("score", .{ .float = 1.5 });
+        try std.testing.expectError(error.TypeMismatch, cb.Save());
+    }
+    {
+        var cb = CreateBuilder(infos, info, RowEntity).init(std.testing.allocator, drv.asDriver(), &.{}, null);
+        defer cb.deinit();
+        _ = try cb.setValue("age", .{ .int = 20 });
+        _ = try cb.setValue("active", .{ .bool = true });
+        _ = try cb.setValue("score", .{ .string = "bad" });
+        try std.testing.expectError(error.TypeMismatch, cb.Save());
+    }
 }

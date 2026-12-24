@@ -283,10 +283,12 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
             _ = try b.set("status", .{ .string = Status.pending });
             _ = try b.set("claimed_at", .null);
             _ = try b.where(sql.EQ("status", .{ .string = Status.processing }));
+            var never_claimed: sql.Predicate = undefined;
+            var claimed_too_long_ago: sql.Predicate = undefined;
             if (older_than_secs > 0) {
                 const cutoff = staleCutoffMs(try nowMs(), older_than_secs);
-                const never_claimed = sql.IsNull("claimed_at");
-                const claimed_too_long_ago = sql.LT("claimed_at", .{ .int = cutoff });
+                never_claimed = sql.IsNull("claimed_at");
+                claimed_too_long_ago = sql.LT("claimed_at", .{ .int = cutoff });
                 _ = try b.where(sql.Or(&never_claimed, &claimed_too_long_ago));
             }
             const q = try b.query();

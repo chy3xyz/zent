@@ -91,7 +91,7 @@ pub fn CrudService(
                     // Scan rows are allocated with the *client* allocator —
                     // freeing them with the caller's allocator (e.g. a request
                     // arena) is mismatched-free UB and corrupts arena state.
-                    zent_deinit(infos, info, e, self.allocator);
+                    zent_deinit(infos, info, e, self.client.allocator);
                 }
                 found.deinit();
             }
@@ -125,7 +125,7 @@ pub fn CrudService(
                 }
             }
             var row = try b.Save();
-            defer zent_deinit(infos, info, &row, self.allocator);
+            defer zent_deinit(infos, info, &row, self.client.allocator);
             if (self.on_event) |cb| cb(.{ .created = row.id });
             return row.id;
         }
@@ -843,4 +843,40 @@ test "an owned row is released through deinitRowWith, with its own allocator" {
     // The manual pair stays available and equivalent.
     var again = (try svc.getOwned(allocator, 1, id)).?;
     deinitEntity(infos, info, &again, allocator);
+}
+
+test "CrudService frees client rows with client.allocator when service allocator differs" {
+    const gpa = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+
+    const SplitRow = Schema("SplitAllocRow", .{ .fields = &.{
+        field.Int("tenant_id"),
+        field.String("name"),
+    } });
+    const info = comptime fromSchema(SplitRow);
+    const infos = &[_]TypeInfo{info};
+    const Service = CrudService(infos, info, "tenant_id");
+
+    var driver = try sqlite_driver.SQLiteDriver.open(gpa, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(gpa, driver.asDriver(), infos);
+
+    // Client owns allocations via `gpa`; CrudService is constructed with a
+    // separate request arena. Previously `create` and `getOwned` freed client
+    // entities with `self.allocator` (the arena) instead of `client.allocator`
+    // (`gpa`), leaking client allocations under `gpa`.
+    var req_arena = std.heap.ArenaAllocator.init(gpa);
+    defer req_arena.deinit();
+
+    const root = @import("../codegen/client.zig").makeClient(infos, gpa, driver.asDriver());
+    var svc = Service.init(req_arena.allocator(), root.split_alloc_row);
+
+    const id = try svc.create(.{ .id = 0, .tenant_id = 7, .name = "hello" }, 7);
+    const got = (try svc.getOwned(req_arena.allocator(), 7, id)).?;
+    try std.testing.expectEqualStrings("hello", got.name);
 }

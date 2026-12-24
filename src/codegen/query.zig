@@ -2702,43 +2702,50 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 self.select_cols orelse all_cols[0..column_count];
 
             // With a join in the statement, every outer-side reference this
-            // function builds (cursor columns, their ORDER BY, caller order
-            // terms) qualifies with the source table (R4); the dotted
-            // spellings render dialect-correct through a scratch builder whose
-            // buffer must outlive `takeQuery` — hence the function-scope
-            // defers, which run after the return value is built.
-            // `Builder.initCapacity`, not `Builder.init`: the latter swallows an
-            // OOM and hands back a zero-capacity builder, which both hides the
-            // failure from the caller and makes the joined build's allocation
-            // count depend on whether the swallow happened (the allocation
-            // sweep answers `NondeterministicMemoryUsage` for exactly that).
-            var scratch: ?sql.Builder = if (joins_active)
-                try sql.Builder.initCapacity(self.allocator, 256, 8, self.driver.dialect())
-            else
-                null;
-            defer if (scratch) |*sb| sb.deinit();
-            // Renders `qualifier.column` (quoted per dialect) and returns a
-            // slice into the scratch buffer.
-            const qualified = struct {
-                fn col(sb: *sql.Builder, qualifier: []const u8, name: []const u8) ![]const u8 {
-                    const start = sb.buffer.items.len;
-                    try sb.ident(qualifier);
-                    try sb.writeByte('.');
-                    try sb.ident(name);
-                    return sb.buffer.items[start..];
-                }
-            }.col;
-            // The source-table-qualified form of one of this entity's columns.
-            const outerQualified = struct {
-                fn f(scratch_slot: *?sql.Builder, comptime table: []const u8, name: []const u8) ![]const u8 {
-                    const sb = &(scratch_slot.*.?);
-                    const start = sb.buffer.items.len;
-                    try sb.ident(table);
-                    try sb.writeByte('.');
-                    try sb.ident(name);
-                    return sb.buffer.items[start..];
+            // Owned qualified identifier strings (`table.col` unquoted for
+            // `qualifiedIdent` consumers like predicates/`groupBy`, and
+            // dialect-quoted `"table"."col"` for `.raw` `ORDER BY` terms).
+            // Each entry is its own allocation rather than a slice into one
+            // growing `sql.Builder` buffer, so appending more columns can never
+            // reallocate and invalidate slices already stored in `selector`.
+            var owned_idents: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned_idents.items) |s| self.allocator.free(s);
+                owned_idents.deinit(self.allocator);
+            }
+            const allocDotted = struct {
+                fn f(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]u8), table: []const u8, name: []const u8) ![]const u8 {
+                    const s = try allocator.print("{s}.{s}", .{ table, name });
+                    {
+                        errdefer allocator.free(s);
+                        try list.append(allocator, s);
+                    }
+                    return s;
                 }
             }.f;
+            const allocQuotedDotted = struct {
+                fn f(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]u8), dialect: Dialect, table: []const u8, name: []const u8) ![]const u8 {
+                    var b = try sql.Builder.initCapacity(allocator, table.len + name.len + 8, 0, dialect);
+                    defer b.deinit();
+                    try b.ident(table);
+                    try b.writeByte('.');
+                    try b.ident(name);
+                    const s = try allocator.dupe(u8, b.query().sql);
+                    {
+                        errdefer allocator.free(s);
+                        try list.append(allocator, s);
+                    }
+                    return s;
+                }
+            }.f;
+
+            // Function-scoped storage for composite keyset cursor predicate
+            // nodes (`sql.Or`/`sql.And` store `*const Predicate`, which must
+            // outlive `selector.takeQuery()` below).
+            var cursor_col_cmp: sql.Predicate = undefined;
+            var cursor_col_eq: sql.Predicate = undefined;
+            var cursor_id_cmp: sql.Predicate = undefined;
+            var cursor_and: sql.Predicate = undefined;
 
             // Per-join ON-scope slices (LEFT joins): Join values stored in the
             // selector borrow them until `takeQuery` renders, so the release
@@ -2791,12 +2798,15 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             try self.appendScopedPredicates(&selector, &has_scope);
             // The cursor's column spellings qualify like every outer-side
             // reference when a join is present (a bare `id` is ambiguous the
-            // moment both sides of the join own one).
+            // moment both sides of the join own one). Unquoted `table.col`
+            // because `sql.LT`/`GT`/`EQ` render through `qualifiedIdent`,
+            // while cursor `ORDER BY` terms below render dialect-quoted `.raw`
+            // SQL when joined.
             const cursor_col_sql: ?[]const u8 = if (self.cursor_col) |col|
-                if (joins_active) try outerQualified(&scratch, info.table_name, columnName(info, col)) else columnName(info, col)
+                if (joins_active) try allocDotted(self.allocator, &owned_idents, info.table_name, columnName(info, col)) else columnName(info, col)
             else
                 null;
-            const pk_col_sql = if (joins_active) try outerQualified(&scratch, info.table_name, pkColumn(info)) else pkColumn(info);
+            const pk_col_sql = if (joins_active) try allocDotted(self.allocator, &owned_idents, info.table_name, pkColumn(info)) else pkColumn(info);
             if (self.cursor_col) |col| {
                 if (self.cursor_val) |val| {
                     if (val == .null) return error.InvalidCursor;
@@ -2814,13 +2824,14 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     if (self.cursor_id) |id_val| {
                         // Composite keyset: (col > ?) OR (col = ? AND id > ?)
                         // — ties on the cursor column never drop rows.
-                        const col_cmp = if (self.cursor_desc) sql.LT(col_sql, val) else sql.GT(col_sql, val);
-                        const col_eq = sql.EQ(col_sql, val);
-                        const id_cmp = if (self.cursor_desc)
+                        cursor_col_cmp = if (self.cursor_desc) sql.LT(col_sql, val) else sql.GT(col_sql, val);
+                        cursor_col_eq = sql.EQ(col_sql, val);
+                        cursor_id_cmp = if (self.cursor_desc)
                             sql.LT(pk_col, .{ .int = id_val })
                         else
                             sql.GT(pk_col, .{ .int = id_val });
-                        _ = try selector.where(sql.Or(&col_cmp, &sql.And(&col_eq, &id_cmp)));
+                        cursor_and = sql.And(&cursor_col_eq, &cursor_id_cmp);
+                        _ = try selector.where(sql.Or(&cursor_col_cmp, &cursor_and));
                     } else {
                         // Single-column cursor (backward compatible).
                         if (self.cursor_desc) {
@@ -2841,17 +2852,11 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 if (joins_active) {
                     // Unquoted `table.col` — `Selector.groupBy` runs
                     // `qualifiedIdent` at render time (same as soft-delete's
-                    // `table.deleted_at`). Do not pass outerQualified output:
-                    // that is already quoted and would double-quote.
+                    // `table.deleted_at`).
                     const gcols = try self.allocator.alloc([]const u8, self.group_cols.items.len);
                     defer self.allocator.free(gcols);
-                    const sb = &(scratch.?);
                     for (self.group_cols.items, 0..) |gc, i| {
-                        const start = sb.buffer.items.len;
-                        try sb.writeString(info.table_name);
-                        try sb.writeByte('.');
-                        try sb.writeString(gc);
-                        gcols[i] = sb.buffer.items[start..];
+                        gcols[i] = try allocDotted(self.allocator, &owned_idents, info.table_name, gc);
                     }
                     _ = try selector.groupBy(gcols);
                 } else {
@@ -2866,7 +2871,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 const pk_col = pk_col_sql;
                 // When cursor pagination is active, ensure ORDER BY col ASC/DESC is present.
                 if (self.order_terms.items.len == 0) {
-                    if (self.cursor_desc) {
+                    if (joins_active) {
+                        const quoted = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, columnName(info, col));
+                        _ = try selector.orderBy(.{ .raw = .{ .sql = quoted, .desc = self.cursor_desc } });
+                    } else if (self.cursor_desc) {
                         _ = try selector.orderBy(sql.OrderDesc(col_sql));
                     } else {
                         _ = try selector.orderBy(sql.OrderAsc(col_sql));
@@ -2887,7 +2895,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                         }
                     }
                     if (!has_id) {
-                        if (self.cursor_desc) {
+                        if (joins_active) {
+                            const quoted_pk = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, pkColumn(info));
+                            _ = try selector.orderBy(.{ .raw = .{ .sql = quoted_pk, .desc = self.cursor_desc } });
+                        } else if (self.cursor_desc) {
                             _ = try selector.orderBy(sql.OrderDesc(pk_col));
                         } else {
                             _ = try selector.orderBy(sql.OrderAsc(pk_col));
@@ -2904,7 +2915,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                         switch (term) {
                             .column => |o| {
                                 _ = try selector.orderBy(.{ .raw = .{
-                                    .sql = try qualified(&(scratch.?), info.table_name, o.name),
+                                    .sql = try allocQuotedDotted(self.allocator, &owned_idents, self.driver.dialect(), info.table_name, o.name),
                                     .desc = o.desc,
                                 } });
                                 continue;
@@ -7387,5 +7398,96 @@ test "WhereEntQL has/not_has enforces target privacy policy and tenant intercept
         var rows = try q.All();
         defer q.deinitRows(&rows);
         try std.testing.expectEqual(@as(usize, 0), rows.items.len);
+    }
+}
+
+test "Join with composite cursor pagination and >256B OrderBy terms avoids double-quoting and realloc UAF" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+
+    const OwnerBase = Schema("JoinCurOwner", .{ .fields = &.{field.String("name")} });
+    const Order = Schema("JoinCurOrder", .{
+        .fields = &.{
+            field.Int("join_cur_owner_id"),
+            field.Int("score"),
+            field.String("long_sortable_label_column_alpha"),
+        },
+        .edges = &.{edge.From("owner", OwnerBase).Field("join_cur_owner_id")},
+    });
+    const Owner = Schema("JoinCurOwner", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("orders", Order)},
+    });
+
+    const graph = comptime buildGraph(&.{ Owner, Order });
+    const infos = graph.types;
+    const owner_info = comptime fromSchema(Owner);
+    const order_info = comptime fromSchema(Order);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var owner_id: i64 = 0;
+    {
+        var c = try root.join_cur_owner.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("name", "alice");
+        var r = try c.Save();
+        defer deinitEntity(infos, owner_info, &r, allocator);
+        owner_id = r.id;
+    }
+    var o1_id: i64 = 0;
+    inline for (.{ .{ 10, "a" }, .{ 10, "b" }, .{ 20, "c" } }) |item| {
+        var c = try root.join_cur_order.Create();
+        defer c.deinit();
+        _ = try c.setFieldValue("join_cur_owner_id", owner_id);
+        _ = try c.setFieldValue("score", @as(i64, item[0]));
+        _ = try c.setFieldValue("long_sortable_label_column_alpha", item[1]);
+        var r = try c.Save();
+        defer deinitEntity(infos, order_info, &r, allocator);
+        if (item[1][0] == 'a') o1_id = r.id;
+    }
+
+    // 1. Join + composite keyset cursor (`score` tie on 10, broken by `id > o1_id`).
+    // Previously double/triple-quoted `"join_cur_order"."score"` and dangled stack
+    // pointers from the `if (self.cursor_id)` block.
+    {
+        var q = root.join_cur_order.Query();
+        defer q.deinit();
+        _ = try q.joinEdge("owner", .inner, .{});
+        _ = q.CursorKeyset("score", .{ .int = 10 }, o1_id, false);
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("b", rows.items[0].long_sortable_label_column_alpha);
+        try std.testing.expectEqualStrings("c", rows.items[1].long_sortable_label_column_alpha);
+    }
+
+    // 2. Join + enough ORDER BY terms to exceed the old 256-byte scratch buffer:
+    // each qualified string has its own allocation, so later appends never
+    // reallocate and invalidate earlier slices in `selector`.
+    {
+        var q = root.join_cur_order.Query();
+        defer q.deinit();
+        _ = try q.joinEdge("owner", .inner, .{});
+        var i: usize = 0;
+        while (i < 10) : (i += 1) {
+            _ = try q.OrderBy(&.{sql.OrderAsc("long_sortable_label_column_alpha")});
+        }
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 3), rows.items.len);
+        try std.testing.expectEqualStrings("a", rows.items[0].long_sortable_label_column_alpha);
+        try std.testing.expectEqualStrings("b", rows.items[1].long_sortable_label_column_alpha);
+        try std.testing.expectEqualStrings("c", rows.items[2].long_sortable_label_column_alpha);
     }
 }

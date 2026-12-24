@@ -636,6 +636,7 @@ pub fn ConnPool(comptime D: type) type {
             self.mutex.lockUncancelable(io);
             self.pending_connects -= 1;
             const entry = self.allocator.create(PooledEntry) catch {
+                self.cond.signal(io);
                 self.mutex.unlock(io);
                 conn.close();
                 self.mutex.lockUncancelable(io);
@@ -650,6 +651,7 @@ pub fn ConnPool(comptime D: type) type {
                 .borrowed_at = unixTimestamp(),
             };
             self.all.append(self.allocator, entry) catch {
+                self.cond.signal(io);
                 self.mutex.unlock(io);
                 entry.conn.close();
                 self.allocator.destroy(entry);
