@@ -7,7 +7,7 @@
 //!
 //! Write-then-read consistency: after `noteWrite()` (or any `write()` borrow
 //! path the app marks), `read()` sticks to the primary for `sticky_ms`
-//! wall-clock milliseconds. When `lsn_wait_ms` is non-zero, `noteWrite` also
+//! monotonic milliseconds. When `lsn_wait_ms` is non-zero, `noteWrite` also
 //! records the primary's replay position (PostgreSQL WAL LSN, MySQL GTID set)
 //! and `read()` waits until the chosen replica has applied it, or the budget
 //! runs out. SQLite has no replica LSN, so the wait is a no-op there.
@@ -23,7 +23,10 @@
 const std = @import("std");
 const driver = @import("driver.zig");
 const pool_mod = @import("pool.zig");
-const walltime = @import("walltime.zig");
+
+fn nowMonoMs() i64 {
+    return @max(@as(i64, 0), @divTrunc(driver.monotonicNs(), std.time.ns_per_ms));
+}
 
 /// What `read()` does when every replica is in an open circuit (or there are
 /// none healthy mid-selection).
@@ -70,11 +73,11 @@ pub fn ReadWritePool(comptime D: type) type {
         options: Options,
         /// Round-robin cursor over `read_pools` (best-effort, not locked).
         rr: std.atomic.Value(usize) = .init(0),
-        /// Wall-clock ms until which `read()` must use the primary.
+        /// Monotonic ms until which `read()` must use the primary (0 = unset).
         sticky_until_ms: std.atomic.Value(i64) = .init(0),
         /// Per-replica consecutive failure counts (length == read_pools.len).
         fail_counts: []std.atomic.Value(u32),
-        /// Per-replica "unhealthy until" wall-clock ms (0 = healthy).
+        /// Per-replica "unhealthy until" monotonic ms (0 = healthy).
         unhealthy_until_ms: []std.atomic.Value(i64),
         /// How many times a replica was skipped because its circuit was open.
         replica_unhealthy_total: std.atomic.Value(u64) = .init(0),
@@ -124,13 +127,14 @@ pub fn ReadWritePool(comptime D: type) type {
         }
 
         /// Mark that a write happened: subsequent `read()` calls stick to the
-        /// primary until `sticky_ms` elapses (wall clock). When `lsn_wait_ms`
-        /// is non-zero, also records the primary replay position so `read()`
-        /// can wait for a replica to catch up after the sticky window.
+        /// primary until `sticky_ms` elapses (monotonic clock). When
+        /// `lsn_wait_ms` is non-zero, also records the primary replay position
+        /// so `read()` can wait for a replica to catch up after the sticky
+        /// window.
         pub fn noteWrite(self: *Self) void {
             if (self.options.sticky_ms > 0) {
-                const until = walltime.nowMilli() + @as(i64, @intCast(self.options.sticky_ms));
-                self.sticky_until_ms.store(until, .release);
+                const until = nowMonoMs() +| @as(i64, @intCast(self.options.sticky_ms));
+                _ = self.sticky_until_ms.rmw(.Max, until, .release);
             }
             if (self.options.lsn_wait_ms > 0) self.captureWritePosition();
         }
@@ -249,8 +253,8 @@ pub fn ReadWritePool(comptime D: type) type {
                 break :blk cur;
             };
             if (n >= self.options.circuit_failures) {
-                const until = walltime.nowMilli() +| @as(i64, @intCast(self.options.circuit_cooldown_ms));
-                self.unhealthy_until_ms[index].store(until, .release);
+                const until = nowMonoMs() +| @as(i64, @intCast(self.options.circuit_cooldown_ms));
+                _ = self.unhealthy_until_ms[index].rmw(.Max, until, .release);
                 _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
             }
         }
@@ -268,7 +272,7 @@ pub fn ReadWritePool(comptime D: type) type {
             if (index >= self.read_pools.len) return true;
             const until = self.unhealthy_until_ms[index].load(.acquire);
             if (until == 0) return false;
-            return walltime.nowMilli() < until;
+            return nowMonoMs() < until;
         }
 
         /// Ping every replica; failures feed the circuit, successes clear it.
@@ -289,10 +293,25 @@ pub fn ReadWritePool(comptime D: type) type {
             const idx = try self.readIndex();
             if (idx == null) return self.write_pool.asDriver();
             if (self.options.lsn_wait_ms > 0 and !self.waitForReplica(idx.?)) {
-                return switch (self.options.on_replica_error) {
-                    .fallback_primary, .retry_other_replica => self.write_pool.asDriver(),
-                    .fail => error.ReplicaUnavailable,
-                };
+                switch (self.options.on_replica_error) {
+                    .fallback_primary => return self.write_pool.asDriver(),
+                    .fail => return error.ReplicaUnavailable,
+                    .retry_other_replica => {
+                        const n = self.read_pools.len;
+                        var step: usize = 1;
+                        while (step < n) : (step += 1) {
+                            const peer = (idx.? + step) % n;
+                            if (self.isReplicaUnhealthy(peer)) {
+                                _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
+                                continue;
+                            }
+                            if (self.replicaCaughtUp(peer)) {
+                                return self.read_pools[peer].asDriver();
+                            }
+                        }
+                        return error.ReplicaUnavailable;
+                    },
+                }
             }
             return self.read_pools[idx.?].asDriver();
         }
@@ -303,7 +322,7 @@ pub fn ReadWritePool(comptime D: type) type {
             if (self.read_pools.len == 0) return null;
             if (self.options.sticky_ms > 0) {
                 const until = self.sticky_until_ms.load(.acquire);
-                if (walltime.nowMilli() < until) return null;
+                if (until != 0 and nowMonoMs() < until) return null;
             }
 
             const n = self.read_pools.len;
@@ -328,7 +347,8 @@ pub fn ReadWritePool(comptime D: type) type {
         /// the sticky window (useful in tests / metrics).
         pub fn isSticky(self: *const Self) bool {
             if (self.options.sticky_ms == 0) return false;
-            return walltime.nowMilli() < self.sticky_until_ms.load(.acquire);
+            const until = self.sticky_until_ms.load(.acquire);
+            return until != 0 and nowMonoMs() < until;
         }
     };
 }
@@ -628,4 +648,186 @@ test "ReadWritePool noteReplicaFailure saturates at maxInt(u32) without overflow
     rw.noteReplicaFailure(0);
     try testing.expectEqual(std.math.maxInt(u32), rw.fail_counts[0].load(.acquire));
     try testing.expect(rw.isReplicaUnhealthy(0));
+}
+
+test "ReadWritePool lsn_wait under retry_other_replica walks caught-up peer and fails when all lag" {
+    const Dialect = @import("../base/dialect.zig").Dialect;
+    const Value = @import("../base/value.zig").Value;
+
+    const StubPgDriver = struct {
+        const Self = @This();
+        caught_up: bool = true,
+        lsn: []const u8 = "0/16B3748",
+
+        const StubRow = struct {
+            text: ?[]const u8 = null,
+            flag: ?bool = null,
+
+            fn getText(ptr: *anyopaque, idx: usize) ?[]const u8 {
+                if (idx != 0) return null;
+                return (@as(*const StubRow, @ptrCast(@alignCast(ptr)))).text;
+            }
+            fn getBool(ptr: *anyopaque, idx: usize) ?bool {
+                if (idx != 0) return null;
+                return (@as(*const StubRow, @ptrCast(@alignCast(ptr)))).flag;
+            }
+            fn getInt(_: *anyopaque, _: usize) ?i64 {
+                return null;
+            }
+            fn getFloat(_: *anyopaque, _: usize) ?f64 {
+                return null;
+            }
+            fn getBlob(_: *anyopaque, _: usize) ?[]const u8 {
+                return null;
+            }
+            fn isNull(_: *anyopaque, _: usize) bool {
+                return false;
+            }
+            fn columnCount(_: *anyopaque) usize {
+                return 1;
+            }
+            fn columnName(_: *anyopaque, _: usize) []const u8 {
+                return "v";
+            }
+            const vtable = driver.Row.VTable{
+                .getInt = getInt,
+                .getFloat = getFloat,
+                .getText = getText,
+                .getBlob = getBlob,
+                .getBool = getBool,
+                .isNull = isNull,
+                .columnCount = columnCount,
+                .columnName = columnName,
+            };
+        };
+
+        const StubRows = struct {
+            row: StubRow,
+            emitted: bool = false,
+            fn next(ptr: *anyopaque) ?driver.Row {
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                if (s.emitted) return null;
+                s.emitted = true;
+                return .{ .ptr = &s.row, .vtable = &StubRow.vtable };
+            }
+            fn deinit(ptr: *anyopaque) void {
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                testing.allocator.destroy(s);
+            }
+            const vtable = driver.Rows.VTable{
+                .next = next,
+                .deinit = deinit,
+            };
+        };
+
+        pub fn close(_: *Self) void {}
+        pub fn ping(_: *Self) !void {}
+        pub fn inTransaction(_: *Self) bool {
+            return false;
+        }
+        pub fn dialect(_: *Self) Dialect {
+            return Dialect.postgres;
+        }
+        pub fn asDriver(self: *Self) driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn execFn(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+            return .{ .rows_affected = 0, .last_insert_id = null };
+        }
+        fn queryFn(ptr: *anyopaque, _: ?*const driver.ExecutionContext, sql: []const u8, _: []const Value) driver.Error!driver.Rows {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const st = testing.allocator.create(StubRows) catch return error.OutOfMemory;
+            st.* = .{
+                .row = if (std.mem.indexOf(u8, sql, "pg_current_wal_lsn") != null)
+                    .{ .text = self.lsn }
+                else
+                    .{ .flag = self.caught_up },
+            };
+            return .{ .ptr = st, .vtable = &StubRows.vtable };
+        }
+        fn beginTxFn(_: *anyopaque) driver.Error!driver.Tx {
+            return error.DriverFailed;
+        }
+        fn beginSavepointFn(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+            return error.DriverFailed;
+        }
+        fn closeFn(_: *anyopaque) void {}
+        fn dialectFn(_: *anyopaque) Dialect {
+            return Dialect.postgres;
+        }
+        fn pingFn(_: *anyopaque) driver.Error!void {}
+        fn inTxFn(_: *anyopaque) bool {
+            return false;
+        }
+        const vtable = driver.Driver.VTable{
+            .exec = execFn,
+            .query = queryFn,
+            .beginTx = beginTxFn,
+            .close = closeFn,
+            .dialect = dialectFn,
+            .ping = pingFn,
+            .inTransaction = inTxFn,
+            .beginSavepoint = beginSavepointFn,
+        };
+    };
+
+    const Pool = pool_mod.ConnPool(StubPgDriver);
+    const openCaughtUp = struct {
+        fn f(_: std.mem.Allocator) !StubPgDriver {
+            return .{ .caught_up = true };
+        }
+    }.f;
+    const openLagging = struct {
+        fn f(_: std.mem.Allocator) !StubPgDriver {
+            return .{ .caught_up = false };
+        }
+    }.f;
+
+    var primary = try Pool.init(testing.allocator, .{
+        .connect = openCaughtUp,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer primary.deinit();
+    var r_lag = try Pool.init(testing.allocator, .{
+        .connect = openLagging,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer r_lag.deinit();
+    var r_ok = try Pool.init(testing.allocator, .{
+        .connect = openCaughtUp,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer r_ok.deinit();
+
+    // Case 1: first replica lags, peer is caught up -> retry_other_replica routes to caught-up peer.
+    const mixed = [_]*Pool{ &r_lag, &r_ok };
+    var rw_mixed = try ReadWritePool(StubPgDriver).init(testing.allocator, &primary, &mixed, .{
+        .sticky_ms = 0,
+        .lsn_wait_ms = 1,
+        .on_replica_error = .retry_other_replica,
+    });
+    defer rw_mixed.deinit();
+    rw_mixed.noteWrite();
+    try testing.expect((try rw_mixed.read()).ptr == r_ok.asDriver().ptr);
+
+    // Case 2: all replicas lag -> retry_other_replica returns ReplicaUnavailable (never primary).
+    const all_lag = [_]*Pool{&r_lag};
+    var rw_lag = try ReadWritePool(StubPgDriver).init(testing.allocator, &primary, &all_lag, .{
+        .sticky_ms = 0,
+        .lsn_wait_ms = 1,
+        .on_replica_error = .retry_other_replica,
+    });
+    defer rw_lag.deinit();
+    rw_lag.noteWrite();
+    try testing.expectError(error.ReplicaUnavailable, rw_lag.read());
 }

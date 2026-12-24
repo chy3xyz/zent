@@ -30,7 +30,10 @@ const codegen = @import("../codegen/client.zig");
 const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
 const pool_mod = @import("../sql/pool.zig");
 const driver = @import("../sql/driver.zig");
-const walltime = @import("../sql/walltime.zig");
+
+fn nowMonoMs() i64 {
+    return @max(@as(i64, 0), @divTrunc(driver.monotonicNs(), std.time.ns_per_ms));
+}
 
 /// Tenant-to-shard routing: explicit map first, hash fallback otherwise.
 pub const ShardRouter = struct {
@@ -249,8 +252,8 @@ pub fn PoolSet(comptime D: type) type {
                 } else break next;
             };
             if (n >= self.options.circuit_failures) {
-                const until = walltime.nowMilli() + @as(i64, @intCast(self.options.circuit_cooldown_ms));
-                self.unhealthy_until_ms[index].store(until, .release);
+                const until = nowMonoMs() +| @as(i64, @intCast(self.options.circuit_cooldown_ms));
+                _ = self.unhealthy_until_ms[index].rmw(.Max, until, .release);
                 _ = self.shard_unhealthy_total.fetchAdd(1, .monotonic);
             }
         }
@@ -265,7 +268,7 @@ pub fn PoolSet(comptime D: type) type {
             if (index >= self.pools.len) return true;
             const until = self.unhealthy_until_ms[index].load(.acquire);
             if (until == 0) return false;
-            return walltime.nowMilli() < until;
+            return nowMonoMs() < until;
         }
 
         /// Ping every shard; failures feed the circuit, successes clear it.

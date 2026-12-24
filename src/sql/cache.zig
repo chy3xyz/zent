@@ -394,7 +394,8 @@ const ddl_keywords = std.StaticStringMapWithEql(void, std.static_string_map.eqlA
 });
 
 /// Extract the first SQL keyword after skipping leading ASCII whitespace and
-/// SQL comments (`-- ...\n` and `/* ... */`). Unterminated comments yield `""`.
+/// SQL comments (`-- ...\n` and nested `/* ... */`). Unterminated comments
+/// yield `""`.
 pub fn firstKeyword(sql: []const u8) []const u8 {
     var i: usize = 0;
     while (i < sql.len) {
@@ -406,15 +407,26 @@ pub fn firstKeyword(sql: []const u8) []const u8 {
             continue;
         }
         if (i + 1 < sql.len and sql[i] == '/' and sql[i + 1] == '*') {
+            var depth: usize = 1;
             i += 2;
-            const end = std.mem.indexOf(u8, sql[i..], "*/") orelse return "";
-            i += end + 2;
+            while (i < sql.len and depth > 0) {
+                if (i + 1 < sql.len and sql[i] == '/' and sql[i + 1] == '*') {
+                    depth += 1;
+                    i += 2;
+                } else if (i + 1 < sql.len and sql[i] == '*' and sql[i + 1] == '/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if (depth > 0) return "";
             continue;
         }
         break;
     }
     const rest = sql[i..];
-    const word_end = std.mem.indexOfAny(u8, rest, " \t\n\r\x0b\x0c(;") orelse rest.len;
+    const word_end = std.mem.indexOfAny(u8, rest, " \t\n\r\x0b\x0c(;-/") orelse rest.len;
     return rest[0..word_end];
 }
 
@@ -937,6 +949,11 @@ test "isDDL detection" {
     try std.testing.expect(isDDL("RENAME TABLE foo TO bar"));
     try std.testing.expect(isDDL("-- migration 001\nALTER TABLE foo ADD COLUMN y INT"));
     try std.testing.expect(isDDL("/* header */\n-- line\nCREATE TABLE bar (id INT)"));
+    try std.testing.expect(isDDL("CREATE/*comment*/TABLE bar (id INT)"));
+    try std.testing.expect(isDDL("DROP--note\nTABLE bar"));
+    try std.testing.expect(isDDL("/* outer /* inner */ still */ ALTER TABLE bar ADD COLUMN z INT"));
+    try std.testing.expect(!isDDL("/* outer /* inner */ CREATE TABLE bar (id INT)"));
+    try std.testing.expectEqualStrings("SELECT", firstKeyword("SELECT/*+ INDEX(t) */1"));
     try std.testing.expect(!isDDL("/* unterminated comment CREATE TABLE foo (id INT)"));
     try std.testing.expect(!isDDL("-- only a comment"));
 
