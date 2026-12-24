@@ -39,12 +39,22 @@ res = subprocess.run(
     [__import__('os').environ.get('ZMODU', '../zigmodu/zig-out/bin/zmodu'), 'deadcode', '-j', 'src'],
     capture_output=True, text=True,
 )
-if res.returncode != 0:
+# zmodu exits 1 whenever it reports ANY dead declaration (zigmodu v0.15.32),
+# so a non-zero status is not by itself a failure: the report on stdout is.
+# A status other than 0/1, or a non-JSON stdout (usage/analysis error, which
+# prints to stderr), still fails. The baseline comparison below decides.
+report = None
+if res.returncode in (0, 1):
+    try:
+        report = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        report = None
+if report is None:
     if res.stderr:
         sys.stderr.write(res.stderr)
     print(f'FAIL: zmodu deadcode exited with status {res.returncode}', file=sys.stderr)
-    sys.exit(res.returncode)
-current = json.loads(res.stdout)['dead_declarations']
+    sys.exit(res.returncode or 1)
+current = report['dead_declarations']
 
 def key(x):
     return (x['file'], x['kind'], x['name'], x.get('parent'))
