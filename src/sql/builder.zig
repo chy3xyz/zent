@@ -208,7 +208,7 @@ pub const TableBuilder = struct {
     alias: ?[]const u8 = null,
 
     pub fn c(self: TableBuilder, column: []const u8) ColumnRef {
-        return .{ .table = self.name, .name = column };
+        return .{ .table = self.alias orelse self.name, .name = column };
     }
 
     pub fn appendTo(self: TableBuilder, b: *Builder) !void {
@@ -933,6 +933,7 @@ pub fn InChunked(
     values: []const Value,
     chunk_size: usize,
 ) ![]Predicate {
+    if (chunk_size == 0) return error.InvalidChunkSize;
     if (values.len == 0) return error.EmptyInValues;
     const count = (values.len + chunk_size - 1) / chunk_size;
     const out = try allocator.alloc(Predicate, count);
@@ -1146,7 +1147,7 @@ pub const Order = union(enum) {
     pub fn appendTo(self: Order, b: *Builder) !void {
         switch (self) {
             .column => |o| {
-                try b.ident(o.name);
+                try b.qualifiedIdent(o.name);
                 if (o.desc) try b.writeString(" DESC");
             },
             .expr => |o| {
@@ -1277,25 +1278,9 @@ pub const Join = struct {
             .full => try b.writeString("FULL JOIN "),
         }
         try self.table.appendTo(b);
-        try b.writeString(" ON ");
-        if (self.on_columns) |pair| {
-            if (pair.left_qualifier) |q| {
-                try writeQualifiedColumn(b, q, pair.left);
-            } else {
-                try b.qualifiedIdent(pair.left);
-            }
-            try b.writeString(" = ");
-            if (pair.right_qualifier) |q| {
-                try writeQualifiedColumn(b, q, pair.right);
-            } else {
-                try b.qualifiedIdent(pair.right);
-            }
-        } else if (self.on) |pred| {
-            try pred.appendTo(b);
-        }
-        for (self.on_qualified) |qp| {
-            try b.writeString(" AND ");
-            try appendQualifiedPred(b, qp.pred, qp.qualifier);
+        if (joinHasOn(self)) {
+            try b.writeString(" ON ");
+            try appendJoinOn(b, self);
         }
     }
 };
@@ -1321,8 +1306,8 @@ fn writeUpdateSetColumn(b: *Builder, column: []const u8) !void {
     try b.qualifiedIdent(column);
 }
 
-/// Emit a JOIN's ON clause body (no `ON` keyword) for folding into UPDATE…FROM
-/// WHERE on PostgreSQL/SQLite.
+/// Emit a JOIN's ON clause body (no `ON` keyword) for `Join.appendTo` and for
+/// folding into UPDATE…FROM WHERE on PostgreSQL/SQLite.
 fn appendJoinOn(b: *Builder, j: Join) !void {
     var first = true;
     if (j.on_columns) |pair| {
@@ -1338,7 +1323,9 @@ fn appendJoinOn(b: *Builder, j: Join) !void {
             try b.qualifiedIdent(pair.right);
         }
         first = false;
-    } else if (j.on) |pred| {
+    }
+    if (j.on) |pred| {
+        if (!first) try b.writeString(" AND ");
         try pred.appendTo(b);
         first = false;
     }
@@ -1360,10 +1347,31 @@ pub const CTE = struct {
     materialized: ?bool = null,
 };
 
+fn isSqlIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+}
+
+/// If `sql[start..]` begins a valid PostgreSQL dollar-quote delimiter (`$$` or
+/// `$tag$` where `tag` starts with `[A-Za-z_]` and continues with
+/// `[A-Za-z0-9_]`), returns the closing index exclusive of the delimiter.
+fn matchDollarQuoteTag(sql: []const u8, start: usize) ?usize {
+    if (start >= sql.len or sql[start] != '$') return null;
+    if (start + 1 < sql.len and sql[start + 1] == '$') return start + 2;
+    if (start + 1 >= sql.len) return null;
+    const first = sql[start + 1];
+    if (!(std.ascii.isAlphabetic(first) or first == '_')) return null;
+    var j = start + 2;
+    while (j < sql.len and (std.ascii.isAlphanumeric(sql[j]) or sql[j] == '_')) : (j += 1) {}
+    if (j < sql.len and sql[j] == '$') return j + 1;
+    return null;
+}
+
 /// Append a SQL string, rebasing PostgreSQL $N placeholders by `offset`.
-/// Skips single-quoted string literals (`'...'`) and double-quoted identifiers
-/// (`"..."`) so literal `$1` text (e.g. inside `ContainsEscaped`) is never
-/// rewritten, and parses placeholder indices with overflow protection.
+/// Skips single-quoted string literals (`'...'`), double-quoted identifiers
+/// (`"..."`), dollar-quoted strings (`$tag$...$tag$`), line comments (`--...`),
+/// and nested block comments (`/* ... */`) so literal `$1` text is never
+/// rewritten, ignores `$0` and `$N` embedded in identifiers, and parses
+/// placeholder indices with overflow protection.
 /// For non-PostgreSQL dialects or offset == 0, this is a direct copy.
 fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
     if ((b.dialect).kind() != .postgres or offset == 0) {
@@ -1391,27 +1399,75 @@ fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
             }
             continue;
         }
+        // Line comment: `-- ... \n`
+        if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            const start = i;
+            i += 2;
+            while (i < sql.len and sql[i] != '\n') : (i += 1) {}
+            if (i < sql.len) i += 1;
+            try b.writeString(sql[start..i]);
+            continue;
+        }
+        // Block comment (PostgreSQL supports nesting): `/* ... */`
+        if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            const start = i;
+            i += 2;
+            var depth: usize = 1;
+            while (i < sql.len and depth > 0) {
+                if (sql[i] == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+                    depth += 1;
+                    i += 2;
+                } else if (sql[i] == '*' and i + 1 < sql.len and sql[i + 1] == '/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            try b.writeString(sql[start..i]);
+            continue;
+        }
         if (ch == '$') {
-            const j = i + 1;
-            if (j < sql.len and std.ascii.isDigit(sql[j])) {
-                var k = j;
-                while (k < sql.len and std.ascii.isDigit(sql[k])) : (k += 1) {}
-                if (std.fmt.parseInt(usize, sql[j..k], 10)) |num| {
-                    const sum = std.math.add(usize, num, offset) catch {
-                        try b.writeString(sql[i..k]);
-                        i = k;
-                        continue;
-                    };
-                    var buf: [32]u8 = undefined;
-                    const rebased = try std.fmt.bufPrint(&buf, "${d}", .{sum});
-                    try b.writeString(rebased);
-                    i = k;
-                    continue;
-                } else |_| {
-                    try b.writeString(sql[i..k]);
-                    i = k;
+            const prev_is_ident = i > 0 and isSqlIdentChar(sql[i - 1]);
+            // Dollar-quoted string: `$$...$$` or `$tag$...$tag$`
+            if (!prev_is_ident) {
+                if (matchDollarQuoteTag(sql, i)) |tag_end| {
+                    const tag = sql[i..tag_end];
+                    const start = i;
+                    if (std.mem.indexOfPos(u8, sql, tag_end, tag)) |close_pos| {
+                        i = close_pos + tag.len;
+                    } else {
+                        i = sql.len;
+                    }
+                    try b.writeString(sql[start..i]);
                     continue;
                 }
+            }
+            // Positional placeholder: `$1`, `$2`, ... (not `$0`, not inside an ident)
+            const j = i + 1;
+            if (!prev_is_ident and j < sql.len and std.ascii.isDigit(sql[j])) {
+                var k = j;
+                while (k < sql.len and std.ascii.isDigit(sql[k])) : (k += 1) {}
+                const next_is_ident = k < sql.len and isSqlIdentChar(sql[k]);
+                if (!next_is_ident) {
+                    if (std.fmt.parseInt(usize, sql[j..k], 10)) |num| {
+                        if (num > 0) {
+                            const sum = std.math.add(usize, num, offset) catch {
+                                try b.writeString(sql[i..k]);
+                                i = k;
+                                continue;
+                            };
+                            var buf: [32]u8 = undefined;
+                            const rebased = try std.fmt.bufPrint(&buf, "${d}", .{sum});
+                            try b.writeString(rebased);
+                            i = k;
+                            continue;
+                        }
+                    } else |_| {}
+                }
+                try b.writeString(sql[i..k]);
+                i = k;
+                continue;
             }
         }
         try b.writeByte(ch);
@@ -1656,6 +1712,8 @@ pub const Selector = struct {
     /// is the point — the two copies here had drifted into "the same SQL,
     /// twice", so a clause added to one of them would have missed the other.
     fn writeStatement(s: *Selector) !void {
+        s.b.buffer.clearRetainingCapacity();
+        s.b.args.clearRetainingCapacity();
         if (s.ctes.items.len > 0) {
             try s.b.writeString("WITH ");
             for (s.ctes.items, 0..) |cte, i| {
@@ -1664,7 +1722,7 @@ pub const Selector = struct {
                 try s.b.writeString(" AS (");
                 // Merge the subquery's args first so placeholders align,
                 // then rebase PostgreSQL $N placeholders in the CTE SQL.
-                const arg_offset = s.b.args.items.len;
+                const arg_offset = s.b.arg_base + s.b.args.items.len;
                 try s.b.args.appendSlice(cte.query.args);
                 try appendRebasedSql(&s.b, cte.query.sql, arg_offset);
                 try s.b.writeByte(')');
@@ -1853,8 +1911,14 @@ pub const InsertBuilder = struct {
     }
 
     fn writeStatement(i: *InsertBuilder) !void {
+        i.b.buffer.clearRetainingCapacity();
+        i.b.args.clearRetainingCapacity();
         if (i.or_replace) {
-            try i.b.writeString("INSERT OR REPLACE INTO ");
+            try i.b.writeString(switch ((i.b.dialect).kind()) {
+                .sqlite => "INSERT OR REPLACE INTO ",
+                .mysql => "REPLACE INTO ",
+                .postgres, .unknown => return error.UnsupportedDialect,
+            });
         } else if (i.or_ignore) {
             try i.b.writeString(switch ((i.b.dialect).kind()) {
                 .mysql => "INSERT IGNORE INTO ",
@@ -2165,7 +2229,17 @@ pub const UpdateBuilder = struct {
     /// - **PostgreSQL / SQLite**: `UPDATE t [AS a] SET … FROM other [AS o], …
     ///   WHERE <join ONs> AND <wheres>` (SQLite needs 3.33+)
     fn writeStatement(u: *UpdateBuilder) !void {
+        u.b.buffer.clearRetainingCapacity();
+        u.b.args.clearRetainingCapacity();
         const mysql_join = u.b.dialect.kind() == .mysql;
+        if (!mysql_join) {
+            // PostgreSQL and SQLite render joined UPDATE via `FROM ... WHERE ...`,
+            // which only has INNER JOIN semantics; reject outer joins explicitly
+            // instead of silently narrowing them to INNER JOIN.
+            for (u.joins.items) |j| {
+                if (j.kind != .inner) return error.UnsupportedJoinKind;
+            }
+        }
 
         try u.b.writeString("UPDATE ");
         try u.b.ident(u.table);
@@ -2312,6 +2386,8 @@ pub const DeleteBuilder = struct {
 
     /// Shared body of `query` / `takeQuery` — see `Selector.writeStatement`.
     fn writeStatement(d: *DeleteBuilder) !void {
+        d.b.buffer.clearRetainingCapacity();
+        d.b.args.clearRetainingCapacity();
         try d.b.writeString("DELETE FROM ");
         try d.b.ident(d.table);
         if (d.wheres.items.len > 0) {
@@ -2420,6 +2496,8 @@ pub const BulkUpdateBuilder = struct {
     /// An empty row list writes nothing (the caller still gets an empty
     /// `Builder` query), matching the previous behaviour of both arms.
     fn writeStatement(u: *BulkUpdateBuilder) !void {
+        u.b.buffer.clearRetainingCapacity();
+        u.b.args.clearRetainingCapacity();
         if (u.rows.items.len == 0) return;
 
         var columns = std.array_list.Managed([]const u8).init(u.b.allocator);
@@ -2557,6 +2635,8 @@ pub const BulkDeleteBuilder = struct {
     /// here is still empty and can be inspected.
     fn writeStatement(d: *BulkDeleteBuilder) !void {
         try d.requirePredicate();
+        d.b.buffer.clearRetainingCapacity();
+        d.b.args.clearRetainingCapacity();
 
         try d.b.writeString("DELETE FROM ");
         try d.b.ident(d.table);
@@ -3787,5 +3867,117 @@ test "Selector.with rejects outer dialect mismatch and appendRebasedSql skips qu
         try std.testing.expect(std.mem.indexOf(u8, full.sql, "'%costs $10%'") != null);
         try std.testing.expect(std.mem.indexOf(u8, full.sql, "\"y\" = $2") != null);
         try std.testing.expectEqual(@as(usize, 2), full.args.len);
+    }
+}
+
+test "Pass 24 builder regressions: Table.c alias, Join ON, Order qualified, idempotent query, InsertOrReplace, InChunked, Update outer join, CTE rebase" {
+    const allocator = std.testing.allocator;
+
+    // 1. TableBuilder.c uses alias when present
+    const aliased = TableBuilder{ .name = "users", .alias = "u" };
+    try std.testing.expectEqualStrings("u", aliased.c("id").table.?);
+
+    // 2. Join.appendTo handles on_qualified-only and on_columns + on together
+    {
+        var sel = try Select(allocator, Dialect.sqlite, &.{.{ .table = "u", .name = "id" }});
+        defer sel.deinit();
+        _ = sel.from(aliased);
+        const qp = [_]QualPred{.{ .pred = EQ("active", .{ .bool = true }), .qualifier = "p" }};
+        try sel.joins.append(.{
+            .kind = .inner,
+            .table = .{ .name = "profiles", .alias = "p" },
+            .on_qualified = &qp,
+        });
+        const q = try sel.query();
+        try std.testing.expect(std.mem.indexOf(u8, q.sql, "ON  AND") == null);
+        try std.testing.expect(std.mem.indexOf(u8, q.sql, "ON \"p\".\"active\" = ?") != null);
+        // Idempotent second call produces identical SQL and arg count.
+        const q2 = try sel.query();
+        try std.testing.expectEqualStrings(q.sql, q2.sql);
+        try std.testing.expectEqual(q.args.len, q2.args.len);
+    }
+    {
+        var sel = try Select(allocator, Dialect.sqlite, &.{.{ .table = "u", .name = "id" }});
+        defer sel.deinit();
+        _ = sel.from(aliased);
+        try sel.joins.append(.{
+            .kind = .left,
+            .table = .{ .name = "posts", .alias = "p" },
+            .on_columns = .{ .left = "u.id", .right = "p.user_id" },
+            .on = EQ("p.published", .{ .bool = true }),
+        });
+        const q = try sel.query();
+        try std.testing.expect(std.mem.indexOf(u8, q.sql, "\"u\".\"id\" = \"p\".\"user_id\" AND \"p\".\"published\" = ?") != null);
+    }
+
+    // 3. Order.appendTo splits qualified column names
+    {
+        var sel = try Select(allocator, Dialect.sqlite, &.{.{ .table = "u", .name = "id" }});
+        defer sel.deinit();
+        _ = sel.from(aliased);
+        _ = try sel.orderBy(.{ .column = .{ .name = "u.created_at", .desc = true } });
+        const q = try sel.query();
+        try std.testing.expect(std.mem.indexOf(u8, q.sql, "ORDER BY \"u\".\"created_at\" DESC") != null);
+    }
+
+    // 4. InsertOrReplace dialect dispatch
+    {
+        var ins_my = InsertOrReplace(allocator, Dialect.mysql, "users");
+        defer ins_my.deinit();
+        _ = try ins_my.columns(&.{"name"});
+        _ = try ins_my.values(&.{.{ .string = "a" }});
+        const q_my = try ins_my.query();
+        try std.testing.expect(std.mem.startsWith(u8, q_my.sql, "REPLACE INTO "));
+
+        var ins_pg = InsertOrReplace(allocator, Dialect.postgres, "users");
+        defer ins_pg.deinit();
+        _ = try ins_pg.columns(&.{"name"});
+        _ = try ins_pg.values(&.{.{ .string = "a" }});
+        try std.testing.expectError(error.UnsupportedDialect, ins_pg.query());
+    }
+
+    // 5. UpdateBuilder rejects non-inner joins on PG/SQLite
+    {
+        var ub = Update(allocator, Dialect.postgres, "orders");
+        defer ub.deinit();
+        _ = try ub.set("status", .{ .string = "done" });
+        try ub.joins.append(.{
+            .kind = .left,
+            .table = Table("customers"),
+            .on_columns = .{ .left = "orders.customer_id", .right = "customers.id" },
+        });
+        try std.testing.expectError(error.UnsupportedJoinKind, ub.query());
+    }
+
+    // 6. InChunked rejects chunk_size == 0
+    {
+        const vals = [_]Value{.{ .int = 1 }};
+        try std.testing.expectError(error.InvalidChunkSize, InChunked(allocator, "id", &vals, 0));
+    }
+
+    // 7. appendRebasedSql skips comments, dollar quotes, $0, and ident-attached $1; CTE honors arg_base
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        try appendRebasedSql(&b, "SELECT $1, $0, col$1, $$ $1 $$, /* $1 /* $2 */ */ -- $1\n $2", 5);
+        try std.testing.expectEqualStrings(
+            "SELECT $6, $0, col$1, $$ $1 $$, /* $1 /* $2 */ */ -- $1\n $7",
+            b.buffer.items,
+        );
+    }
+    {
+        var c1 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer c1.deinit();
+        _ = c1.from(Table("a"));
+        _ = try c1.where(EQ("x", .{ .int = 1 }));
+        const q1 = try c1.takeQuery();
+
+        var outer = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer outer.deinit();
+        outer.b.arg_base = 3;
+        try outer.with("c1", q1);
+        _ = outer.from(Table("c1"));
+        const full = try outer.query();
+        try std.testing.expect(std.mem.indexOf(u8, full.sql, "\"x\" = $4") != null);
     }
 }

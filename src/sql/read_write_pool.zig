@@ -147,23 +147,91 @@ pub fn ReadWritePool(comptime D: type) type {
             self.write_pos_lock.unlock();
         }
 
+        fn failClosedSticky(self: *Self) void {
+            if (self.options.lsn_wait_ms == 0) return;
+            const until = nowMonoMs() +| @as(i64, @intCast(self.options.lsn_wait_ms));
+            _ = self.sticky_until_ms.rmw(.Max, until, .release);
+        }
+
+        fn parsePgLsn(s: []const u8) ?u64 {
+            const slash = std.mem.indexOfScalar(u8, s, '/') orelse return null;
+            const hi_s = s[0..slash];
+            const lo_s = s[slash + 1 ..];
+            if (hi_s.len == 0 or lo_s.len == 0 or hi_s.len > 8 or lo_s.len > 8) return null;
+            const hi = std.fmt.parseInt(u32, hi_s, 16) catch return null;
+            const lo = std.fmt.parseInt(u32, lo_s, 16) catch return null;
+            return (@as(u64, hi) << 32) | @as(u64, lo);
+        }
+
         fn captureWritePosition(self: *Self) void {
             const drv = self.write_pool.asDriver();
-            const sql: []const u8 = switch (drv.dialect().kind()) {
-                .postgres => "SELECT pg_current_wal_lsn()::text",
-                .mysql => "SELECT @@GLOBAL.gtid_executed",
+            switch (drv.dialect().kind()) {
+                .postgres => {
+                    var rows = drv.query("SELECT pg_current_wal_lsn()::text", &.{}) catch {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    defer rows.deinit();
+                    const row = rows.next() orelse {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    if (rows.nextError() != null) {
+                        self.failClosedSticky();
+                        return;
+                    }
+                    const text = row.getText(0) orelse {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    const new_lsn = parsePgLsn(text) orelse {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    if (text.len > self.write_pos.len) {
+                        self.failClosedSticky();
+                        return;
+                    }
+                    self.lockWritePos();
+                    defer self.unlockWritePos();
+                    if (self.write_pos_len > 0) {
+                        if (parsePgLsn(self.write_pos[0..self.write_pos_len])) |cur_lsn| {
+                            // Never regress write_pos to an older LSN under concurrency.
+                            if (new_lsn <= cur_lsn) return;
+                        }
+                    }
+                    @memcpy(self.write_pos[0..text.len], text);
+                    self.write_pos_len = text.len;
+                },
+                .mysql => {
+                    var rows = drv.query("SELECT @@GLOBAL.gtid_executed", &.{}) catch {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    defer rows.deinit();
+                    const row = rows.next() orelse {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    if (rows.nextError() != null) {
+                        self.failClosedSticky();
+                        return;
+                    }
+                    const text = row.getText(0) orelse {
+                        self.failClosedSticky();
+                        return;
+                    };
+                    if (text.len == 0 or text.len > self.write_pos.len) {
+                        self.failClosedSticky();
+                        return;
+                    }
+                    self.lockWritePos();
+                    defer self.unlockWritePos();
+                    @memcpy(self.write_pos[0..text.len], text);
+                    self.write_pos_len = text.len;
+                },
                 .sqlite, .unknown => return,
-            };
-            var rows = drv.query(sql, &.{}) catch return;
-            defer rows.deinit();
-            const row = rows.next() orelse return;
-            if (rows.nextError() != null) return;
-            const text = row.getText(0) orelse return;
-            if (text.len == 0 or text.len > self.write_pos.len) return;
-            self.lockWritePos();
-            defer self.unlockWritePos();
-            @memcpy(self.write_pos[0..text.len], text);
-            self.write_pos_len = text.len;
+            }
         }
 
         fn copyWritePos(self: *Self, buf: []u8) ?[]const u8 {
@@ -290,43 +358,21 @@ pub fn ReadWritePool(comptime D: type) type {
         /// primary (or `error.ReplicaUnavailable` under `.fail` /
         /// `.retry_other_replica` when no replica is healthy).
         pub fn read(self: *Self) error{ReplicaUnavailable}!driver.Driver {
-            const idx = try self.readIndex();
-            if (idx == null) return self.write_pool.asDriver();
-            if (self.options.lsn_wait_ms > 0 and !self.waitForReplica(idx.?)) {
-                switch (self.options.on_replica_error) {
-                    .fallback_primary => return self.write_pool.asDriver(),
-                    .fail => return error.ReplicaUnavailable,
-                    .retry_other_replica => {
-                        const n = self.read_pools.len;
-                        var step: usize = 1;
-                        while (step < n) : (step += 1) {
-                            const peer = (idx.? + step) % n;
-                            if (self.isReplicaUnhealthy(peer)) {
-                                _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
-                                continue;
-                            }
-                            if (self.replicaCaughtUp(peer)) {
-                                return self.read_pools[peer].asDriver();
-                            }
-                        }
-                        return error.ReplicaUnavailable;
-                    },
-                }
-            }
-            return self.read_pools[idx.?].asDriver();
+            const idx = (try self.readIndex()) orelse return self.write_pool.asDriver();
+            return self.read_pools[idx].asDriver();
         }
 
         /// Like `read`, but returns the replica index (`null` = primary was
-        /// chosen). Useful for metrics labels and for `noteReplicaFailure`.
+        /// chosen). Applies the same sticky window, circuit breaker, LSN wait,
+        /// and `on_replica_error` fallback policy as `read()`.
         pub fn readIndex(self: *Self) error{ReplicaUnavailable}!?usize {
             if (self.read_pools.len == 0) return null;
-            if (self.options.sticky_ms > 0) {
-                const until = self.sticky_until_ms.load(.acquire);
-                if (until != 0 and nowMonoMs() < until) return null;
-            }
+            const until = self.sticky_until_ms.load(.acquire);
+            if (until != 0 and nowMonoMs() < until) return null;
 
             const n = self.read_pools.len;
             const start = self.rr.fetchAdd(1, .monotonic) % n;
+            var candidate: ?usize = null;
             var tried: usize = 0;
             while (tried < n) : (tried += 1) {
                 const i = (start + tried) % n;
@@ -334,19 +380,42 @@ pub fn ReadWritePool(comptime D: type) type {
                     _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
                     continue;
                 }
-                return i;
+                candidate = i;
+                break;
             }
 
-            return switch (self.options.on_replica_error) {
+            const idx = candidate orelse return switch (self.options.on_replica_error) {
                 .fallback_primary => null,
                 .fail, .retry_other_replica => error.ReplicaUnavailable,
             };
+
+            if (self.options.lsn_wait_ms > 0 and !self.waitForReplica(idx)) {
+                return switch (self.options.on_replica_error) {
+                    .fallback_primary => null,
+                    .fail => error.ReplicaUnavailable,
+                    .retry_other_replica => blk: {
+                        var step: usize = 1;
+                        while (step < n) : (step += 1) {
+                            const peer = (idx + step) % n;
+                            if (self.isReplicaUnhealthy(peer)) {
+                                _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
+                                continue;
+                            }
+                            if (self.replicaCaughtUp(peer)) {
+                                break :blk peer;
+                            }
+                        }
+                        break :blk error.ReplicaUnavailable;
+                    },
+                };
+            }
+
+            return idx;
         }
 
         /// True when `read()` would currently prefer the primary because of
         /// the sticky window (useful in tests / metrics).
         pub fn isSticky(self: *const Self) bool {
-            if (self.options.sticky_ms == 0) return false;
             const until = self.sticky_until_ms.load(.acquire);
             return until != 0 and nowMonoMs() < until;
         }
@@ -830,4 +899,7 @@ test "ReadWritePool lsn_wait under retry_other_replica walks caught-up peer and 
     defer rw_lag.deinit();
     rw_lag.noteWrite();
     try testing.expectError(error.ReplicaUnavailable, rw_lag.read());
+    // readIndex() applies the same LSN wait and fallback policy as read().
+    try testing.expectError(error.ReplicaUnavailable, rw_lag.readIndex());
+    try testing.expectEqual(@as(?usize, 1), try rw_mixed.readIndex());
 }

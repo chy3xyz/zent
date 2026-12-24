@@ -159,6 +159,40 @@ pub fn freeStatementDiagnosis(allocator: std.mem.Allocator, diagnosis: *Statemen
     diagnosis.* = .{};
 }
 
+/// True when `sql` contains at least one non-whitespace, non-comment token
+/// (or an unclosed `/*` block comment, which must reach the driver as a syntax
+/// error rather than being silently dropped as `.empty`).
+fn hasExecutableSql(sql: []const u8) bool {
+    var i: usize = 0;
+    while (i < sql.len) {
+        const c = sql[i];
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            i += 1;
+            continue;
+        }
+        if (c == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            i += 2;
+            while (i < sql.len and sql[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (c == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            i += 2;
+            var closed = false;
+            while (i + 1 < sql.len) : (i += 1) {
+                if (sql[i] == '*' and sql[i + 1] == '/') {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) return true;
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 /// Prepare `sql` with `args` through `drv` and throw it away — see the module
 /// doc for what each dialect can and cannot see at that stage.
 ///
@@ -169,8 +203,7 @@ pub fn checkStatement(
     sql: []const u8,
     args: []const Value,
 ) !StatementDiagnosis {
-    const trimmed = std.mem.trim(u8, sql, " \t\r\n");
-    if (trimmed.len == 0) {
+    if (!hasExecutableSql(sql)) {
         return .{ .problem = .empty, .message = try allocator.dupe(u8, "the statement is empty") };
     }
 
@@ -236,11 +269,12 @@ fn classify(dialect: Dialect, diagnosis: StatementDiagnosis) Classification {
     };
 }
 
-/// MySQL errno: 1064 ER_PARSE_ERROR, 1146 ER_NO_SUCH_TABLE, 1109
-/// ER_UNKNOWN_TABLE, 1054 ER_BAD_FIELD_ERROR.
+/// MySQL errno: 1064 ER_PARSE_ERROR, 1065 ER_EMPTY_QUERY, 1146 ER_NO_SUCH_TABLE,
+/// 1109 ER_UNKNOWN_TABLE, 1054 ER_BAD_FIELD_ERROR.
 fn classifyMysql(errno: i32) Classification {
     return .{ .problem = switch (errno) {
         1064 => .syntax,
+        1065 => .empty,
         1146, 1109 => .missing_relation,
         1054 => .missing_column,
         else => .other,
@@ -632,4 +666,19 @@ test "StatementDiagnosis.status maps every problem" {
         const d = StatementDiagnosis{ .problem = case.problem };
         try std.testing.expectEqual(case.expected, d.status());
     }
+}
+
+test "checkStatement classifies comment-only SQL as empty and MySQL 1065 as empty" {
+    const allocator = std.testing.allocator;
+    var state = MockState{ .report = .{ .kind = .ok } };
+    const drv = mockDriver(&state);
+
+    var d1 = try checkStatement(allocator, drv, "-- header comment\n/* block */  \n", &.{});
+    defer freeStatementDiagnosis(allocator, &d1);
+    try std.testing.expectEqual(Problem.empty, d1.problem);
+
+    // Unclosed block comment must still reach the driver (not be treated as .empty).
+    try std.testing.expect(hasExecutableSql("/* unclosed"));
+    try std.testing.expect(!hasExecutableSql("  -- only line comment"));
+    try std.testing.expectEqual(Problem.empty, classifyMysql(1065).problem);
 }

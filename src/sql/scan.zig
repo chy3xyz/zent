@@ -89,23 +89,47 @@ pub fn scanRowNamed(comptime T: type, allocator: std.mem.Allocator, row: Row) !T
     return scanRowNamedWithArena(T, allocator, row, null);
 }
 
+/// Recursive safe zero/default initializer that handles `std.json.Value`,
+/// non-optional slices, non-zero-based enums, and structs/arrays nesting them
+/// without hitting `std.mem.zeroes` compile errors.
+fn zeroValue(comptime F: type) F {
+    @setEvalBranchQuota(budget.flat);
+    if (comptime F == std.json.Value) return .null;
+    return switch (@typeInfo(F)) {
+        .optional => null,
+        .pointer => |p| if (p.size == .slice) &.{} else std.mem.zeroes(F),
+        .@"enum" => |e| blk: {
+            if (comptime std.enums.fromInt(F, 0)) |zero_tag| break :blk zero_tag;
+            if (comptime e.field_names.len > 0) break :blk @field(F, e.field_names[0]);
+            break :blk std.mem.zeroes(F);
+        },
+        .@"struct" => |s| blk: {
+            if (comptime s.layout != .auto) break :blk std.mem.zeroes(F);
+            var out: F = undefined;
+            inline for (s.field_names, s.field_types) |fname, ftype| {
+                @field(out, fname) = zeroValue(ftype);
+            }
+            break :blk out;
+        },
+        .array => |a| @as(F, @splat(zeroValue(a.child))),
+        else => std.mem.zeroes(F),
+    };
+}
+
 /// Field-by-field zero-initialization. `std.mem.zeroes` rejects structs that
-/// carry a `std.json.Value` field (std forbids zeroing Value), so those
-/// fields default to `.null` while everything else is zeroed. Used by entity
-/// scans and the create path.
+/// carry a `std.json.Value` field or a non-zero-based enum, so those delegate
+/// to `zeroValue`. Used by entity scans and the create path.
 pub fn zeroInit(comptime T: type) T {
     @setEvalBranchQuota(budget.flat);
     var value: T = undefined;
     const ei = @typeInfo(T).@"struct";
     inline for (ei.field_names, ei.field_types) |fname, ftype| {
-        if (comptime ftype == std.json.Value) {
-            @field(value, fname) = .null;
-        } else if (comptime isSyntheticField(fname) and !std.mem.eql(u8, fname, "json_arena")) {
+        if (comptime isSyntheticField(fname) and !std.mem.eql(u8, fname, "json_arena")) {
             // `edges` / `select_values`: empty default. Do not `zeroes` a
             // slice field — that yields a null pointer with len 0.
             @field(value, fname) = .{};
         } else {
-            @field(value, fname) = std.mem.zeroes(ftype);
+            @field(value, fname) = zeroValue(ftype);
         }
     }
     return value;
@@ -116,8 +140,7 @@ pub fn zeroInit(comptime T: type) T {
 /// scanners fall back to, so a DTO can express what an absent column means
 /// (`retries: u32 = 3`) without an explicit conversion step.
 ///
-/// `std.json.Value` has no zeroable representation, so it still defaults to
-/// `.null`.
+/// `std.json.Value` and non-zero-based enums delegate to `zeroValue`.
 fn defaultInit(comptime T: type) T {
     @setEvalBranchQuota(budget.flat);
     var value: T = undefined;
@@ -125,10 +148,8 @@ fn defaultInit(comptime T: type) T {
     inline for (ei.field_names, ei.field_types, ei.field_attrs) |fname, ftype, attrs| {
         if (attrs.defaultValue(ftype)) |declared| {
             @field(value, fname) = declared;
-        } else if (comptime ftype == std.json.Value) {
-            @field(value, fname) = .null;
         } else {
-            @field(value, fname) = std.mem.zeroes(ftype);
+            @field(value, fname) = zeroValue(ftype);
         }
     }
     return value;
@@ -227,12 +248,10 @@ pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, r
 }
 
 /// Zero/empty fallback for a lenient scalar scan (`NULL` or `TypeMismatch`).
-/// `std.mem.zeroes` forbids `std.json.Value` and non-optional slices need an
-/// explicit empty slice rather than a zeroed pointer.
+/// Delegates to `zeroValue` so `std.json.Value`, slices, non-zero-based enums,
+/// and nested structs all work without `std.mem.zeroes` errors.
 fn zeroScalar(comptime T: type) T {
-    if (comptime T == std.json.Value) return .null;
-    if (comptime @typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .slice) return &.{};
-    return std.mem.zeroes(T);
+    return zeroValue(T);
 }
 
 /// Number of result-set columns a positional scan of `T` consumes: the struct
@@ -772,14 +791,27 @@ pub fn scanColumn(comptime T: type, allocator: std.mem.Allocator, row: Row, inde
             };
         },
         .@"enum" => {
-            if (row.getInt(index)) |v| {
-                return std.enums.fromInt(T, v) orelse {
+            // Check text first: on SQLite expressions/views, `getInt` coerces
+            // non-numeric text (e.g. `"deleted"`) to `0`, which would silently
+            // decode into tag 0 instead of matching the tag name or returning
+            // `TypeMismatch`. Numeric text (e.g. `"1"`) still falls back to
+            // strict integer parsing into `fromInt`.
+            if (row.getText(index)) |text| {
+                if (std.meta.stringToEnum(T, text)) |matched| return matched;
+                const Tag = @typeInfo(T).@"enum".tag_type;
+                const trimmed = std.mem.trim(u8, text, " \t");
+                if (std.fmt.parseInt(Tag, trimmed, 10)) |v| {
+                    return std.enums.fromInt(T, v) orelse {
+                        @branchHint(.cold);
+                        return error.TypeMismatch;
+                    };
+                } else |_| {
                     @branchHint(.cold);
                     return error.TypeMismatch;
-                };
+                }
             }
-            if (row.getText(index)) |text| {
-                return std.meta.stringToEnum(T, text) orelse {
+            if (row.getInt(index)) |v| {
+                return std.enums.fromInt(T, v) orelse {
                     @branchHint(.cold);
                     return error.TypeMismatch;
                 };
@@ -2057,4 +2089,54 @@ test "scanRowLenient scalars fall back to zero on NULL and TypeMismatch, includi
     const json_row = Row{ .ptr = @ptrCast(@constCast(&json_data)), .vtable = &mock_vtable };
     const val = try scanRowWithArena(std.json.Value, allocator, json_row, &arena);
     try std.testing.expectEqual(@as(i64, 1), val.object.get("k").?.integer);
+}
+
+test "scanRow enum checks text before int and zeroInit handles non-zero-based enums" {
+    const allocator = std.testing.allocator;
+    const Status = enum(u8) { active = 0, deleted = 1 };
+    const NonZero = enum(u8) { first = 1, second = 2 };
+    const Wrapper = struct {
+        status: NonZero,
+        payload: std.json.Value,
+    };
+
+    // Simulate SQLite returning both text "deleted" and coerced int 0:
+    // enum scan must decode text "deleted" -> .deleted, NOT 0 -> .active.
+    const text_coerced = MockRowData{
+        .ints = &.{0},
+        .floats = &.{null},
+        .texts = &.{"deleted"},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const row1 = Row{ .ptr = @ptrCast(@constCast(&text_coerced)), .vtable = &mock_vtable };
+    try std.testing.expectEqual(Status.deleted, try scanRow(Status, allocator, row1));
+
+    // Invalid text must fail with TypeMismatch even if getInt returns 0.
+    const bad_text = MockRowData{
+        .ints = &.{0},
+        .floats = &.{null},
+        .texts = &.{"bogus"},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const row2 = Row{ .ptr = @ptrCast(@constCast(&bad_text)), .vtable = &mock_vtable };
+    try std.testing.expectError(error.TypeMismatch, scanRow(Status, allocator, row2));
+
+    // Numeric text still maps via fromInt.
+    const num_text = MockRowData{
+        .ints = &.{1},
+        .floats = &.{null},
+        .texts = &.{"1"},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const row3 = Row{ .ptr = @ptrCast(@constCast(&num_text)), .vtable = &mock_vtable };
+    try std.testing.expectEqual(Status.deleted, try scanRow(Status, allocator, row3));
+
+    // zeroInit / zeroScalar / defaultInit must compile and succeed for non-zero-based enums & nested json.Value.
+    const z = zeroInit(Wrapper);
+    try std.testing.expectEqual(NonZero.first, z.status);
+    try std.testing.expectEqual(std.json.Value.null, z.payload);
+    try std.testing.expectEqual(NonZero.first, zeroScalar(NonZero));
 }
