@@ -195,7 +195,11 @@ pub fn CrudService(
             for (entities) |e| {
                 _ = try b.setFieldValue(tenant_col, tenant_id);
                 inline for (info.fields) |f| {
-                    if (!f.is_id and !std.mem.eql(u8, f.name, tenant_col)) {
+                    if (!f.is_id and
+                        !std.mem.eql(u8, f.name, "created_by") and
+                        !std.mem.eql(u8, f.name, "updated_by") and
+                        !std.mem.eql(u8, f.name, tenant_col))
+                    {
                         _ = try b.setFieldValue(f.name, @field(e, f.name));
                     }
                 }
@@ -225,7 +229,10 @@ pub fn CrudService(
             for (entities) |e| {
                 _ = try b.setFieldValue(tenant_col, tenant_id);
                 inline for (info.fields) |f| {
-                    if (!std.mem.eql(u8, f.name, tenant_col)) {
+                    if (!std.mem.eql(u8, f.name, "created_by") and
+                        !std.mem.eql(u8, f.name, "updated_by") and
+                        !std.mem.eql(u8, f.name, tenant_col))
+                    {
                         _ = try b.setFieldValue(f.name, @field(e, f.name));
                     }
                 }

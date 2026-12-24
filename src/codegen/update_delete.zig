@@ -374,6 +374,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 var found = false;
                 for (info.fields) |f| {
                     if (std.mem.eql(u8, f.name, field_name)) {
+                        if (f.immutable) @compileError("Field is immutable: " ++ field_name);
                         found = true;
                         break;
                     }

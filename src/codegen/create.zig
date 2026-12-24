@@ -725,12 +725,12 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                         entity.json_arena = a;
                         break :blk a;
                     };
-                    return std.json.parseFromSliceLeaky(T, arena.allocator(), json_text, .{}) catch |err| switch (err) {
+                    return std.json.parseFromSliceLeaky(T, arena.allocator(), json_text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                         error.OutOfMemory => error.OutOfMemory,
                         else => error.TypeMismatch,
                     };
                 }
-                return std.json.parseFromSliceLeaky(T, allocator, json_text, .{}) catch |err| switch (err) {
+                return std.json.parseFromSliceLeaky(T, allocator, json_text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.TypeMismatch,
                 };
@@ -791,12 +791,12 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             entity.json_arena = a;
                             break :blk a;
                         };
-                        return std.json.parseFromSliceLeaky(T, arena.allocator(), text, .{}) catch |err| switch (err) {
+                        return std.json.parseFromSliceLeaky(T, arena.allocator(), text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                             error.OutOfMemory => error.OutOfMemory,
                             else => error.TypeMismatch,
                         };
                     }
-                    return std.json.parseFromSliceLeaky(T, allocator, text, .{}) catch |err| switch (err) {
+                    return std.json.parseFromSliceLeaky(T, allocator, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                         error.OutOfMemory => error.OutOfMemory,
                         else => error.TypeMismatch,
                     };
@@ -1134,6 +1134,14 @@ fn buildUpsertSuffix(
             try buf.print("\"{s}\"=EXCLUDED.\"{s}\"", .{ col, col });
         }
     }
+    // When every inserted column is either the PK or part of the conflict
+    // target (e.g. a unique-key-only table or junction table), emit a no-op
+    // self-update instead of invalid empty `DO UPDATE SET `, so `RETURNING`
+    // still returns the existing row's primary key.
+    if (first) {
+        const fallback_col = if (conflict_columns.len > 0) conflict_columns[0] else pk_field;
+        try buf.print("\"{s}\"=EXCLUDED.\"{s}\"", .{ fallback_col, fallback_col });
+    }
     return try buf.toOwnedSlice();
 }
 
@@ -1401,6 +1409,9 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                 return std.array_list.Managed(i64).init(self.allocator);
             }
 
+            for (self.rows.items) |*row| {
+                fillAuditUser(info, self.privacy_ctx, row, false);
+            }
             try self.runInterceptors();
             var hook_ctx = HookContext{
                 .op = .create,
@@ -3291,5 +3302,146 @@ test "Optional and slice-typed field.JSON round-trip across Create, Update, Bulk
         try std.testing.expectEqualStrings("gamma", rows.items[0].tags[0]);
         try std.testing.expectEqualStrings("light", rows.items[1].meta.?.theme);
         try std.testing.expectEqualStrings("auto", rows.items[2].meta.?.theme);
+    }
+}
+
+test "CreateBuilder.Save JSON strings survive builder.deinit without dangling" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Settings = struct { theme: []const u8, note: []const u8 };
+    const Pref = Schema("JsonLifetimePref", .{
+        .fields = &.{
+            field.JSON("settings", Settings),
+            field.JSONValue("raw"),
+        },
+    });
+    const graph = comptime buildGraph(&.{Pref});
+    const infos = graph.types;
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    const cli = client_mod.EntityClient(infos, infos[0]).init(allocator, drv.asDriver());
+
+    // Builder is destroyed before the returned entity is read; without
+    // `.allocate = .alloc_always`, unescaped JSON strings aliased
+    // `builder.owned_strings` and became dangling pointers after `b.deinit()`.
+    var saved = blk: {
+        var b = try cli.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("settings", Settings{ .theme = "dark-mode", .note = "plain-ascii" });
+        var raw_obj = std.json.ObjectMap.empty;
+        defer raw_obj.deinit(allocator);
+        try raw_obj.put(allocator, "env", .{ .string = "production" });
+        _ = try b.setFieldValue("raw", std.json.Value{ .object = raw_obj });
+        break :blk try b.Save();
+    };
+    defer cli.deinitRow(&saved);
+
+    // Churn the allocator to make any use-after-free surface reliably.
+    const churn = try allocator.alloc(u8, 128);
+    @memset(churn, 0xAA);
+    allocator.free(churn);
+
+    try std.testing.expectEqualStrings("dark-mode", saved.settings.theme);
+    try std.testing.expectEqualStrings("plain-ascii", saved.settings.note);
+    try std.testing.expectEqualStrings("production", saved.raw.object.get("env").?.string);
+}
+
+test "buildUpsertSuffix emits valid self-update when all columns are conflict columns" {
+    const allocator = std.testing.allocator;
+    const cols = [_][]const u8{"name"};
+    const conflict = [_][]const u8{"name"};
+    const suffix = try buildUpsertSuffix(allocator, true, true, false, false, &cols, &conflict, "id", true, null, "tags");
+    defer allocator.free(suffix);
+    try std.testing.expectEqualStrings(" ON CONFLICT (\"name\") DO UPDATE SET \"name\"=EXCLUDED.\"name\"", suffix);
+
+    // End-to-end bulk upsert on SQLite with a unique-key-only entity.
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Tag = Schema("UniqueOnlyTag", .{
+        .fields = &.{
+            field.String("name").Unique(),
+        },
+    });
+    const graph = comptime buildGraph(&.{Tag});
+    const infos = graph.types;
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    const cli = client_mod.EntityClient(infos, infos[0]).init(allocator, drv.asDriver());
+
+    const first_ids = blk: {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("name", "zig");
+        break :blk try bi.SaveOrUpdateOn(&.{"name"});
+    };
+    defer first_ids.deinit();
+
+    const second_ids = blk: {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("name", "zig");
+        break :blk try bi.SaveOrUpdateOn(&.{"name"});
+    };
+    defer second_ids.deinit();
+
+    try std.testing.expectEqual(first_ids.items[0], second_ids.items[0]);
+}
+
+test "BulkInsert auto-fills AuditMixin created_by and updated_by from privacy context" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Audited = Schema("BulkAuditedItem", .{
+        .fields = &.{field.String("name")},
+        .mixins = &.{mixin.AuditMixin},
+    });
+    const graph = comptime buildGraph(&.{Audited});
+    const infos = graph.types;
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    var cli = client_mod.EntityClient(infos, infos[0]).init(allocator, drv.asDriver());
+    cli.privacy_ctx = .{ .user_id = 42 };
+
+    var bi = try cli.BulkInsert();
+    defer bi.deinit();
+    _ = try bi.setFieldValue("name", "one");
+    _ = try bi.Next();
+    _ = try bi.setFieldValue("name", "two");
+    var ids = try bi.Save();
+    defer ids.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ids.items.len);
+
+    var q = cli.Query();
+    defer q.deinit();
+    var rows = try q.All();
+    defer cli.deinitRows(&rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    for (rows.items) |r| {
+        try std.testing.expectEqual(@as(?i64, 42), r.created_by);
+        try std.testing.expectEqual(@as(?i64, 42), r.updated_by);
     }
 }
