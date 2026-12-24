@@ -286,30 +286,29 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
         // Callers that need the constraint: pass the graph to CrossRef (or
         // migrate through `migrateSchema`).
         for (info.edges) |e| {
-            if (e.kind == .from and (e.relation == .o2m or e.relation == .m2o)) {
-                // O2M/M2O From edge: this entity has a foreign key column
-                // e.g., Car.owner -> User (owner_id column in car table), named
-                // by the edge (`Field("owner_id")`) when it says so and
-                // `<edge>_id` otherwise — `graph.getEdgeFKColumn`'s choice, so
-                // this DDL and the queries name the same column.
+            if (e.kind == .from and (e.relation == .o2m or e.relation == .m2o or e.relation == .o2o)) {
+                // O2M/M2O/O2O From edge: this entity has a foreign key column
+                // named by the edge (`Field("owner_id")`) when it says so and
+                // `<edge>_id` otherwise — matching `tableFromTypeInfoCrossRef`
+                // and `graph.getEdgeFKColumn`. Skip adding a duplicate column
+                // if it was already declared explicitly in `info.fields`.
                 const fk_col_name = e.field_name orelse (e.name ++ "_id");
-                const col = ColumnDef{
-                    .name = fk_col_name,
-                    .sql_type = "INTEGER",
-                    .not_null = e.required,
-                    .unique = e.unique,
-                };
-                columns = columns ++ &[_]ColumnDef{col};
-            } else if (e.kind == .from and e.relation == .o2o) {
-                // O2O From edge: foreign key column
-                const fk_col_name = e.name ++ "_id";
-                const col = ColumnDef{
-                    .name = fk_col_name,
-                    .sql_type = "INTEGER",
-                    .not_null = e.required,
-                    .unique = true, // O2O FK is always unique
-                };
-                columns = columns ++ &[_]ColumnDef{col};
+                var col_exists = false;
+                for (columns) |c| {
+                    if (std.mem.eql(u8, c.name, fk_col_name)) {
+                        col_exists = true;
+                        break;
+                    }
+                }
+                if (!col_exists) {
+                    const col = ColumnDef{
+                        .name = fk_col_name,
+                        .sql_type = "INTEGER",
+                        .not_null = e.required,
+                        .unique = if (e.relation == .o2o) true else e.unique,
+                    };
+                    columns = columns ++ &[_]ColumnDef{col};
+                }
             }
         }
 
@@ -451,12 +450,15 @@ pub fn createTableSQLAllocWithServer(
     try quoteIdentToBuffer(dialect, &buf, table.name);
     try buf.appendSlice(" (\n");
 
+    const is_composite_pk = table.primary_keys.len > 1;
     for (table.columns, 0..) |col, i| {
+        const inline_pk = col.primary_key and !is_composite_pk;
         var sql_type = columnSQLType(col, dialect);
         // PostgreSQL: a bare `INTEGER PRIMARY KEY` has no default, so an
         // INSERT without an explicit id fails NOT NULL on RETURNING. Map
-        // auto-increment ids to SERIAL/BIGSERIAL (which own a sequence).
-        if (col.auto_increment and dialect.kind() == .postgres) {
+        // single-column auto-increment ids to SERIAL/BIGSERIAL (which own a
+        // sequence); composite PK columns stay their declared integer type.
+        if (col.auto_increment and !is_composite_pk and dialect.kind() == .postgres) {
             sql_type = if (std.ascii.eqlIgnoreCase(sql_type, "BIGINT")) "BIGSERIAL" else "SERIAL";
         }
         if (i > 0) try buf.appendSlice(",\n");
@@ -465,7 +467,7 @@ pub fn createTableSQLAllocWithServer(
         try buf.appendSlice(" ");
         try buf.appendSlice(sql_type);
 
-        if (col.primary_key and isSQLiteDialect(dialect)) {
+        if (inline_pk and isSQLiteDialect(dialect)) {
             // SQLite AUTOINCREMENT only valid on INTEGER PRIMARY KEY.
             if (std.ascii.eqlIgnoreCase(sql_type, "INTEGER") or
                 std.ascii.eqlIgnoreCase(sql_type, "INT"))
@@ -474,7 +476,7 @@ pub fn createTableSQLAllocWithServer(
             } else {
                 try buf.appendSlice(" PRIMARY KEY");
             }
-        } else if (col.primary_key) {
+        } else if (inline_pk) {
             try buf.appendSlice(" PRIMARY KEY");
             if (col.auto_increment and
                 dialect.kind() == .mysql and
@@ -484,11 +486,11 @@ pub fn createTableSQLAllocWithServer(
             }
         }
 
-        if (col.not_null and !col.primary_key) {
+        if (col.not_null and !inline_pk) {
             try buf.appendSlice(" NOT NULL");
         }
 
-        if (col.unique and !col.primary_key) {
+        if (col.unique and !inline_pk) {
             try buf.appendSlice(" UNIQUE");
         }
 
@@ -1183,6 +1185,90 @@ test "appendDefaultValue doubles backslashes inside MySQL string defaults only" 
     const sqlite_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.sqlite);
     defer allocator.free(sqlite_ddl);
     try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, "DEFAULT 'a\\'''") != null);
+}
+
+test "createTableSQLAlloc emits valid table-level composite PRIMARY KEY across all dialects" {
+    const allocator = std.testing.allocator;
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const tbl = TableDef{
+        .name = "tenant_item",
+        .columns = &.{
+            ColumnDef{
+                .name = "tenant_id",
+                .sql_type = "INTEGER",
+                .logical_type = .int,
+                .primary_key = true,
+                .not_null = true,
+                .auto_increment = true,
+            },
+            ColumnDef{
+                .name = "item_id",
+                .sql_type = "INTEGER",
+                .logical_type = .int,
+                .primary_key = true,
+                .not_null = true,
+                .unique = true,
+                .auto_increment = true,
+            },
+        },
+        .primary_keys = &.{ "tenant_id", "item_id" },
+    };
+
+    // SQLite: no inline PRIMARY KEY / AUTOINCREMENT, only table-level PRIMARY KEY,
+    // and SQLite accepts the generated CREATE TABLE statement.
+    const sqlite_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.sqlite);
+    defer allocator.free(sqlite_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, "AUTOINCREMENT") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sqlite_ddl, "PRIMARY KEY"));
+    try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, "PRIMARY KEY (\"tenant_id\", \"item_id\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, "\"item_id\" INTEGER NOT NULL UNIQUE") != null);
+
+    var db = try SQLiteDriver.open(allocator, ":memory:");
+    defer db.close();
+    _ = try db.asDriver().exec(sqlite_ddl, &.{});
+
+    // PostgreSQL: no SERIAL / inline PRIMARY KEY, single table-level PRIMARY KEY.
+    const pg_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.postgres);
+    defer allocator.free(pg_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, pg_ddl, "SERIAL") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, pg_ddl, "PRIMARY KEY"));
+    try std.testing.expect(std.mem.indexOf(u8, pg_ddl, "PRIMARY KEY (\"tenant_id\", \"item_id\")") != null);
+
+    // MySQL: no AUTO_INCREMENT / inline PRIMARY KEY, single table-level PRIMARY KEY.
+    const mysql_ddl = try createTableSQLAlloc(allocator, tbl, Dialect.mysql);
+    defer allocator.free(mysql_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "AUTO_INCREMENT") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, mysql_ddl, "PRIMARY KEY"));
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "PRIMARY KEY (`tenant_id`, `item_id`)") != null);
+}
+
+test "tableFromTypeInfo honors explicit From-edge FK field without duplicating column" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const Owner = Schema("Owner", .{ .fields = &.{field.String("name")} });
+    const Profile = Schema("Profile", .{
+        .fields = &.{
+            field.Int("owner_ref"),
+            field.String("bio"),
+        },
+        .edges = &.{
+            edge.From("owner", Owner).Ref("profile").Field("owner_ref").Unique(),
+        },
+    });
+
+    const tbl = comptime tableFromTypeInfo(fromSchema(Profile));
+    var owner_ref_count: usize = 0;
+    var owner_id_count: usize = 0;
+    for (tbl.columns) |col| {
+        if (std.mem.eql(u8, col.name, "owner_ref")) owner_ref_count += 1;
+        if (std.mem.eql(u8, col.name, "owner_id")) owner_id_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), owner_ref_count);
+    try std.testing.expectEqual(@as(usize, 0), owner_id_count);
 }
 
 /// Log what the error name cannot carry — which table, which column, which

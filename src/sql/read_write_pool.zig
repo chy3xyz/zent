@@ -221,10 +221,12 @@ pub fn ReadWritePool(comptime D: type) type {
         fn waitForReplica(self: *Self, index: usize) bool {
             const budget = self.options.lsn_wait_ms;
             if (budget == 0) return true;
-            const deadline = walltime.nowMilli() + @as(i64, @intCast(budget));
+            // Monotonic deadline so a backward NTP wall-clock step cannot stall
+            // the polling loop.
+            const deadline_ns = driver.monotonicNs() +| (@as(i64, @intCast(budget)) * std.time.ns_per_ms);
             while (true) {
                 if (self.replicaCaughtUp(index)) return true;
-                if (walltime.nowMilli() >= deadline) return false;
+                if (driver.monotonicNs() >= deadline_ns) return false;
                 sleepMs(5);
             }
         }
@@ -233,15 +235,21 @@ pub fn ReadWritePool(comptime D: type) type {
         /// `circuit_failures`). Out-of-range is a no-op.
         pub fn noteReplicaFailure(self: *Self, index: usize) void {
             if (index >= self.read_pools.len) return;
-            // Saturate at maxInt(u32) so sustained outages can neither panic
-            // on `+ 1` nor wrap back below `circuit_failures`.
+            // Lock-free CAS saturation at maxInt(u32): a check-then-fetchAdd
+            // race near maxInt(u32) could let concurrent callers wrap back to 0.
             const n = blk: {
-                const cur = self.fail_counts[index].load(.monotonic);
-                if (cur == std.math.maxInt(u32)) break :blk cur;
-                break :blk self.fail_counts[index].fetchAdd(1, .monotonic) +| 1;
+                var cur = self.fail_counts[index].load(.monotonic);
+                while (cur < std.math.maxInt(u32)) {
+                    if (self.fail_counts[index].cmpxchgWeak(cur, cur + 1, .monotonic, .monotonic)) |actual| {
+                        cur = actual;
+                    } else {
+                        break :blk cur + 1;
+                    }
+                }
+                break :blk cur;
             };
             if (n >= self.options.circuit_failures) {
-                const until = walltime.nowMilli() + @as(i64, @intCast(self.options.circuit_cooldown_ms));
+                const until = walltime.nowMilli() +| @as(i64, @intCast(self.options.circuit_cooldown_ms));
                 self.unhealthy_until_ms[index].store(until, .release);
                 _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
             }

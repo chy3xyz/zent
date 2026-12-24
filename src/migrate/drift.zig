@@ -945,27 +945,30 @@ pub fn appendJunctionShapeDrifts(
     defer freeExistingViews(allocator, &views);
     if (views.items.len > 0) return;
 
-    // Unknown catalog ⇒ unknown uniqueness: return without reporting, the same
-    // "unknown rather than negative" answer the unreadable-index hatch gives.
-    var existing_idxs = getExistingIndexes(allocator, driver, jtable.name) catch |err| switch (err) {
-        error.IndexCatalogUnavailable => return,
-        else => return err,
-    };
-    defer freeExistingIndexes(allocator, &existing_idxs);
+    // Unknown index catalog ⇒ unknown pair uniqueness: skip only the index
+    // half so foreign-key checks below still run independently (matching
+    // `checkSchema`'s independent `index_half` / `fk_half` blocks).
+    index_half: {
+        var existing_idxs = getExistingIndexes(allocator, driver, jtable.name) catch |err| switch (err) {
+            error.IndexCatalogUnavailable => break :index_half,
+            else => return err,
+        };
+        defer freeExistingIndexes(allocator, &existing_idxs);
 
-    // The same escape hatch the column UNIQUE check uses, for the same reason: a
-    // *unique* index whose key list cannot be read (an expression, a prefix, a
-    // partial index) may well be what forces this pair, so the answer is unknown
-    // rather than negative — and a false report blocks a deploy, while a missed
-    // one is a log line nobody reads.
-    if (!hasUnreadableUniqueIndex(existing_idxs.items) and
-        !indexForcesPairAlone(existing_idxs.items, jtable.columns[0].name, jtable.columns[1].name))
-    {
-        try drifts.append(.{
-            .table = jtable.name,
-            .kind = .junction_pair_uniqueness,
-            .index_detail = comptime junctionPairUniquenessDetail(info, edge, all_infos),
-        });
+        // The same escape hatch the column UNIQUE check uses, for the same reason: a
+        // *unique* index whose key list cannot be read (an expression, a prefix, a
+        // partial index) may well be what forces this pair, so the answer is unknown
+        // rather than negative — and a false report blocks a deploy, while a missed
+        // one is a log line nobody reads.
+        if (!hasUnreadableUniqueIndex(existing_idxs.items) and
+            !indexForcesPairAlone(existing_idxs.items, jtable.columns[0].name, jtable.columns[1].name))
+        {
+            try drifts.append(.{
+                .table = jtable.name,
+                .kind = .junction_pair_uniqueness,
+                .index_detail = comptime junctionPairUniquenessDetail(info, edge, all_infos),
+            });
+        }
     }
 
     // A server whose foreign-key read cannot be answered (`pg_proc` absent, so
@@ -1359,7 +1362,7 @@ pub fn assertSchema(
                 // Both junction kinds: the relation's absence, and the pair nothing
                 // keys. `table` carries no column for either, so without this branch
                 // the line would read "(table)" for a junction table.
-            else if (d.kind == .missing_junction_table or d.kind == .junction_pair_uniqueness)
+            else if (d.kind == .missing_junction_table or d.kind == .junction_pair_uniqueness or d.kind == .junction_name_collision)
                 "(junction)"
             else
                 "(table)",
