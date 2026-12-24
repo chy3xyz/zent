@@ -397,10 +397,11 @@ pub fn deinitEntity(comptime infos: []const TypeInfo, comptime info: TypeInfo, s
     }
 
     inline for (info.fields) |f| {
-        // `.json` payloads (including slice-typed JSON like `field.JSON("tags", []const u8)`)
+        // `.json` payloads (including slice-typed JSON like `field.JSON("tags", []const []const u8)`)
         // live in `json_arena` and were already released above — never free them
-        // a second time through the entity allocator.
-        if (f.field_type == .json) continue;
+        // a second time through the entity allocator. A raw `[]const u8` JSON
+        // column is scanned as an owned string on the entity allocator instead.
+        if (f.field_type == .json and f.zig_type != []const u8) continue;
         if (!comptime isOwningField(f.zig_type)) continue;
         const field_type = if (f.optional) ?f.zig_type else f.zig_type;
         const fp: *field_type = &@field(self, f.name);
@@ -450,7 +451,7 @@ pub fn deinitEagerTarget(comptime infos: []const TypeInfo, comptime info: TypeIn
         }
     }
     inline for (info.fields) |tf| {
-        if (tf.field_type == .json) continue;
+        if (tf.field_type == .json and tf.zig_type != []const u8) continue;
         if (!comptime isOwningField(tf.zig_type)) continue;
         const field_type = if (tf.optional) ?tf.zig_type else tf.zig_type;
         const fp: *field_type = &@field(self, tf.name);

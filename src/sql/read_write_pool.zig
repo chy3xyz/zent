@@ -233,7 +233,13 @@ pub fn ReadWritePool(comptime D: type) type {
         /// `circuit_failures`). Out-of-range is a no-op.
         pub fn noteReplicaFailure(self: *Self, index: usize) void {
             if (index >= self.read_pools.len) return;
-            const n = self.fail_counts[index].fetchAdd(1, .monotonic) + 1;
+            // Saturate at maxInt(u32) so sustained outages can neither panic
+            // on `+ 1` nor wrap back below `circuit_failures`.
+            const n = blk: {
+                const cur = self.fail_counts[index].load(.monotonic);
+                if (cur == std.math.maxInt(u32)) break :blk cur;
+                break :blk self.fail_counts[index].fetchAdd(1, .monotonic) +| 1;
+            };
             if (n >= self.options.circuit_failures) {
                 const until = walltime.nowMilli() + @as(i64, @intCast(self.options.circuit_cooldown_ms));
                 self.unhealthy_until_ms[index].store(until, .release);
@@ -571,4 +577,47 @@ test "ReadWritePool circuit: retry_other_replica uses the healthy peer" {
     const idx = try rw.readIndex();
     try testing.expect(idx != null);
     try testing.expectEqual(@as(usize, 1), idx.?);
+}
+
+test "ReadWritePool noteReplicaFailure saturates at maxInt(u32) without overflow" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const Pool = pool_mod.ConnPool(SQLiteDriver);
+    const allocator = testing.allocator;
+
+    const open = struct {
+        fn f(a: std.mem.Allocator) !SQLiteDriver {
+            return SQLiteDriver.open(a, ":memory:");
+        }
+    }.f;
+
+    var primary = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer primary.deinit();
+    var r0 = try Pool.init(allocator, .{
+        .connect = open,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer r0.deinit();
+
+    const reads = [_]*Pool{&r0};
+    var rw = try ReadWritePool(SQLiteDriver).init(allocator, &primary, &reads, .{
+        .sticky_ms = 0,
+        .circuit_failures = 3,
+        .circuit_cooldown_ms = 60_000,
+    });
+    defer rw.deinit();
+
+    rw.fail_counts[0].store(std.math.maxInt(u32) - 1, .release);
+    rw.noteReplicaFailure(0);
+    rw.noteReplicaFailure(0);
+    try testing.expectEqual(std.math.maxInt(u32), rw.fail_counts[0].load(.acquire));
+    try testing.expect(rw.isReplicaUnhealthy(0));
 }

@@ -24,6 +24,7 @@ const LogContext = @import("../sql/logger.zig").LogContext;
 const nowUs = @import("../sql/logger.zig").nowUs;
 const dialect_expr = @import("../sql/dialect_expr.zig");
 const walltime = @import("../sql/walltime.zig");
+const appendTargetScopePreds = @import("query.zig").appendTargetScopePreds;
 
 fn mapBuildError(err: anyerror) sql_driver.Error {
     return switch (err) {
@@ -235,37 +236,39 @@ fn buildM2MClearQuery(
     return db.takeQuery();
 }
 
-/// NULL the FK of every target row pointing at a matched source. Soft-deleted
-/// targets are skipped when the target entity has soft delete enabled, so a
-/// trashed row is never treated as a live association.
+/// NULL the FK of every target row pointing at a matched source, constrained
+/// by `target_preds` (soft-delete + target privacy policy + target interceptors
+/// from `appendTargetScopePreds`).
 fn buildTargetDetachQuery(
     allocator: std.mem.Allocator,
     dialect: Dialect,
     step: graph_step.Step,
     source_table: []const u8,
-    target_soft_delete: bool,
+    target_preds: []const sql.Predicate,
     preds: []const sql.Predicate,
 ) !sql.OwnedQuery {
     var ub = try sql.UpdateBuilder.initCapacity(allocator, dialect, step.to_table);
     defer ub.deinit();
     _ = try ub.set(step.edge_columns[0], .null);
     _ = try ub.where(sql.InSelect(step.edge_columns[0], source_table, step.from_column, preds));
-    if (target_soft_delete) _ = try ub.where(sql.IsNull("deleted_at"));
+    for (target_preds) |tp| _ = try ub.where(tp);
     return ub.takeQuery();
 }
 
 /// Point the given target ids at the matched source:
 ///   UPDATE <target> SET <fk> = (SELECT <source_pk> FROM <source> WHERE <preds>)
-///   WHERE <target_pk> IN (<ids>)
+///   WHERE <target_pk> IN (<ids>) AND <target_preds>
 ///
 /// The scalar subquery must resolve to exactly one source row; O2M/O2O `Set`
 /// is therefore scoped to a single source (ent parity with UpdateOne).
+/// `target_preds` enforces the target table's soft-delete, privacy policy, and
+/// query interceptors so a tenant cannot hijack another tenant's child rows.
 fn buildTargetAttachQuery(
     allocator: std.mem.Allocator,
     dialect: Dialect,
     step: graph_step.Step,
     source_table: []const u8,
-    target_soft_delete: bool,
+    target_preds: []const sql.Predicate,
     ids: []const i64,
     preds: []const sql.Predicate,
 ) !sql.OwnedQuery {
@@ -276,7 +279,7 @@ fn buildTargetAttachQuery(
     defer ub.deinit();
     _ = try ub.setSubquery(step.edge_columns[0], source_table, step.from_column, preds);
     _ = try ub.where(sql.In(step.to_column, vals));
-    if (target_soft_delete) _ = try ub.where(sql.IsNull("deleted_at"));
+    for (target_preds) |tp| _ = try ub.where(tp);
     return ub.takeQuery();
 }
 
@@ -467,13 +470,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        // `std.json.Value` is accepted wherever a JSON struct is:
-                        // the create builders always took it, and update/bulk
-                        // rejecting it was an accident of the copy, not a
-                        // decision (both paths just serialise the value).
-                        if (f.field_type == .json and
-                            (@typeInfo(Actual) == .@"struct" or Actual == std.json.Value))
-                        {
+                        if (f.field_type == .json and f.zig_type != []const u8) {
                             needs_json = true;
                         }
                         if (f.immutable) @compileError("Field is immutable: " ++ field_name);
@@ -487,14 +484,17 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             }
 
             if (comptime needs_json) {
-                const json_str = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
-                // See `CreateBuilder.setFieldValue`: the guard covers the append
-                // only, and the block disarms it once ownership moved.
-                {
-                    errdefer self.allocator.free(json_str);
-                    try self.owned_strings.append(json_str);
+                const json_opt = try field_value.jsonTextAlloc(self.allocator, value);
+                if (json_opt) |json_str| {
+                    // See `CreateBuilder.setFieldValue`: the guard covers the append
+                    // only, and the block disarms it once ownership moved.
+                    {
+                        errdefer self.allocator.free(json_str);
+                        try self.owned_strings.append(json_str);
+                    }
+                    return try self.set(field_name, .{ .string = json_str });
                 }
-                return try self.set(field_name, .{ .string = json_str });
+                return try self.set(field_name, .null);
             }
 
             if (comptime logical_type == .vector) {
@@ -701,25 +701,39 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 } else if (comptime edge.kind == .to and (edge.relation == .o2m or edge.relation == .o2o)) {
                     const target_info = comptime edgeTargetInfo(infos, info, edge);
                     const step = comptime buildEdgeStep(edge, info, target_info);
-                    const target_soft_delete = target_info.soft_delete;
+                    var target_preds = std.ArrayListUnmanaged(sql.Predicate).empty;
+                    defer target_preds.deinit(self.allocator);
+                    var target_scoped = false;
                     for (self.edge_actions.items) |action| {
                         if (!std.mem.eql(u8, action.edge_name, edge.name)) continue;
+                        if (!target_scoped) {
+                            try appendTargetScopePreds(
+                                target_info,
+                                &target_preds,
+                                self.allocator,
+                                self.privacy_ctx,
+                                self.interceptors,
+                                false,
+                                .update,
+                            );
+                            target_scoped = true;
+                        }
                         switch (action.op) {
                             .set_ids => {
                                 {
-                                    var dq = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_soft_delete, self.predicates.items) catch |err| return mapBuildError(err);
+                                    var dq = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, self.predicates.items) catch |err| return mapBuildError(err);
                                     defer dq.deinit();
                                     self.ensureDeadline();
                                     _ = try self.driver.execCtx(&self.execution_context, dq.sql, dq.args);
                                 }
                                 if (action.ids.len == 0) continue;
-                                var aq = buildTargetAttachQuery(self.allocator, dialect, step, info.table_name, target_soft_delete, action.ids, self.predicates.items) catch |err| return mapBuildError(err);
+                                var aq = buildTargetAttachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, action.ids, self.predicates.items) catch |err| return mapBuildError(err);
                                 defer aq.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, aq.sql, aq.args);
                             },
                             .clear => {
-                                var q = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_soft_delete, self.predicates.items) catch |err| return mapBuildError(err);
+                                var q = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, self.predicates.items) catch |err| return mapBuildError(err);
                                 defer q.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
@@ -1544,13 +1558,7 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        // `std.json.Value` is accepted wherever a JSON struct is:
-                        // the create builders always took it, and update/bulk
-                        // rejecting it was an accident of the copy, not a
-                        // decision (both paths just serialise the value).
-                        if (f.field_type == .json and
-                            (@typeInfo(Actual) == .@"struct" or Actual == std.json.Value))
-                        {
+                        if (f.field_type == .json and f.zig_type != []const u8) {
                             needs_json = true;
                         }
                         if (f.immutable) @compileError("Field is immutable: " ++ field_name);
@@ -1564,14 +1572,17 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
             }
 
             if (comptime needs_json) {
-                const json_str = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
-                // See `CreateBuilder.setFieldValue`: the guard covers the append
-                // only, and the block disarms it once ownership moved.
-                {
-                    errdefer self.allocator.free(json_str);
-                    try self.owned_strings.append(json_str);
+                const json_opt = try field_value.jsonTextAlloc(self.allocator, value);
+                if (json_opt) |json_str| {
+                    // See `CreateBuilder.setFieldValue`: the guard covers the append
+                    // only, and the block disarms it once ownership moved.
+                    {
+                        errdefer self.allocator.free(json_str);
+                        try self.owned_strings.append(json_str);
+                    }
+                    return try self.set(field_name, .{ .string = json_str });
                 }
-                return try self.set(field_name, .{ .string = json_str });
+                return try self.set(field_name, .null);
             }
 
             if (comptime logical_type == .vector) {
@@ -1637,6 +1648,8 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                 }
             }
             try self.runInterceptors(.update);
+            if (self.b.rows.items.len == 0) return 0;
+
             var hook_ctx = HookContext{
                 .op = .update,
                 .table_name = info.table_name,
@@ -1652,18 +1665,19 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                     if (h.before) |f| try f(&hook_ctx);
                 }
             }
+            var after_hooks_fired = false;
             errdefer {
-                rthook.globalAfter(&hook_ctx);
-                for (self.hooks) |h| {
-                    if (h.op == .update) {
-                        if (h.after) |f| f(&hook_ctx) catch |err| {
-                            zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
-                        };
+                if (!after_hooks_fired) {
+                    rthook.globalAfter(&hook_ctx);
+                    for (self.hooks) |h| {
+                        if (h.op == .update) {
+                            if (h.after) |f| f(&hook_ctx) catch |err| {
+                                zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
+                            };
+                        }
                     }
                 }
             }
-
-            if (self.b.rows.items.len == 0) return 0;
 
             for (self.b.rows.items) |r| {
                 for (r.sets.items) |s| {
@@ -1676,7 +1690,10 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                 }
             }
 
-            const q = self.b.query() catch |err| return mapBuildError(err);
+            const q = self.b.query() catch |err| return switch (err) {
+                error.NoFieldsToUpdate => error.NoFieldsToUpdate,
+                else => mapBuildError(err),
+            };
             self.ensureDeadline();
             const start = nowUs();
             const res = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
@@ -1691,6 +1708,7 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                     };
                 }
             }
+            after_hooks_fired = true;
 
             if (self.logger.onExec) |log| {
                 const has_sensitive = comptime blk: {
@@ -1801,12 +1819,40 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
             chain.run(&view) catch return error.InterceptFailed;
         }
 
-        /// QueryView sink: add `field_name = value` to every WHERE group
+        /// Inject a policy or interceptor predicate into `self.b.groups`.
+        ///
+        /// If at least one group already holds caller predicates, empty groups
+        /// (e.g. from a leading `Next(); Where(...)` or trailing `Next()` in a
+        /// loop) MUST stay empty: populating an empty group with `tenant_id = ?`
+        /// would OR `(tenant_id = ?)` with the caller's conditions and wipe
+        /// every row in the tenant. When *all* groups are empty (a scoped bulk
+        /// delete with no caller `Where`), inject only into group 0 so the
+        /// resulting statement scopes once instead of duplicating OR branches.
+        fn anyGroupNonEmpty(self: *const Self) bool {
+            for (self.b.groups.items) |g| {
+                if (g.items.len > 0) return true;
+            }
+            return false;
+        }
+
+        fn appendScopePred(self: *Self, pred: sql.Predicate) !void {
+            if (self.b.groups.items.len == 0) return;
+            if (self.anyGroupNonEmpty()) {
+                for (self.b.groups.items) |*group| {
+                    if (group.items.len == 0) continue;
+                    try group.append(pred);
+                }
+            } else {
+                try self.b.groups.items[0].append(pred);
+            }
+        }
+
+        /// QueryView sink: add `field_name = value` to every active WHERE group
         /// (groups are ORed, so the filter must AND into each one), after
         /// validating the field against the entity schema. Deduped per group
         /// on the (column, value) pair, for the same reason as the bulk
         /// update sink above — and with the same guarantee that a differing
-        /// value is still appended into every group.
+        /// value is still appended into every active group.
         fn addEqPredicate(sink: *anyopaque, field_name: []const u8, value: sql.Value) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(sink));
             var found = false;
@@ -1817,9 +1863,15 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                 }
             }
             if (!found) return error.UnknownField;
+            if (self.b.groups.items.len == 0) return;
             const column = columnName(info, field_name);
-            for (self.b.groups.items) |*group| {
-                try sql.appendEqUnlessPresent(group, column, value);
+            if (self.anyGroupNonEmpty()) {
+                for (self.b.groups.items) |*group| {
+                    if (group.items.len == 0) continue;
+                    try sql.appendEqUnlessPresent(group, column, value);
+                }
+            } else {
+                try sql.appendEqUnlessPresent(&self.b.groups.items[0], column, value);
             }
         }
 
@@ -1863,9 +1915,7 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                 const filters = result.getFilters();
                 for (filters) |opaque_ptr| {
                     const pred: *const sql.Predicate = @ptrCast(@alignCast(opaque_ptr));
-                    for (self.b.groups.items) |*group| {
-                        try group.append(pred.*);
-                    }
+                    try self.appendScopePred(pred.*);
                 }
             }
             try self.runInterceptors(.delete);
@@ -1926,9 +1976,7 @@ pub fn BulkDeleteBuilder(comptime info: TypeInfo) type {
                 const filters = result.getFilters();
                 for (filters) |opaque_ptr| {
                     const pred: *const sql.Predicate = @ptrCast(@alignCast(opaque_ptr));
-                    for (self.b.groups.items) |*group| {
-                        try group.append(pred.*);
-                    }
+                    try self.appendScopePred(pred.*);
                 }
             }
             try self.runInterceptors(.delete);
@@ -2950,9 +2998,11 @@ test "edge write SQL shape: M2M remove and clear scope by source subquery" {
 test "edge write SQL shape: O2M detach and attach" {
     const allocator = std.testing.allocator;
     const preds = [_]sql.Predicate{sql.EQ("id", .{ .int = 1 })};
+    const soft_preds = [_]sql.Predicate{sql.IsNull("deleted_at")};
+    const tenant_preds = [_]sql.Predicate{sql.EQ("tenant_id", .{ .int = 7 })};
 
     {
-        var q = try buildTargetDetachQuery(allocator, Dialect.sqlite, o2m_test_step, "user", false, &preds);
+        var q = try buildTargetDetachQuery(allocator, Dialect.sqlite, o2m_test_step, "user", &.{}, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "UPDATE \"car\" SET \"owner_id\" = ? WHERE \"owner_id\" IN (SELECT \"id\" FROM \"user\" WHERE \"id\" = ?)",
@@ -2960,7 +3010,7 @@ test "edge write SQL shape: O2M detach and attach" {
         );
     }
     {
-        var q = try buildTargetDetachQuery(allocator, Dialect.sqlite, o2m_test_step, "user", true, &preds);
+        var q = try buildTargetDetachQuery(allocator, Dialect.sqlite, o2m_test_step, "user", &soft_preds, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "UPDATE \"car\" SET \"owner_id\" = ? WHERE \"owner_id\" IN (SELECT \"id\" FROM \"user\" WHERE \"id\" = ?) AND \"deleted_at\" IS NULL",
@@ -2968,10 +3018,18 @@ test "edge write SQL shape: O2M detach and attach" {
         );
     }
     {
-        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", false, &.{ 5, 6 }, &preds);
+        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", &.{}, &.{ 5, 6 }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "UPDATE \"car\" SET \"owner_id\" = (SELECT \"id\" FROM \"user\" WHERE \"id\" = $1) WHERE \"id\" IN ($2, $3)",
+            q.sql,
+        );
+    }
+    {
+        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", &tenant_preds, &.{ 5, 6 }, &preds);
+        defer q.deinit();
+        try std.testing.expectEqualStrings(
+            "UPDATE \"car\" SET \"owner_id\" = (SELECT \"id\" FROM \"user\" WHERE \"id\" = $1) WHERE \"id\" IN ($2, $3) AND \"tenant_id\" = $4",
             q.sql,
         );
     }
@@ -4296,5 +4354,295 @@ test "BulkUpdateBuilder redacts .Sensitive() fields in logger.onExec" {
         var r = try q.Only();
         defer root.bulk_sens_cred.deinitRow(&r);
         try std.testing.expectEqualStrings("super-secret-1", r.token);
+    }
+}
+
+test "O2M SetEdgeIDs enforces target tenant interceptor and target update privacy policy" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const S = struct {
+        const OwnerBase = Schema("ScopeEwOwner", .{
+            .fields = &.{ field.Int("tenant_id"), field.String("name") },
+        });
+        const CarBase = Schema("ScopeEwCar", .{
+            .fields = &.{
+                field.Int("tenant_id"),
+                field.String("model"),
+                field.Int("owner_id").Optional(),
+            },
+        });
+        const Owner = struct {
+            pub const schema_name = OwnerBase.schema_name;
+            pub const fields = OwnerBase.fields;
+            pub const edges = &.{edge_mod.To("cars", CarBase).Field("owner_id")};
+            pub const indexes = OwnerBase.indexes;
+        };
+        const Car = struct {
+            pub const schema_name = CarBase.schema_name;
+            pub const fields = CarBase.fields;
+            pub const edges = &.{edge_mod.From("owner", OwnerBase).Ref("cars").Unique().Field("owner_id")};
+            pub const indexes = CarBase.indexes;
+        };
+    };
+    const g = comptime buildGraph(&.{ S.Owner, S.Car });
+    const infos = g.types;
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    const base = client_mod.makeClient(infos, allocator, drv.asDriver());
+
+    // Seed tenant 1 owner + car and tenant 2 owner + car.
+    const owner1 = blk: {
+        var b = try base.scope_ew_owner.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try b.setFieldValue("name", "alice");
+        var r = try b.Save();
+        defer base.scope_ew_owner.deinitRow(&r);
+        break :blk r.id;
+    };
+    const owner2 = blk: {
+        var b = try base.scope_ew_owner.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 2));
+        _ = try b.setFieldValue("name", "bob");
+        var r = try b.Save();
+        defer base.scope_ew_owner.deinitRow(&r);
+        break :blk r.id;
+    };
+    const car2 = blk: {
+        var b = try base.scope_ew_car.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 2));
+        _ = try b.setFieldValue("model", "bob-car");
+        _ = try b.setFieldValue("owner_id", owner2);
+        var r = try b.Save();
+        defer base.scope_ew_car.deinitRow(&r);
+        break :blk r.id;
+    };
+
+    // Tenant 1 client with tenant interceptor tries to hijack tenant 2's car via SetEdgeIDs.
+    var tenant1_id: i64 = 1;
+    var t1_client = client_mod.makeClient(infos, allocator, drv.asDriver());
+    defer client_mod.DeinitClient(infos, &t1_client);
+    try client_mod.UseInterceptor(infos, &t1_client, .{
+        .ctx = &tenant1_id,
+        .intercept = struct {
+            fn f(ctx: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+                const tid: *const i64 = @ptrCast(@alignCast(ctx.?));
+                try view.whereEq("tenant_id", .{ .int = tid.* });
+            }
+        }.f,
+    });
+
+    {
+        var u = t1_client.scope_ew_owner.Update();
+        defer u.deinit();
+        _ = try u.Where(.{sql.EQ("id", .{ .int = owner1 })});
+        _ = try u.SetEdgeIDs("cars", &.{car2});
+        _ = try u.Save();
+    }
+
+    // Tenant 2's car MUST still belong to tenant 2's owner (not hijacked by tenant 1).
+    {
+        var q = base.scope_ew_car.Query();
+        defer q.deinit();
+        _ = try q.Where(.{sql.EQ("id", .{ .int = car2 })});
+        var car = try q.Only();
+        defer base.scope_ew_car.deinitRow(&car);
+        try std.testing.expectEqual(@as(?i64, owner2), car.owner_id);
+    }
+
+    // Target privacy policy denying `.update` must refuse SetEdgeIDs with PrivacyDenied.
+    const DenyS = struct {
+        const DenyOwnerBase = Schema("DenyEwOwner", .{
+            .fields = &.{field.String("name")},
+        });
+        const DenyCarBase = Schema("DenyEwCar", .{
+            .fields = &.{ field.String("model"), field.Int("owner_id").Optional() },
+            .policy = privacy.Policy{ .rules = &.{privacy.Rule{ .on_op = .{ .op = .update, .decision = .deny } }} },
+        });
+        const DenyOwner = struct {
+            pub const schema_name = DenyOwnerBase.schema_name;
+            pub const fields = DenyOwnerBase.fields;
+            pub const edges = &.{edge_mod.To("cars", DenyCarBase).Field("owner_id")};
+            pub const indexes = DenyOwnerBase.indexes;
+        };
+        const DenyCar = struct {
+            pub const schema_name = DenyCarBase.schema_name;
+            pub const fields = DenyCarBase.fields;
+            pub const edges = &.{edge_mod.From("owner", DenyOwnerBase).Ref("cars").Unique().Field("owner_id")};
+            pub const indexes = DenyCarBase.indexes;
+            pub const policy = DenyCarBase.policy;
+        };
+    };
+    const dg = comptime buildGraph(&.{ DenyS.DenyOwner, DenyS.DenyCar });
+    const dinfos = dg.types;
+    var drv2 = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv2.close();
+    try migrate.migrateSchema(allocator, drv2.asDriver(), dinfos);
+    const dbase = client_mod.makeClient(dinfos, allocator, drv2.asDriver());
+    const dctx = privacy.PrivacyContext{ .user_id = 1 };
+    const downer = dbase.deny_ew_owner.withContext(dctx);
+    const dcar = dbase.deny_ew_car.withContext(dctx);
+    const do_id = blk: {
+        var b = try downer.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "o");
+        var r = try b.Save();
+        defer downer.deinitRow(&r);
+        break :blk r.id;
+    };
+    const dc_id = blk: {
+        var b = try dcar.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("model", "m");
+        var r = try b.Save();
+        defer dcar.deinitRow(&r);
+        break :blk r.id;
+    };
+    {
+        var u = downer.Update();
+        defer u.deinit();
+        _ = try u.Where(.{sql.EQ("id", .{ .int = do_id })});
+        _ = try u.SetEdgeIDs("cars", &.{dc_id});
+        try std.testing.expectError(error.PrivacyDenied, u.Save());
+    }
+}
+
+test "BulkDelete with leading or trailing empty Next() group does not wipe tenant" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const SoftDeleteMixin = @import("../core/mixin.zig").SoftDeleteMixin;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const HardRow = Schema("BdEmptyGrpHard", .{
+        .fields = &.{ field.Int("tenant_id"), field.String("name") },
+    });
+    const SoftRow = Schema("BdEmptyGrpSoft", .{
+        .fields = &.{ field.Int("tenant_id"), field.String("name") },
+        .mixins = &.{SoftDeleteMixin},
+        .soft_delete = true,
+    });
+
+    inline for (.{ HardRow, SoftRow }) |RowSchema| {
+        const info = comptime fromSchema(RowSchema);
+        const infos = &[_]TypeInfo{info};
+
+        var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+        const EntityCli = client_mod.EntityClient(infos, info);
+        const base = EntityCli.init(allocator, drv.asDriver());
+
+        var chain = intercept.InterceptorChain.init(allocator);
+        defer chain.deinit();
+        var tid: i64 = 1;
+        try chain.use(.{
+            .ctx = &tid,
+            .intercept = struct {
+                fn f(ctx: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+                    const t: *const i64 = @ptrCast(@alignCast(ctx.?));
+                    try view.whereEq("tenant_id", .{ .int = t.* });
+                }
+            }.f,
+        });
+        const scoped = base.withInterceptors(&chain);
+
+        var ids: [3]i64 = undefined;
+        for (&ids) |*out| {
+            var cb = try scoped.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("name", "row");
+            var r = try cb.Save();
+            defer scoped.deinitRow(&r);
+            out.* = r.id;
+        }
+
+        // Leading Next() + trailing Next() leave empty groups in BulkDelete.
+        // Previously the tenant interceptor injected `tenant_id = 1` into those
+        // empty groups, ORing `(tenant_id = 1)` and wiping every row of tenant 1.
+        {
+            var d = try scoped.BulkDelete();
+            defer d.deinit();
+            _ = try d.Next();
+            _ = try d.Where(.{sql.EQ("id", .{ .int = ids[0] })});
+            _ = try d.Next();
+            try std.testing.expectEqual(@as(usize, 1), try d.Exec());
+        }
+
+        var q = scoped.Query();
+        defer q.deinit();
+        try std.testing.expectEqual(@as(i64, 2), try q.Count());
+    }
+}
+
+test "BulkUpdate Row with no sets returns error.NoFieldsToUpdate and 0-row batch does not orphan hooks" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const Item = Schema("BuNoSetsItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const info = comptime fromSchema(Item);
+    const infos = &[_]TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    const HookCount = struct {
+        var before_n: usize = 0;
+        var after_n: usize = 0;
+        fn before(_: *HookContext) HookError!void {
+            before_n += 1;
+        }
+        fn after(_: *HookContext) HookError!void {
+            after_n += 1;
+        }
+    };
+    HookCount.before_n = 0;
+    HookCount.after_n = 0;
+
+    const hooks = [_]Hook{.{ .op = .update, .before = HookCount.before, .after = HookCount.after }};
+    const EntityCli = client_mod.EntityClient(infos, info);
+    var cli = EntityCli.init(allocator, drv.asDriver());
+    cli.hooks = &hooks;
+
+    // 0-row batch must not fire an orphaned before-hook.
+    {
+        var bu = cli.BulkUpdate();
+        defer bu.deinit();
+        try std.testing.expectEqual(@as(usize, 0), try bu.Save());
+        try std.testing.expectEqual(@as(usize, 0), HookCount.before_n);
+        try std.testing.expectEqual(@as(usize, 0), HookCount.after_n);
+    }
+
+    // Row with no `.set(...)` must return `error.NoFieldsToUpdate` (not DriverFailed).
+    {
+        var bu = cli.BulkUpdate();
+        defer bu.deinit();
+        _ = try bu.Row(1);
+        try std.testing.expectError(error.NoFieldsToUpdate, bu.Save());
+        try std.testing.expectEqual(HookCount.before_n, HookCount.after_n);
     }
 }

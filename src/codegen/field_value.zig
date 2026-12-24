@@ -74,8 +74,9 @@ pub fn accepts(comptime Expected: type, comptime Actual: type) bool {
     if (Unwrapped == Actual) return true; // optional field accepts a bare value
     if (Unwrapped == i64 and Actual == comptime_int) return true;
     if (Unwrapped == f64 and Actual == comptime_float) return true;
-    if (Unwrapped == []const u8) return isStringLike(Actual);
-    if (Unwrapped == []const f32) return isSliceOf(Actual, f32);
+    if (@typeInfo(Unwrapped) == .pointer and @typeInfo(Unwrapped).pointer.size == .slice) {
+        return isSliceOf(Actual, @typeInfo(Unwrapped).pointer.child);
+    }
     return false;
 }
 
@@ -203,6 +204,25 @@ pub fn vectorTextAlloc(allocator: std.mem.Allocator, v: anytype, dims: usize) er
         else => {},
     }
     @compileError("field.Vector accepts `[]const f32` (or an `f32` array literal): got " ++ @typeName(T));
+}
+
+/// Serialize a `field.JSON` value to JSON text, or return `null` when the
+/// caller passed `null` (a bare `null` literal or an `?T` holding `null`) so
+/// the column receives SQL `NULL` rather than the 4-byte string `"null"`.
+///
+/// Handles structs, `std.json.Value`, slices (e.g. `[]const []const u8`),
+/// pointers to arrays (`&.{ ... }` literals), and `?T` wrappers of any of
+/// them — keeping all four `setFieldValue` builders in lockstep.
+pub fn jsonTextAlloc(allocator: std.mem.Allocator, v: anytype) std.mem.Allocator.Error!?[]u8 {
+    const T = @TypeOf(v);
+    if (T == @TypeOf(null)) return null;
+    switch (@typeInfo(T)) {
+        .optional => {
+            if (v) |payload| return jsonTextAlloc(allocator, payload);
+            return null;
+        },
+        else => return try std.json.Stringify.valueAlloc(allocator, v, .{}),
+    }
 }
 
 // ------------------------------------------------------------------

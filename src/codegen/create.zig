@@ -147,9 +147,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        if (f.field_type == .json and
-                            (@typeInfo(Actual) == .@"struct" or Actual == std.json.Value))
-                        {
+                        if (f.field_type == .json and f.zig_type != []const u8) {
                             needs_json = true;
                         }
                         logical_type = f.field_type;
@@ -162,16 +160,19 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             }
 
             if (comptime needs_json) {
-                const json_str = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
-                // The owned-string list is what releases this on the way out, so
-                // the guard only covers the append: disarmed by the block once
-                // ownership has moved (a bare `errdefer` around both statements
-                // would free the string the list is holding).
-                {
-                    errdefer self.allocator.free(json_str);
-                    try self.owned_strings.append(json_str);
+                const json_opt = try field_value.jsonTextAlloc(self.allocator, value);
+                if (json_opt) |json_str| {
+                    // The owned-string list is what releases this on the way out, so
+                    // the guard only covers the append: disarmed by the block once
+                    // ownership has moved (a bare `errdefer` around both statements
+                    // would free the string the list is holding).
+                    {
+                        errdefer self.allocator.free(json_str);
+                        try self.owned_strings.append(json_str);
+                    }
+                    return try self.setValue(field_name, .{ .string = json_str });
                 }
-                return try self.setValue(field_name, .{ .string = json_str });
+                return try self.setValue(field_name, .null);
             }
 
             if (comptime logical_type == .vector) {
@@ -406,6 +407,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             // duped into the row, plus its JSON arena, with no owner left to
             // release them. On success this guard is disarmed by the return.
             errdefer @import("entity.zig").deinitEntity(infos, info, &entity, entity_alloc);
+            var row_inserted = true;
             if (supports_returning) {
                 // A textual (uuid) primary key has no source but the caller's
                 // own value here too — RETURNING only hands back what the
@@ -472,16 +474,18 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                         @field(entity, info.pk_field) = try entity_alloc.dupe(u8, row.getText(0) orelse return error.TypeMismatch);
                     }
                 } else {
+                    // Always distinguish a real driver error (e.g. NOT NULL /
+                    // FK violation, dropped connection) from a genuinely empty
+                    // RETURNING set — even in ignore mode, only a conflict
+                    // suppresses a row; a real error must still surface.
+                    if (rows.nextError()) |e| return e;
                     // For ignore mode a missing RETURNING row means the row
                     // already existed and was ignored. Return the entity with
                     // ID left at zero; callers can query the existing row.
                     if (!ignore_conflicts) {
-                        // Distinguish a driver error (e.g. a UNIQUE/NOT NULL
-                        // constraint on INSERT ... RETURNING) from a genuinely
-                        // missing RETURNING row.
-                        if (rows.nextError()) |e| return e;
                         return error.NotFound;
                     }
+                    row_inserted = false;
                 }
                 const duration_us: u64 = nowUs() - start;
 
@@ -565,7 +569,10 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     // the error, and callers can query the existing row.
                     @field(entity, info.pk_field) = @intCast(blk: {
                         if (res.last_insert_id) |id| break :blk id;
-                        if (ignore_conflicts) break :blk 0;
+                        if (ignore_conflicts) {
+                            row_inserted = false;
+                            break :blk 0;
+                        }
                         return error.MissingLastInsertId;
                     });
                 } else {
@@ -574,6 +581,9 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     // established above; the `orelse` keeps the two from
                     // drifting into a panic instead of the named error.
                     @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
+                    if (ignore_conflicts and res.rows_affected_known and res.rows_affected == 0) {
+                        row_inserted = false;
+                    }
                 }
 
                 if (self.logger.onExec) |log| {
@@ -641,26 +651,30 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                 }
             }
 
-            // Now use the pre-computed info at runtime
-            for (self.edge_values.items) |ev| {
-                inline for (junction_infos) |ji| {
-                    if (std.mem.eql(u8, ev.edge, ji.edge_name)) {
-                        for (ev.ids) |target_id| {
-                            // Use the dialect-aware Insert builder so the
-                            // generated SQL has the correct placeholders
-                            // ($1, $2 for PG; ?, ? for SQLite/MySQL) and
-                            // identifier quoting (` for MySQL, " otherwise).
-                            var ib = try sql.InsertBuilder.initCapacity(self.allocator, self.driver.dialect(), ji.junction_table);
-                            defer ib.deinit();
-                            _ = try ib.columns(&.{ ji.source_col, ji.target_col });
-                            _ = try ib.values(&.{
-                                .{ .int = @field(entity, info.pk_field) },
-                                .{ .int = target_id },
-                            });
-                            var iq = ib.takeQuery() catch |err| return mapBuildError(err);
-                            defer iq.deinit();
-                            self.ensureDeadline();
-                            _ = try self.driver.execCtx(&self.execution_context, iq.sql, iq.args);
+            // Now use the pre-computed info at runtime. When `SaveIgnore`
+            // skipped an existing row (`!row_inserted`), do not insert bogus
+            // junction rows pointing at id = 0.
+            if (!ignore_conflicts or row_inserted) {
+                for (self.edge_values.items) |ev| {
+                    inline for (junction_infos) |ji| {
+                        if (std.mem.eql(u8, ev.edge, ji.edge_name)) {
+                            for (ev.ids) |target_id| {
+                                // Use the dialect-aware Insert builder so the
+                                // generated SQL has the correct placeholders
+                                // ($1, $2 for PG; ?, ? for SQLite/MySQL) and
+                                // identifier quoting (` for MySQL, " otherwise).
+                                var ib = try sql.InsertBuilder.initCapacity(self.allocator, self.driver.dialect(), ji.junction_table);
+                                defer ib.deinit();
+                                _ = try ib.columns(&.{ ji.source_col, ji.target_col });
+                                _ = try ib.values(&.{
+                                    .{ .int = @field(entity, info.pk_field) },
+                                    .{ .int = target_id },
+                                });
+                                var iq = ib.takeQuery() catch |err| return mapBuildError(err);
+                                defer iq.deinit();
+                                self.ensureDeadline();
+                                _ = try self.driver.execCtx(&self.execution_context, iq.sql, iq.args);
+                            }
                         }
                     }
                 }
@@ -698,7 +712,29 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
         }
 
         fn valueToType(comptime T: type, comptime ft: @import("../core/field.zig").FieldType, value: sql.Value, allocator: std.mem.Allocator, entity: *Entity) error{ OutOfMemory, TypeMismatch }!T {
-            _ = ft;
+            if (comptime ft == .json and T != []const u8) {
+                const json_text = switch (value) {
+                    .string => |s| s,
+                    else => return error.TypeMismatch,
+                };
+                if (comptime @hasField(Entity, "json_arena")) {
+                    const arena = if (entity.json_arena) |a| a else blk: {
+                        const a = try allocator.create(std.heap.ArenaAllocator);
+                        a.* = std.heap.ArenaAllocator.init(allocator);
+                        errdefer allocator.destroy(a);
+                        entity.json_arena = a;
+                        break :blk a;
+                    };
+                    return std.json.parseFromSliceLeaky(T, arena.allocator(), json_text, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.TypeMismatch,
+                    };
+                }
+                return std.json.parseFromSliceLeaky(T, allocator, json_text, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.TypeMismatch,
+                };
+            }
             return switch (@typeInfo(T)) {
                 .int => switch (value) {
                     .int => |v| std.math.cast(T, v) orelse return error.TypeMismatch,
@@ -742,7 +778,11 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             error.TypeMismatch => error.TypeMismatch,
                         };
                     }
-                    // Struct/JSON: parse into a per-entity arena so deinitEntity can free it.
+                    // Non-JSON struct fallback: validate value is text before parsing.
+                    const text = switch (value) {
+                        .string => |s| s,
+                        else => return error.TypeMismatch,
+                    };
                     if (comptime @hasField(Entity, "json_arena")) {
                         const arena = if (entity.json_arena) |a| a else blk: {
                             const a = try allocator.create(std.heap.ArenaAllocator);
@@ -751,13 +791,12 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             entity.json_arena = a;
                             break :blk a;
                         };
-                        return std.json.parseFromSliceLeaky(T, arena.allocator(), value.string, .{}) catch |err| switch (err) {
+                        return std.json.parseFromSliceLeaky(T, arena.allocator(), text, .{}) catch |err| switch (err) {
                             error.OutOfMemory => error.OutOfMemory,
                             else => error.TypeMismatch,
                         };
                     }
-                    // Fallback for entities without a json_arena field (non-JSON structs).
-                    return std.json.parseFromSliceLeaky(T, allocator, value.string, .{}) catch |err| switch (err) {
+                    return std.json.parseFromSliceLeaky(T, allocator, text, .{}) catch |err| switch (err) {
                         error.OutOfMemory => error.OutOfMemory,
                         else => error.TypeMismatch,
                     };
@@ -1222,9 +1261,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        if (f.field_type == .json and
-                            (@typeInfo(Actual) == .@"struct" or Actual == std.json.Value))
-                        {
+                        if (f.field_type == .json and f.zig_type != []const u8) {
                             needs_json = true;
                         }
                         logical_type = f.field_type;
@@ -1237,16 +1274,19 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             }
 
             if (comptime needs_json) {
-                const json_str = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
-                // The owned-string list is what releases this on the way out, so
-                // the guard only covers the append: disarmed by the block once
-                // ownership has moved (a bare `errdefer` around both statements
-                // would free the string the list is holding).
-                {
-                    errdefer self.allocator.free(json_str);
-                    try self.owned_strings.append(json_str);
+                const json_opt = try field_value.jsonTextAlloc(self.allocator, value);
+                if (json_opt) |json_str| {
+                    // The owned-string list is what releases this on the way out, so
+                    // the guard only covers the append: disarmed by the block once
+                    // ownership has moved (a bare `errdefer` around both statements
+                    // would free the string the list is holding).
+                    {
+                        errdefer self.allocator.free(json_str);
+                        try self.owned_strings.append(json_str);
+                    }
+                    return try self.setValue(field_name, .{ .string = json_str });
                 }
-                return try self.setValue(field_name, .{ .string = json_str });
+                return try self.setValue(field_name, .null);
             }
 
             if (comptime logical_type == .vector) {
@@ -1346,6 +1386,21 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                 const result = p.eval(ctx);
                 if (result.decision == .deny) return error.PrivacyDenied;
             }
+
+            // Strip trailing empty rows (e.g. from a trailing Next() in a loop)
+            // BEFORE running interceptors and hooks: otherwise an interceptor
+            // filling `tenant_id` populates the empty row, turning a valid
+            // batch into `InconsistentRowFields` or making an empty batch try
+            // to insert a tenant-only row.
+            while (self.rows.items.len > 0 and self.rows.items[self.rows.items.len - 1].items.len == 0) {
+                var last = self.rows.pop().?;
+                last.deinit();
+            }
+
+            if (self.rows.items.len == 0) {
+                return std.array_list.Managed(i64).init(self.allocator);
+            }
+
             try self.runInterceptors();
             var hook_ctx = HookContext{
                 .op = .create,
@@ -1371,16 +1426,6 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         };
                     }
                 }
-            }
-
-            // Remove trailing empty row if user called Next() at the end
-            while (self.rows.items.len > 0 and self.rows.items[self.rows.items.len - 1].items.len == 0) {
-                var last = self.rows.pop().?;
-                last.deinit();
-            }
-
-            if (self.rows.items.len == 0) {
-                return std.array_list.Managed(i64).init(self.allocator);
             }
 
             // Every row must name the same fields in the same positions as the
@@ -2924,5 +2969,327 @@ test "CreateBuilder.setValue with mismatched sql.Value tag returns TypeMismatch 
         _ = try cb.setValue("active", .{ .bool = true });
         _ = try cb.setValue("score", .{ .string = "bad" });
         try std.testing.expectError(error.TypeMismatch, cb.Save());
+    }
+}
+
+test "BulkInsert with trailing Next() and empty batch works with tenant interceptor" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const Row = Schema("BiTrailingRow", .{
+        .fields = &.{ field.Int("tenant_id"), field.String("name") },
+    });
+    const info = comptime fromSchema(Row);
+    const infos = &[_]TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    var chain = intercept.InterceptorChain.init(allocator);
+    defer chain.deinit();
+    var tid: i64 = 7;
+    try chain.use(.{
+        .ctx = &tid,
+        .intercept = struct {
+            fn f(ctx: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+                const t: *const i64 = @ptrCast(@alignCast(ctx.?));
+                try view.whereEq("tenant_id", .{ .int = t.* });
+            }
+        }.f,
+    });
+
+    const Cli = client_mod.EntityClient(infos, info);
+    const scoped = Cli.init(allocator, drv.asDriver()).withInterceptors(&chain);
+
+    // Empty batch with interceptor must return 0 ids and insert nothing.
+    {
+        var bi = try scoped.BulkInsert();
+        defer bi.deinit();
+        var ids = try bi.Save();
+        defer ids.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+    }
+
+    // Loop with trailing Next() + tenant interceptor must succeed (not InconsistentRowFields).
+    {
+        var bi = try scoped.BulkInsert();
+        defer bi.deinit();
+        for ([_][]const u8{ "a", "b" }) |name| {
+            _ = try bi.setFieldValue("name", name);
+            _ = try bi.Next();
+        }
+        var ids = try bi.Save();
+        defer ids.deinit();
+        try std.testing.expectEqual(@as(usize, 2), ids.items.len);
+    }
+
+    var q = scoped.Query();
+    defer q.deinit();
+    var rows = try q.All();
+    defer scoped.deinitRows(&rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 7), rows.items[0].tenant_id);
+    try std.testing.expectEqual(@as(i64, 7), rows.items[1].tenant_id);
+}
+
+test "CreateBuilder SaveIgnore surfaces real driver errors and skips M2M junction on ignored conflict" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const S = struct {
+        const ItemBase = Schema("SiItem", .{
+            .fields = &.{ field.String("slug").Unique(), field.String("label") },
+        });
+        const TagBase = Schema("SiTag", .{
+            .fields = &.{field.String("name")},
+        });
+        const Item = struct {
+            pub const schema_name = ItemBase.schema_name;
+            pub const fields = ItemBase.fields;
+            pub const edges = &.{edge_mod.To("tags", TagBase)};
+            pub const indexes = ItemBase.indexes;
+        };
+        const Tag = struct {
+            pub const schema_name = TagBase.schema_name;
+            pub const fields = TagBase.fields;
+            pub const edges = &.{edge_mod.To("items", ItemBase)};
+            pub const indexes = TagBase.indexes;
+        };
+    };
+    const g = comptime buildGraph(&.{ S.Item, S.Tag });
+    const infos = g.types;
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    const cli = client_mod.makeClient(infos, allocator, drv.asDriver());
+
+    const tag_id = blk: {
+        var b = try cli.si_tag.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "t1");
+        var r = try b.Save();
+        defer cli.si_tag.deinitRow(&r);
+        break :blk r.id;
+    };
+
+    // First insert succeeds.
+    {
+        var b = try cli.si_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("slug", "s1");
+        _ = try b.setFieldValue("label", "first");
+        var r = try b.Save();
+        defer cli.si_item.deinitRow(&r);
+        try std.testing.expect(r.id > 0);
+    }
+
+    // Conflicting SaveIgnore with AddEdge must ignore without inserting a bogus id=0 junction row.
+    {
+        var b = try cli.si_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("slug", "s1");
+        _ = try b.setFieldValue("label", "dup");
+        _ = try b.AddEdge("tags", &.{tag_id});
+        var r = try b.SaveIgnore();
+        defer cli.si_item.deinitRow(&r);
+        try std.testing.expectEqual(@as(i64, 0), r.id);
+    }
+    {
+        var rows = try drv.query("SELECT COUNT(*) FROM \"si_item_si_tag\"", &.{});
+        defer rows.deinit();
+        const row = rows.next().?;
+        try std.testing.expectEqual(@as(i64, 0), row.getInt(0).?);
+    }
+
+    // A real driver error during SaveIgnore (non-empty `rows.nextError()`) must surface, not return id=0.
+    const FailingNextDriver = struct {
+        const ErrRows = struct {
+            fn nextFn(_: *anyopaque) ?sql_driver.Row {
+                return null;
+            }
+            fn nextErrorFn(_: *anyopaque) ?sql_driver.Error {
+                return error.QueryFailed;
+            }
+            fn deinitFn(_: *anyopaque) void {}
+            const vtable = sql_driver.Rows.VTable{
+                .next = nextFn,
+                .nextError = nextErrorFn,
+                .deinit = deinitFn,
+            };
+        };
+        var dummy: u8 = 0;
+        fn execFn(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            return error.ExecFailed;
+        }
+        fn queryFn(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            return .{ .ptr = &dummy, .vtable = &ErrRows.vtable };
+        }
+        fn beginTxFn(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.TxFailed;
+        }
+        fn savepointFn(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.TxFailed;
+        }
+        fn closeFn(_: *anyopaque) void {}
+        fn dialectFn(_: *anyopaque) Dialect {
+            return Dialect.postgres;
+        }
+        fn pingFn(_: *anyopaque) sql_driver.Error!void {}
+        fn inTxFn(_: *anyopaque) bool {
+            return false;
+        }
+        const vtable = sql_driver.Driver.VTable{
+            .exec = execFn,
+            .query = queryFn,
+            .beginTx = beginTxFn,
+            .close = closeFn,
+            .dialect = dialectFn,
+            .ping = pingFn,
+            .inTransaction = inTxFn,
+            .beginSavepoint = savepointFn,
+        };
+    };
+    {
+        var fdrv_state: u8 = 0;
+        const fcli = client_mod.makeClient(infos, allocator, .{ .ptr = &fdrv_state, .vtable = &FailingNextDriver.vtable });
+        var b = try fcli.si_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("slug", "s2");
+        _ = try b.setFieldValue("label", "err");
+        try std.testing.expectError(error.QueryFailed, b.SaveIgnore());
+    }
+}
+
+test "Optional and slice-typed field.JSON round-trip across Create, Update, BulkInsert, BulkUpdate, Query" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const Meta = struct {
+        theme: []const u8,
+        level: i64,
+    };
+    const Doc = Schema("OptSliceJsonDoc", .{
+        .fields = &.{
+            field.JSON("meta", Meta).Optional(),
+            field.JSON("tags", []const []const u8),
+        },
+    });
+    const info = comptime fromSchema(Doc);
+    const infos = &[_]TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), infos);
+
+    const Cli = client_mod.EntityClient(infos, info);
+    const cli = Cli.init(allocator, drv.asDriver());
+
+    // 1. Create with `?Meta` non-null and slice-typed JSON array literal.
+    const id1 = blk: {
+        var b = try cli.Create();
+        defer b.deinit();
+        const opt_meta: ?Meta = .{ .theme = "dark", .level = 2 };
+        _ = try b.setFieldValue("meta", opt_meta);
+        _ = try b.setFieldValue("tags", &[_][]const u8{ "alpha", "beta" });
+        var row = try b.Save();
+        defer cli.deinitRow(&row);
+        try std.testing.expectEqualStrings("dark", row.meta.?.theme);
+        try std.testing.expectEqual(@as(usize, 2), row.tags.len);
+        try std.testing.expectEqualStrings("beta", row.tags[1]);
+        break :blk row.id;
+    };
+
+    // 2. Create with `?Meta = null` (must store SQL NULL, not `"null"`).
+    const id2 = blk: {
+        var b = try cli.Create();
+        defer b.deinit();
+        const none: ?Meta = null;
+        _ = try b.setFieldValue("meta", none);
+        _ = try b.setFieldValue("tags", &[_][]const u8{"solo"});
+        var row = try b.Save();
+        defer cli.deinitRow(&row);
+        try std.testing.expect(row.meta == null);
+        try std.testing.expectEqual(@as(usize, 1), row.tags.len);
+        break :blk row.id;
+    };
+
+    // 3. Query back and verify scanRow + deinitRows release arena cleanly.
+    {
+        var q = cli.Query();
+        defer q.deinit();
+        _ = try q.OrderBy(&.{.{ .column = .{ .name = "id", .desc = false } }});
+        var rows = try q.All();
+        defer cli.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("dark", rows.items[0].meta.?.theme);
+        try std.testing.expectEqualStrings("alpha", rows.items[0].tags[0]);
+        try std.testing.expect(rows.items[1].meta == null);
+        try std.testing.expectEqualStrings("solo", rows.items[1].tags[0]);
+    }
+
+    // 4. Update with bare `null` and new slice-typed JSON.
+    {
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.Where(.{sql.EQ("id", .{ .int = id1 })});
+        _ = try u.setFieldValue("meta", null);
+        _ = try u.setFieldValue("tags", &[_][]const u8{"gamma"});
+        try std.testing.expectEqual(@as(usize, 1), try u.Save());
+    }
+
+    // 5. BulkUpdate with `?Meta` non-null and slice-typed JSON.
+    {
+        var bu = cli.BulkUpdate();
+        defer bu.deinit();
+        _ = try bu.Row(id2);
+        const m2: ?Meta = .{ .theme = "light", .level = 5 };
+        _ = try bu.setFieldValue("meta", m2);
+        _ = try bu.setFieldValue("tags", &[_][]const u8{ "x", "y" });
+        try std.testing.expectEqual(@as(usize, 1), try bu.Save());
+    }
+
+    // 6. BulkInsert with `?Meta` and slice-typed JSON.
+    {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        const m3: ?Meta = .{ .theme = "auto", .level = 9 };
+        _ = try bi.setFieldValue("meta", m3);
+        _ = try bi.setFieldValue("tags", &[_][]const u8{"z"});
+        var ids = try bi.Save();
+        defer ids.deinit();
+        try std.testing.expectEqual(@as(usize, 1), ids.items.len);
+    }
+
+    // Verify all 3 rows scan cleanly.
+    {
+        var q = cli.Query();
+        defer q.deinit();
+        _ = try q.OrderBy(&.{.{ .column = .{ .name = "id", .desc = false } }});
+        var rows = try q.All();
+        defer cli.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 3), rows.items.len);
+        try std.testing.expect(rows.items[0].meta == null);
+        try std.testing.expectEqualStrings("gamma", rows.items[0].tags[0]);
+        try std.testing.expectEqualStrings("light", rows.items[1].meta.?.theme);
+        try std.testing.expectEqualStrings("auto", rows.items[2].meta.?.theme);
     }
 }

@@ -2381,6 +2381,7 @@ pub const BulkUpdateBuilder = struct {
     }
 
     pub fn set(u: *BulkUpdateBuilder, column: []const u8, value: Value) !*BulkUpdateBuilder {
+        if (u.rows.items.len == 0) return error.NoFieldsToUpdate;
         var current = &u.rows.items[u.rows.items.len - 1];
         try current.sets.append(.{ .column = column, .value = value });
         return u;
@@ -2406,6 +2407,7 @@ pub const BulkUpdateBuilder = struct {
                 if (!found) try columns.append(s.column);
             }
         }
+        if (columns.items.len == 0) return error.NoFieldsToUpdate;
 
         try u.b.writeString("UPDATE ");
         try u.b.ident(u.table);

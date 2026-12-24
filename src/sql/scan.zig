@@ -691,6 +691,20 @@ pub fn scanColumn(comptime T: type, allocator: std.mem.Allocator, row: Row, inde
                 };
                 return try allocator.dupe(u8, text);
             }
+            if (ptr.size == .slice) {
+                // Slice-typed `field.JSON` (e.g. `[]const []const u8`, `[]const i64`):
+                // parsed into the entity's `json_arena` so `deinitEntity` releases
+                // the outer slice and every nested string in one shot.
+                const text = row.getText(index) orelse {
+                    @branchHint(.cold);
+                    return error.TypeMismatch;
+                };
+                const a = if (json_arena) |arena| arena.allocator() else allocator;
+                return std.json.parseFromSliceLeaky(T, a, text, json_parse_options) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.TypeMismatch,
+                };
+            }
             @compileError("Unsupported pointer type for scanning: " ++ @typeName(T));
         },
         .optional => |opt| {

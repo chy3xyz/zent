@@ -337,10 +337,17 @@ fn parseExpr(ctx: *ParserContext) ParseError!sql.Predicate {
 fn parseOr(ctx: *ParserContext) ParseError!sql.Predicate {
     var left = try parseAnd(ctx);
     errdefer deinitPred(ctx.allocator, &left);
+    var chain_depth: usize = 0;
+    defer ctx.depth -= chain_depth;
     while (true) {
         const tok = ctx.peek();
         switch (tok) {
             .kw_or => {
+                // Each chained OR grows the left-leaning AST height by 1;
+                // bound it with `max_depth` so flat chains cannot bypass the
+                // stack guard for recursive walkers (`deinitPred`, `appendTo`).
+                try ctx.enterDepth();
+                chain_depth += 1;
                 _ = try ctx.next(); // consume OR
                 const right = try parseAnd(ctx);
                 errdefer deinitPred(ctx.allocator, &right);
@@ -361,10 +368,16 @@ fn parseOr(ctx: *ParserContext) ParseError!sql.Predicate {
 fn parseAnd(ctx: *ParserContext) ParseError!sql.Predicate {
     var left = try parseNot(ctx);
     errdefer deinitPred(ctx.allocator, &left);
+    var chain_depth: usize = 0;
+    defer ctx.depth -= chain_depth;
     while (true) {
         const tok = ctx.peek();
         switch (tok) {
             .kw_and => {
+                // Each chained AND grows the left-leaning AST height by 1;
+                // bound it with `max_depth` alongside nested parens and NOT.
+                try ctx.enterDepth();
+                chain_depth += 1;
                 _ = try ctx.next(); // consume AND
                 const right = try parseNot(ctx);
                 errdefer deinitPred(ctx.allocator, &right);
@@ -1089,5 +1102,18 @@ test "EntQL: excessive nesting depth fails with MaxDepthExceeded without leaking
         for (0..max_depth) |_| try buf.append(allocator, ')');
         const pred = try parse(allocator, buf.items);
         deinitPred(allocator, &pred);
+    }
+
+    // 4. Flat AND / OR chains beyond max_depth must fail with MaxDepthExceeded
+    //    (cannot bypass the stack guard by building a deep left-leaning tree).
+    for ([_][]const u8{ " AND ", " OR " }) |op| {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "a = 1");
+        for (0..max_depth + 2) |_| {
+            try buf.appendSlice(allocator, op);
+            try buf.appendSlice(allocator, "a = 1");
+        }
+        try std.testing.expectError(error.MaxDepthExceeded, parse(allocator, buf.items));
     }
 }
