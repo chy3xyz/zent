@@ -50,51 +50,9 @@ pub fn scanRowWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row
     @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
     switch (info) {
-        .int => |int| {
-            if (int.bits <= 64 and int.signedness == .signed) {
-                const v = row.getInt(0) orelse {
-                    @branchHint(.cold);
-                    return error.TypeMismatch;
-                };
-                return @intCast(v);
-            }
-            @compileError("Unsupported integer type for scanning: " ++ @typeName(T));
-        },
-        .float => |float| {
-            if (float.bits <= 64) {
-                const v = row.getFloat(0) orelse {
-                    @branchHint(.cold);
-                    return error.TypeMismatch;
-                };
-                if (T == f32) return @floatCast(v);
-                return v;
-            }
-            @compileError("Unsupported float type for scanning: " ++ @typeName(T));
-        },
-        .bool => {
-            const v = row.getInt(0) orelse {
-                @branchHint(.cold);
-                return error.TypeMismatch;
-            };
-            return v != 0;
-        },
-        .pointer => |ptr| {
-            if (ptr.size == .slice and ptr.child == f32) {
-                return try scanVectorColumn(allocator, row, 0);
-            }
-            if (ptr.size == .slice and ptr.child == u8) {
-                const text = row.getText(0) orelse {
-                    @branchHint(.cold);
-                    return error.TypeMismatch;
-                };
-                return try allocator.dupe(u8, text);
-            }
-            @compileError("Unsupported pointer type for scanning: " ++ @typeName(T));
-        },
-        .optional => |opt| {
+        .int, .float, .bool, .pointer, .optional, .@"enum" => {
             try requireColumns(row, 0, 1);
-            if (row.isNull(0)) return null;
-            return try scanRowWithArena(opt.child, allocator, row, json_arena);
+            return try scanColumn(T, allocator, row, 0, json_arena);
         },
         .@"struct" => |s| {
             try requireColumns(row, 0, dataFieldCount(s));
@@ -118,10 +76,6 @@ pub fn scanRowWithArena(comptime T: type, allocator: std.mem.Allocator, row: Row
                 }
             }
             return value;
-        },
-        .@"enum" => {
-            try requireColumns(row, 0, 1);
-            return try scanColumn(T, allocator, row, 0, json_arena);
         },
         else => @compileError("Unsupported type for scanning: " ++ @typeName(T)),
     }
@@ -597,7 +551,7 @@ fn scanColumnNoAlloc(comptime T: type, row: Row, index: usize) !T {
         .int => |int| {
             if (int.bits <= 64 and int.signedness == .signed) {
                 const v = row.getInt(index) orelse return error.TypeMismatch;
-                return @intCast(v);
+                return std.math.cast(T, v) orelse return error.TypeMismatch;
             }
             @compileError("Unsupported integer type for scanning: " ++ @typeName(T));
         },
@@ -624,6 +578,7 @@ fn scanColumnNoAlloc(comptime T: type, row: Row, index: usize) !T {
 fn scanRowInnerNoAlloc(comptime T: type, row: Row, comptime offset: usize) !T {
     @setEvalBranchQuota(budget.flat);
     const info = @typeInfo(T);
+    try requireColumns(row, offset, dataFieldCount(info.@"struct"));
     var value: T = undefined;
     var col_idx: usize = offset;
     inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, field_type| {
@@ -645,7 +600,7 @@ fn scanRowInner(comptime T: type, allocator: std.mem.Allocator, row: Row, compti
     switch (info) {
         .int, .float, .bool, .pointer, .optional, .@"enum" => {
             try requireColumns(row, offset, 1);
-            return scanRowWithArena(T, allocator, row, json_arena);
+            return try scanColumn(T, allocator, row, offset, json_arena);
         },
         .@"struct" => |s| {
             try requireColumns(row, offset, dataFieldCount(s));
@@ -692,7 +647,10 @@ pub fn scanColumn(comptime T: type, allocator: std.mem.Allocator, row: Row, inde
                     @branchHint(.cold);
                     return error.TypeMismatch;
                 };
-                return @intCast(v);
+                return std.math.cast(T, v) orelse {
+                    @branchHint(.cold);
+                    return error.TypeMismatch;
+                };
             }
             @compileError("Unsupported integer type for scanning: " ++ @typeName(T));
         },
@@ -777,11 +735,10 @@ pub fn scanColumn(comptime T: type, allocator: std.mem.Allocator, row: Row, inde
         },
         .@"enum" => {
             if (row.getInt(index)) |v| {
-                const int_val = std.math.cast(@typeInfo(T).@"enum".tag_type, v) orelse {
+                return std.enums.fromInt(T, v) orelse {
                     @branchHint(.cold);
                     return error.TypeMismatch;
                 };
-                return @fromBackingInt(@intCast(int_val));
             }
             if (row.getText(index)) |text| {
                 return std.meta.stringToEnum(T, text) orelse {
@@ -1894,4 +1851,87 @@ test "scanRowWithPlan resolves column names once across multiple rows" {
     }
     // Reusing `plan` must not re-query column names on subsequent rows.
     try std.testing.expectEqual(calls_after_resolve, data.name_calls);
+}
+
+test "scan: scalar bounds/offset/bool, no-alloc bounds, narrow int overflow, and invalid enum tag" {
+    const allocator = std.testing.allocator;
+
+    // 1. scanRowNoAlloc enforces ColumnCountMismatch on narrow result sets.
+    const WideNoAlloc = struct { a: i64, b: i64, c: i64 };
+    const narrow_data = MockRowData{
+        .ints = &.{ 1, 2 },
+        .floats = &.{ null, null },
+        .texts = &.{ null, null },
+        .bools = &.{ null, null },
+        .nulls = &.{ false, false },
+    };
+    const narrow_row = Row{ .ptr = @ptrCast(@constCast(&narrow_data)), .vtable = &mock_vtable };
+    try std.testing.expectError(error.ColumnCountMismatch, scanRowNoAlloc(WideNoAlloc, narrow_row));
+
+    // 2. Scalar scanRow enforces ColumnCountMismatch on 0-column rows.
+    const empty_data = MockRowData{
+        .ints = &.{},
+        .floats = &.{},
+        .texts = &.{},
+        .bools = &.{},
+        .nulls = &.{},
+    };
+    const empty_row = Row{ .ptr = @ptrCast(@constCast(&empty_data)), .vtable = &mock_vtable };
+    try std.testing.expectError(error.ColumnCountMismatch, scanRow(i64, allocator, empty_row));
+    try std.testing.expectError(error.ColumnCountMismatch, scanRow(bool, allocator, empty_row));
+
+    // 3. scanRowOffset on scalars reads column `offset`, not column 0;
+    //    scalar `bool` uses `getBool` (handles PG "t"/"f" where getInt is null).
+    const multi_data = MockRowData{
+        .ints = &.{ 10, null, 30 },
+        .floats = &.{ null, null, null },
+        .texts = &.{ "zero", "t", "two" },
+        .bools = &.{ null, true, false },
+        .nulls = &.{ false, false, false },
+    };
+    const multi_row = Row{ .ptr = @ptrCast(@constCast(&multi_data)), .vtable = &mock_vtable };
+    try std.testing.expectEqual(@as(i64, 30), try scanRowOffset(i64, allocator, multi_row, 2));
+    try std.testing.expectEqual(true, try scanRowOffset(bool, allocator, multi_row, 1));
+    const s2 = try scanRowOffset([]const u8, allocator, multi_row, 2);
+    defer allocator.free(s2);
+    try std.testing.expectEqualStrings("two", s2);
+
+    const pg_bool_data = MockRowData{
+        .ints = &.{null},
+        .floats = &.{null},
+        .texts = &.{"t"},
+        .bools = &.{true},
+        .nulls = &.{false},
+    };
+    const pg_bool_row = Row{ .ptr = @ptrCast(@constCast(&pg_bool_data)), .vtable = &mock_vtable };
+    try std.testing.expectEqual(true, try scanRow(bool, allocator, pg_bool_row));
+
+    // 4. Out-of-range narrow signed integers return TypeMismatch instead of panicking,
+    //    and lenient scanning falls back to the field default.
+    const NarrowDto = struct { code: i16 = 7 };
+    const overflow_data = MockRowData{
+        .ints = &.{100_000},
+        .floats = &.{null},
+        .texts = &.{null},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const overflow_row = Row{ .ptr = @ptrCast(@constCast(&overflow_data)), .vtable = &mock_vtable };
+    try std.testing.expectError(error.TypeMismatch, scanRow(i16, allocator, overflow_row));
+    try std.testing.expectError(error.TypeMismatch, scanRow(NarrowDto, allocator, overflow_row));
+    try std.testing.expectError(error.TypeMismatch, scanRowNoAlloc(NarrowDto, overflow_row));
+    const lenient_val = try scanRowLenient(NarrowDto, allocator, overflow_row);
+    try std.testing.expectEqual(@as(i16, 7), lenient_val.code);
+
+    // 5. Undeclared enum integer tag returns TypeMismatch instead of panicking.
+    const Status = enum(u8) { pending = 0, active = 1 };
+    const bad_enum_data = MockRowData{
+        .ints = &.{99},
+        .floats = &.{null},
+        .texts = &.{null},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const bad_enum_row = Row{ .ptr = @ptrCast(@constCast(&bad_enum_data)), .vtable = &mock_vtable };
+    try std.testing.expectError(error.TypeMismatch, scanRow(Status, allocator, bad_enum_row));
 }

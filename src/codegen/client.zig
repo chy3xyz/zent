@@ -686,17 +686,31 @@ pub fn beginTx(comptime infos: []const TypeInfo, self: Client(infos)) sql_driver
 /// delegates here.
 /// A re-entrant call reuses the connection its caller already holds, so
 /// there is nothing to wait for and `ctx` is not consulted on that path.
+var savepoint_seq: std.atomic.Value(u64) = .init(0);
+
+fn nextSavepointName(buf: *[32]u8) []const u8 {
+    const id = savepoint_seq.fetchAdd(1, .monotonic) + 1;
+    return std.fmt.bufPrint(buf, "zent_sp_{d}", .{id}) catch unreachable;
+}
+
 pub fn beginTxCtx(comptime infos: []const TypeInfo, self: Client(infos), ctx: ?*const sql_driver.ExecutionContext) sql_driver.Error!TxClient(infos) {
     // Re-entrant beginTx inside an active transaction degrades to a
     // savepoint, so service orchestration can nest transactions safely.
+    // Each nested savepoint gets a distinct name so 2+-level nesting does not
+    // overwrite the outer savepoint (MySQL/MariaDB delete any prior savepoint
+    // with the same name).
+    var sp_buf: [32]u8 = undefined;
     const tx = if (self.driver.inTransaction())
-        try self.driver.beginSavepoint("zent_sp")
+        try self.driver.beginSavepoint(nextSavepointName(&sp_buf))
     else if (ctx) |deadline|
         try self.driver.beginTxCtx(deadline)
     else
         try self.driver.beginTx();
     var c = makeClient(infos, self.allocator, tx.inner);
     c.logger = self.logger;
+    // Borrow the root client's interceptor chain on the tx client too
+    // (`owns_interceptors` stays false — only the root owner frees it).
+    c.interceptors = self.interceptors;
     inline for (infos) |info| {
         const field_name = comptime structFieldName(info.name);
         @field(c, field_name).logger = @field(self, field_name).logger;
@@ -728,8 +742,9 @@ pub fn beginTxFromDriver(comptime infos: []const TypeInfo, driver: sql_driver.Dr
 /// As in `beginTxCtx`, the savepoint path has nothing to wait for and does
 /// not consult `ctx`.
 pub fn beginTxFromDriverCtx(comptime infos: []const TypeInfo, driver: sql_driver.Driver, allocator: std.mem.Allocator, ctx: ?*const sql_driver.ExecutionContext) sql_driver.Error!TxClient(infos) {
+    var sp_buf: [32]u8 = undefined;
     const tx = if (driver.inTransaction())
-        try driver.beginSavepoint("zent_sp")
+        try driver.beginSavepoint(nextSavepointName(&sp_buf))
     else if (ctx) |deadline|
         try driver.beginTxCtx(deadline)
     else
@@ -2264,4 +2279,135 @@ test "an edge target's declared table_name is what the traversal names" {
     const loaded = rows.items[0].edges.file.?;
     try std.testing.expectEqual(@as(usize, 1), loaded.len);
     try std.testing.expectEqualStrings("/a.png", loaded[0].path);
+}
+
+test "beginTx: propagates root client interceptors and assigns distinct names to 2+-level nested savepoints" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Item = Schema("NestedSpItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const info = comptime fromSchema(Item);
+    const infos = &[_]TypeInfo{info};
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try createAllTables(allocator, infos, drv.asDriver());
+
+    // Spy driver that records every savepoint name passed to beginSavepoint.
+    const SpSpy = struct {
+        inner: sql_driver.Driver,
+        names: [4][32]u8 = undefined,
+        name_lens: [4]usize = .{ 0, 0, 0, 0 },
+        count: usize = 0,
+
+        fn execFn(ptr: *anyopaque, ctx: ?*const sql_driver.ExecutionContext, q: []const u8, args: []const Value) sql_driver.Error!sql_driver.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.execCtx(ctx, q, args);
+        }
+        fn queryFn(ptr: *anyopaque, ctx: ?*const sql_driver.ExecutionContext, q: []const u8, args: []const Value) sql_driver.Error!sql_driver.Rows {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.queryCtx(ctx, q, args);
+        }
+        fn beginTxFn(ptr: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var tx = try self.inner.beginTx();
+            tx.inner = self.asDriver();
+            return tx;
+        }
+        fn closeFn(_: *anyopaque) void {}
+        fn dialectFn(ptr: *anyopaque) @import("../base/dialect.zig").Dialect {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.dialect();
+        }
+        fn pingFn(ptr: *anyopaque) sql_driver.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.ping();
+        }
+        fn inTxFn(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.inTransaction();
+        }
+        fn beginSpFn(ptr: *anyopaque, name: []const u8) sql_driver.Error!sql_driver.Tx {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count < self.names.len and name.len <= self.names[0].len) {
+                @memcpy(self.names[self.count][0..name.len], name);
+                self.name_lens[self.count] = name.len;
+                self.count += 1;
+            }
+            var tx = try self.inner.beginSavepoint(name);
+            tx.inner = self.asDriver();
+            return tx;
+        }
+        fn asDriver(self: *@This()) sql_driver.Driver {
+            return .{ .ptr = self, .vtable = &vt };
+        }
+        const vt = sql_driver.Driver.VTable{
+            .exec = execFn,
+            .query = queryFn,
+            .beginTx = beginTxFn,
+            .close = closeFn,
+            .dialect = dialectFn,
+            .ping = pingFn,
+            .inTransaction = inTxFn,
+            .beginSavepoint = beginSpFn,
+        };
+    };
+
+    var spy = SpSpy{ .inner = drv.asDriver() };
+    var root = makeClient(infos, allocator, spy.asDriver());
+    defer DeinitClient(infos, &root);
+
+    const noop = struct {
+        fn f(_: ?*anyopaque, _: *intercept.QueryView) anyerror!void {}
+    }.f;
+    try UseInterceptor(infos, &root, .{ .intercept = noop });
+
+    var outer = try beginTx(infos, root);
+    defer outer.deinit();
+    // Root client inside TxClient borrows the interceptor chain without taking ownership.
+    try std.testing.expect(outer.client.interceptors == root.interceptors);
+    try std.testing.expect(!outer.client.owns_interceptors);
+
+    var sp1 = try beginTx(infos, outer.client);
+    defer sp1.deinit();
+    try std.testing.expect(sp1.client.interceptors == root.interceptors);
+
+    {
+        var b = try sp1.client.nested_sp_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "sp1_kept");
+        var row = try b.Save();
+        defer deinitEntity(infos, info, &row, allocator);
+    }
+
+    var sp2 = try beginTx(infos, sp1.client);
+    defer sp2.deinit();
+    {
+        var b = try sp2.client.nested_sp_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "sp2_discarded");
+        var row = try b.Save();
+        defer deinitEntity(infos, info, &row, allocator);
+    }
+    try sp2.rollback();
+    try sp1.commit();
+    try outer.commit();
+
+    // Two nested savepoints must have received distinct names.
+    try std.testing.expectEqual(@as(usize, 2), spy.count);
+    const n1 = spy.names[0][0..spy.name_lens[0]];
+    const n2 = spy.names[1][0..spy.name_lens[1]];
+    try std.testing.expect(!std.mem.eql(u8, n1, n2));
+
+    var q = root.nested_sp_item.Query();
+    defer q.deinit();
+    var rows = try q.All();
+    defer root.nested_sp_item.deinitRows(&rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqualStrings("sp1_kept", rows.items[0].name);
 }
