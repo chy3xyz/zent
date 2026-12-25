@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.99.7] - 2026-12-25
+
 ### Security
 
 - **Fail-closed multi-tenant scoping across `scope`, `data_scope`, `Restore`, `OrderByEdgeCount`, and `EntQL`.**
