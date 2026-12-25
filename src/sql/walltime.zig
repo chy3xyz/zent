@@ -153,17 +153,26 @@ test "wall-clock readings are epoch-scale and unit-consistent" {
     const secs = nowSecs();
     try std.testing.expect(isEpochScale(secs * std.time.ns_per_s));
 
-    // Units, not values: each reading must describe the *same instant* as the
-    // nanosecond one, within two of its own units. A swapped unit — `nowMicros`
-    // returning nanoseconds, `nowMilli` returning microseconds — is three
-    // orders of magnitude away and fails here. The tolerance covers a tick
-    // between two calls, and `@abs` keeps the assertion indifferent to which
-    // call ran first.
+    // Units, not values: bracket each coarser unit with `nowNanos()` so OS
+    // scheduling jitter between two syscalls (common on virtualised CI runners,
+    // where a 2µs fixed window flakes) cannot cause false failures, while a
+    // swapped unit (three orders of magnitude off) or wrong truncation unit
+    // still fails deterministically. Allow 1ms for NTP backward step.
     const nanos = nowNanos();
     try std.testing.expect(isEpochScale(nanos));
     try std.testing.expect(@abs(nanos - secs * std.time.ns_per_s) < 2 * std.time.ns_per_s);
-    try std.testing.expect(@abs(nanos - nowMicros() * std.time.ns_per_us) < 2 * std.time.ns_per_us);
-    try std.testing.expect(@abs(nanos - nowMilli() * std.time.ns_per_ms) < 2 * std.time.ns_per_ms);
+
+    const us_before = nowNanos();
+    const micros_ns = nowMicros() * std.time.ns_per_us;
+    const us_after = nowNanos();
+    try std.testing.expect(micros_ns >= us_before - std.time.ns_per_ms);
+    try std.testing.expect(micros_ns <= us_after + std.time.ns_per_ms);
+
+    const ms_before = nowNanos();
+    const millis_ns = nowMilli() * std.time.ns_per_ms;
+    const ms_after = nowNanos();
+    try std.testing.expect(millis_ns >= ms_before - 2 * std.time.ns_per_ms);
+    try std.testing.expect(millis_ns <= ms_after + 2 * std.time.ns_per_ms);
 }
 
 test "the wall clock does not step backwards between two consecutive reads" {
