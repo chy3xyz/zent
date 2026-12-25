@@ -1103,6 +1103,25 @@ pub fn ConnPool(comptime D: type) type {
                 return;
             }
 
+            // Prevent double-release (both serial and concurrent): a borrowed
+            // entry always has `borrowed_at != null` and is absent from
+            // `available`. Clearing `borrowed_at` before unlocking for
+            // `ROLLBACK` / `resetSession` claims this release so a concurrent
+            // second caller returns immediately instead of racing on the same
+            // handle or pushing a duplicate into `available`.
+            if (entry.borrowed_at == null) {
+                self.mutex.unlock(io);
+                return;
+            }
+            const already_available = for (self.available.items) |item| {
+                if (item == entry) break true;
+            } else false;
+            if (already_available) {
+                self.mutex.unlock(io);
+                return;
+            }
+            entry.borrowed_at = null;
+
             // 连接已死（Lost connection）→ 直接关闭丢弃，不再回池复用；
             // 否则后续操作触碰 libmysql 已释放句柄会段错误。
             if (@hasField(D, "dead") and conn.dead) {
@@ -1538,7 +1557,7 @@ pub fn ConnPool(comptime D: type) type {
             pool: *Self,
             conn: *D,
             tx: driver.Tx,
-            finished: bool = false,
+            state: enum { active, committed, rolled_back } = .active,
         };
 
         /// Query rows wrapper that holds the borrowed connection until
@@ -1576,16 +1595,16 @@ pub fn ConnPool(comptime D: type) type {
 
         fn pooledCommit(ptr: *anyopaque) driver.Error!void {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
-            if (wrapper.finished) return;
+            if (wrapper.state != .active) return error.TxFailed;
             try wrapper.tx.commit();
-            wrapper.finished = true;
+            wrapper.state = .committed;
         }
 
         fn pooledRollback(ptr: *anyopaque) driver.Error!void {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
-            if (wrapper.finished) return;
+            if (wrapper.state != .active) return;
             try wrapper.tx.rollback();
-            wrapper.finished = true;
+            wrapper.state = .rolled_back;
         }
 
         fn pooledTxDeinit(ptr: *anyopaque) void {
@@ -1597,19 +1616,19 @@ pub fn ConnPool(comptime D: type) type {
 
         fn pooledSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!void {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
-            if (wrapper.finished) return error.TxFailed;
+            if (wrapper.state != .active) return error.TxFailed;
             return wrapper.tx.savepointFn.?(wrapper.tx.ptr, name);
         }
 
         fn pooledSavepointRollback(ptr: *anyopaque, name: []const u8) driver.Error!void {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
-            if (wrapper.finished) return error.TxFailed;
+            if (wrapper.state != .active) return error.TxFailed;
             return wrapper.tx.savepointRollbackFn.?(wrapper.tx.ptr, name);
         }
 
         fn pooledSavepointRelease(ptr: *anyopaque, name: []const u8) driver.Error!void {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
-            if (wrapper.finished) return error.TxFailed;
+            if (wrapper.state != .active) return error.TxFailed;
             return wrapper.tx.savepointReleaseFn.?(wrapper.tx.ptr, name);
         }
 
@@ -5432,4 +5451,90 @@ test "Pass 27 pool: borrowWithTimeout(0) returns PoolWaitTimeout immediately and
     try std.testing.expectError(error.PoolWaitTimeout, pool.borrowWithTimeout(0));
     const elapsed_ms = t0.untilNow(pool.io).raw.toMilliseconds();
     try std.testing.expect(elapsed_ms < 200);
+}
+
+test "ConnPool: double release is idempotent and does not duplicate available entry" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var release_count = std.atomic.Value(usize).init(0);
+    const onRelease = struct {
+        fn cb(ctx: ?*anyopaque) void {
+            const c: *std.atomic.Value(usize) = @ptrCast(@alignCast(ctx.?));
+            _ = c.fetchAdd(1, .monotonic);
+        }
+    }.cb;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .metrics = .{
+            .context = &release_count,
+            .onRelease = onRelease,
+        },
+    });
+    defer pool.deinit();
+
+    const conn = try pool.borrow();
+    try std.testing.expectEqual(@as(usize, 0), pool.stats().available);
+
+    // Serial double-release must be a no-op on the second call.
+    pool.release(conn);
+    pool.release(conn);
+
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().total);
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().available);
+    try std.testing.expectEqual(@as(usize, 1), release_count.load(.monotonic));
+
+    // Re-borrowing still hands out the single healthy connection.
+    const conn2 = try pool.borrow();
+    try std.testing.expectEqual(conn, conn2);
+    try std.testing.expectEqual(@as(usize, 0), pool.stats().available);
+    pool.release(conn2);
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().available);
+}
+
+test "ConnPool: PooledTx commit after rollback returns TxFailed and rollback stays idempotent" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    const drv = pool.asDriver();
+
+    // Rollback -> repeat rollback (idempotent) -> commit (must fail with TxFailed).
+    {
+        var tx = try drv.beginTx();
+        defer tx.deinit();
+        try tx.rollback();
+        try tx.rollback();
+        try std.testing.expectError(error.TxFailed, tx.commit());
+    }
+
+    // Commit -> repeat commit (must fail with TxFailed) -> rollback (idempotent).
+    {
+        var tx = try drv.beginTx();
+        defer tx.deinit();
+        try tx.commit();
+        try std.testing.expectError(error.TxFailed, tx.commit());
+        try tx.rollback();
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), pool.stats().available);
 }

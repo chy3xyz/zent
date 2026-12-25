@@ -132,7 +132,12 @@ pub fn forTable(
         }
         try b.writeByte(')');
     }
-    const owned = b.takeQuery() catch |err| return mapBuildError(err);
+    var owned = b.takeQuery() catch |err| return mapBuildError(err);
+    // Preserve the true caller dialect even when `.marker = .question`
+    // rendered through SQLite's `?` placeholders on PostgreSQL, so `withClause`
+    // applies the right lexical rules (e.g. MySQL `#`/`\'`, PG `E'`/nested `/*`)
+    // even when `owned.sql` contains no quoted identifiers (such as `(1 = 0)`).
+    owned.dialect = dialect;
     return owned;
 }
 
@@ -226,14 +231,128 @@ fn matchDollarQuoteTag(sql_str: []const u8, start: usize) ?usize {
     return null;
 }
 
+fn isPgEscapeStringPrefix(sql_str: []const u8, quote_pos: usize) bool {
+    if (quote_pos == 0) return false;
+    const prev = sql_str[quote_pos - 1];
+    if (prev != 'E' and prev != 'e') return false;
+    if (quote_pos == 1) return true;
+    return !isSqlWordChar(sql_str[quote_pos - 2]);
+}
+
+fn skipQuoted(sql_str: []const u8, start: usize, dialect: Dialect) usize {
+    const quote = sql_str[start];
+    const allow_backslash = quote == '\'' and
+        (dialect.kind() == .mysql or (dialect.kind() == .postgres and isPgEscapeStringPrefix(sql_str, start)));
+    var i = start + 1;
+    while (i < sql_str.len) {
+        const c = sql_str[i];
+        i += 1;
+        if (allow_backslash and c == '\\') {
+            if (i < sql_str.len) i += 1;
+            continue;
+        }
+        if (c == quote) {
+            if (i < sql_str.len and sql_str[i] == quote) {
+                i += 1;
+            } else {
+                return i;
+            }
+        }
+    }
+    return sql_str.len;
+}
+
+fn skipBlockComment(sql_str: []const u8, start: usize, nested: bool) usize {
+    var i = start + 2;
+    if (nested) {
+        var depth: usize = 1;
+        while (i + 1 < sql_str.len and depth > 0) {
+            if (sql_str[i] == '/' and sql_str[i + 1] == '*') {
+                depth += 1;
+                i += 2;
+            } else if (sql_str[i] == '*' and sql_str[i + 1] == '/') {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return if (depth == 0) i else sql_str.len;
+    }
+    while (i + 1 < sql_str.len) : (i += 1) {
+        if (sql_str[i] == '*' and sql_str[i + 1] == '/') {
+            return i + 2;
+        }
+    }
+    return sql_str.len;
+}
+
+fn isCompoundSetOp(word: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(word, "UNION") or
+        std.ascii.eqlIgnoreCase(word, "INTERSECT") or
+        std.ascii.eqlIgnoreCase(word, "EXCEPT");
+}
+
+fn isTrailingClauseKeyword(head: []const u8, word: []const u8, after_word: usize) bool {
+    return ((std.ascii.eqlIgnoreCase(word, "GROUP") or std.ascii.eqlIgnoreCase(word, "ORDER")) and nextWordIs(head, after_word, "BY")) or
+        std.ascii.eqlIgnoreCase(word, "HAVING") or
+        std.ascii.eqlIgnoreCase(word, "WINDOW") or
+        std.ascii.eqlIgnoreCase(word, "LIMIT") or
+        std.ascii.eqlIgnoreCase(word, "OFFSET") or
+        std.ascii.eqlIgnoreCase(word, "FOR") or
+        std.ascii.eqlIgnoreCase(word, "FETCH") or
+        std.ascii.eqlIgnoreCase(word, "RETURNING");
+}
+
+fn hasUnquotedQuestionMark(sql_str: []const u8, dialect: Dialect) bool {
+    const is_mysql = dialect.kind() == .mysql;
+    const is_postgres = dialect.kind() == .postgres;
+    var i: usize = 0;
+    while (i < sql_str.len) {
+        const ch = sql_str[i];
+        if (ch == '?') return true;
+        if (ch == '\'' or ch == '"' or ch == '`') {
+            i = skipQuoted(sql_str, i, dialect);
+            continue;
+        }
+        if ((ch == '-' and i + 1 < sql_str.len and sql_str[i + 1] == '-') or (is_mysql and ch == '#')) {
+            i += if (ch == '#') 1 else 2;
+            while (i < sql_str.len and sql_str[i] != '\n') : (i += 1) {}
+            if (i < sql_str.len) i += 1;
+            continue;
+        }
+        if (ch == '/' and i + 1 < sql_str.len and sql_str[i + 1] == '*') {
+            i = skipBlockComment(sql_str, i, is_postgres);
+            continue;
+        }
+        if (ch == '$' and (i == 0 or !isSqlWordChar(sql_str[i - 1]))) {
+            if (matchDollarQuoteTag(sql_str, i)) |tag_end| {
+                const tag = sql_str[i..tag_end];
+                i = if (std.mem.indexOfPos(u8, sql_str, tag_end, tag)) |close_pos|
+                    close_pos + tag.len
+                else
+                    sql_str.len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
 const WhereScan = struct {
     /// Byte offset right after the top-level `WHERE` keyword (including spaces).
     body_start: ?usize = null,
     /// Byte offset where the `WHERE` predicate ends (before GROUP/ORDER/LIMIT/etc. or EOF).
     body_end: usize = 0,
+    /// Byte offset of the first top-level trailing clause (GROUP BY, HAVING,
+    /// WINDOW, ORDER BY, LIMIT, OFFSET, FOR, FETCH, RETURNING, `;`), or `null`.
+    first_trailing_clause: ?usize = null,
     /// True if a top-level `OR` appears inside `[body_start..body_end]`.
     has_top_level_or: bool = false,
-    /// True if the input ends inside an unterminated `--` line comment.
+    /// True if a top-level compound set operator (`UNION`, `INTERSECT`, `EXCEPT`) appears.
+    has_compound_set_op: bool = false,
+    /// True if the input ends inside an unterminated line comment (`--` or MySQL `#`).
     ends_in_line_comment: bool = false,
 };
 
@@ -245,7 +364,9 @@ fn nextWordIs(head: []const u8, pos: usize, expected: []const u8) bool {
     return std.ascii.eqlIgnoreCase(head[wstart..j], expected);
 }
 
-fn scanWhereForClause(head: []const u8, mysql_hash_comments: bool) WhereScan {
+fn scanWhereForClause(head: []const u8, dialect: Dialect) WhereScan {
+    const is_mysql = dialect.kind() == .mysql;
+    const is_postgres = dialect.kind() == .postgres;
     var out = WhereScan{ .body_end = head.len };
     var depth: usize = 0;
     var i: usize = 0;
@@ -260,24 +381,12 @@ fn scanWhereForClause(head: []const u8, mysql_hash_comments: bool) WhereScan {
         }
         // Quoted strings / identifiers (`'...'`, `"..."`, `` `...` ``)
         if (ch == '\'' or ch == '"' or ch == '`') {
-            const quote = ch;
-            i += 1;
-            while (i < head.len) {
-                const c = head[i];
-                i += 1;
-                if (c == quote) {
-                    if (i < head.len and head[i] == quote) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            prev_non_ws = quote;
+            i = skipQuoted(head, i, dialect);
+            prev_non_ws = ch;
             continue;
         }
         // Line comment (`-- ...`, plus `# ...` on MySQL/MariaDB)
-        if ((ch == '-' and i + 1 < head.len and head[i + 1] == '-') or (mysql_hash_comments and ch == '#')) {
+        if ((ch == '-' and i + 1 < head.len and head[i + 1] == '-') or (is_mysql and ch == '#')) {
             i += if (ch == '#') 1 else 2;
             while (i < head.len and head[i] != '\n') : (i += 1) {}
             if (i >= head.len) {
@@ -287,17 +396,9 @@ fn scanWhereForClause(head: []const u8, mysql_hash_comments: bool) WhereScan {
             }
             continue;
         }
-        // Block comment (`/* ... */`)
+        // Block comment (`/* ... */`; nested on PostgreSQL)
         if (ch == '/' and i + 1 < head.len and head[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < head.len) : (i += 1) {
-                if (head[i] == '*' and head[i + 1] == '/') {
-                    i += 2;
-                    break;
-                }
-            } else {
-                i = head.len;
-            }
+            i = skipBlockComment(head, i, is_postgres);
             continue;
         }
         // PostgreSQL dollar-quoted string (`$$...$$` / `$tag$...$tag$`)
@@ -332,37 +433,38 @@ fn scanWhereForClause(head: []const u8, mysql_hash_comments: bool) WhereScan {
             // Words immediately after `.` are qualified column/table names
             // (e.g. `o.group`, `o.limit`, `o.where`), never SQL clause keywords.
             if (prev_non_ws != '.') {
-                if (std.ascii.eqlIgnoreCase(word, "WHERE")) {
+                if (isCompoundSetOp(word)) {
+                    out.has_compound_set_op = true;
+                    if (in_where) {
+                        out.body_end = start;
+                        in_where = false;
+                    }
+                } else if (std.ascii.eqlIgnoreCase(word, "WHERE")) {
                     var ws = i;
                     while (ws < head.len and (head[ws] == ' ' or head[ws] == '\t' or head[ws] == '\r' or head[ws] == '\n')) : (ws += 1) {}
                     out.body_start = ws;
                     out.body_end = head.len;
                     out.has_top_level_or = false;
                     in_where = true;
-                } else if (in_where) {
-                    if (std.ascii.eqlIgnoreCase(word, "OR")) {
-                        out.has_top_level_or = true;
-                    } else if (((std.ascii.eqlIgnoreCase(word, "GROUP") or std.ascii.eqlIgnoreCase(word, "ORDER")) and nextWordIs(head, i, "BY")) or
-                        std.ascii.eqlIgnoreCase(word, "HAVING") or
-                        std.ascii.eqlIgnoreCase(word, "LIMIT") or
-                        std.ascii.eqlIgnoreCase(word, "OFFSET") or
-                        std.ascii.eqlIgnoreCase(word, "UNION") or
-                        std.ascii.eqlIgnoreCase(word, "INTERSECT") or
-                        std.ascii.eqlIgnoreCase(word, "EXCEPT") or
-                        std.ascii.eqlIgnoreCase(word, "FOR") or
-                        std.ascii.eqlIgnoreCase(word, "FETCH"))
-                    {
+                } else if (isTrailingClauseKeyword(head, word, i)) {
+                    if (out.first_trailing_clause == null) out.first_trailing_clause = start;
+                    if (in_where) {
                         out.body_end = start;
                         in_where = false;
                     }
+                } else if (in_where and std.ascii.eqlIgnoreCase(word, "OR")) {
+                    out.has_top_level_or = true;
                 }
             }
             prev_non_ws = head[i - 1];
             continue;
         }
-        if (depth == 0 and in_where and ch == ';') {
-            out.body_end = i;
-            in_where = false;
+        if (depth == 0 and ch == ';') {
+            if (out.first_trailing_clause == null) out.first_trailing_clause = i;
+            if (in_where) {
+                out.body_end = i;
+                in_where = false;
+            }
         }
         prev_non_ws = ch;
         i += 1;
@@ -372,18 +474,24 @@ fn scanWhereForClause(head: []const u8, mysql_hash_comments: bool) WhereScan {
 
 pub fn withClause(fragment: sql.OwnedQuery, allocator: std.mem.Allocator, head: []const u8, has_where: bool) ![]u8 {
     if (fragment.sql.len == 0) return allocator.dupe(u8, head);
-    // MySQL fragments render backtick-quoted identifiers; only treat `#` as a
-    // line comment on MySQL so PostgreSQL `#` / `#>` / `#>>` operators stay intact.
-    const mysql_hash = std.mem.indexOfScalar(u8, fragment.sql, '`') != null;
-    const scan = scanWhereForClause(head, mysql_hash);
+    const dialect = fragment.dialect;
+    const scan = scanWhereForClause(head, dialect);
+    if (scan.has_compound_set_op) return error.CompoundQueryUnsupported;
+
+    const uses_positional_qmark = fragment.args.len > 0 and
+        (dialect.kind() != .postgres or hasUnquotedQuestionMark(fragment.sql, dialect));
+
     const nl: []const u8 = if (scan.ends_in_line_comment) "\n" else "";
     if (has_where) {
         if (scan.body_start) |body_start| {
             if (body_start < scan.body_end and (scan.has_top_level_or or scan.body_end < head.len)) {
+                const suffix = head[scan.body_end..];
+                if (uses_positional_qmark and hasUnquotedQuestionMark(suffix, dialect)) {
+                    return error.PositionalArgReordered;
+                }
                 const prefix = head[0..body_start];
                 const raw_body = std.mem.trimEnd(u8, head[body_start..scan.body_end], " \t\r\n");
-                const suffix = head[scan.body_end..];
-                const body_nl: []const u8 = if (scanWhereForClause(raw_body, mysql_hash).ends_in_line_comment) "\n" else "";
+                const body_nl: []const u8 = if (scanWhereForClause(raw_body, dialect).ends_in_line_comment) "\n" else "";
                 const sep: []const u8 = if (suffix.len == 0 or suffix[0] == ';') "" else " ";
                 if (scan.has_top_level_or) {
                     return allocator.print("{s}({s}{s}) AND {s}{s}{s}", .{ prefix, raw_body, body_nl, fragment.sql, sep, suffix });
@@ -391,6 +499,15 @@ pub fn withClause(fragment: sql.OwnedQuery, allocator: std.mem.Allocator, head: 
                 return allocator.print("{s}{s}{s} AND {s}{s}{s}", .{ prefix, raw_body, body_nl, fragment.sql, sep, suffix });
             }
         }
+    } else if (scan.first_trailing_clause) |split_pos| {
+        const suffix = head[split_pos..];
+        if (uses_positional_qmark and hasUnquotedQuestionMark(suffix, dialect)) {
+            return error.PositionalArgReordered;
+        }
+        const prefix = std.mem.trimEnd(u8, head[0..split_pos], " \t\r\n");
+        const prefix_nl: []const u8 = if (scanWhereForClause(prefix, dialect).ends_in_line_comment) "\n" else "";
+        const sep: []const u8 = if (suffix.len == 0 or suffix[0] == ';') "" else " ";
+        return allocator.print("{s}{s} WHERE {s}{s}{s}", .{ prefix, prefix_nl, fragment.sql, sep, suffix });
     }
     return allocator.print("{s}{s}{s}{s}", .{
         head,
@@ -891,6 +1008,264 @@ test "Pass 25 scope: withClause wraps top-level OR, survives line comments, and 
         try testing.expectEqualStrings(
             "SELECT * FROM scope_p25_order -- note\n WHERE (\"deleted_at\" IS NULL)",
             stmt,
+        );
+    }
+}
+
+test "scope.withClause uses fragment dialect for MySQL # comments even on deny_pred without backticks" {
+    const data_scope = @import("../privacy/data_scope.zig");
+    const Order = schema("ScopeMysqlDenyOrder", .{
+        .fields = &.{field.Int("dept_id")},
+        .policy = data_scope.Policy,
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+
+    // Missing `.extra` yields `deny_pred` (`(1 = 0)`): no backticks at all,
+    // yet `fragment.dialect` is still `Dialect.mysql` so `#` is a line comment.
+    var frag = try forTable(
+        infos,
+        "scope_mysql_deny_order",
+        testing.allocator,
+        Dialect.mysql,
+        privacy.PrivacyContext{ .user_id = 1 },
+        null,
+        .{},
+    );
+    defer frag.deinit();
+    try testing.expectEqualStrings("((1 = 0))", frag.sql);
+    try testing.expectEqual(Dialect.Kind.mysql, frag.dialect.kind());
+
+    {
+        const stmt = try withClause(frag, testing.allocator, "SELECT * FROM scope_mysql_deny_order WHERE a = 1 # comment", true);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_mysql_deny_order WHERE a = 1 # comment\n AND ((1 = 0))",
+            stmt,
+        );
+    }
+    {
+        const stmt = try withClause(frag, testing.allocator, "SELECT * FROM scope_mysql_deny_order WHERE a = 1 OR b = 2 # comment", true);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_mysql_deny_order WHERE (a = 1 OR b = 2 # comment\n) AND ((1 = 0))",
+            stmt,
+        );
+    }
+    {
+        const stmt = try withClause(frag, testing.allocator, "SELECT * FROM scope_mysql_deny_order # comment", false);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_mysql_deny_order # comment\n WHERE ((1 = 0))",
+            stmt,
+        );
+    }
+}
+
+test "scope.withClause handles MySQL backslash quotes, PostgreSQL E'...' quotes, and PG nested block comments" {
+    const Order = schema("ScopeLexOrder", .{
+        .fields = &.{field.Int("app_id")},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+
+    // MySQL `\'` inside `'...'` must not close the string early before `OR`.
+    {
+        var frag = try forTable(infos, "scope_lex_order", testing.allocator, Dialect.mysql, null, null, .{});
+        defer frag.deinit();
+        const stmt = try withClause(frag, testing.allocator, "SELECT * FROM scope_lex_order WHERE a = '\\'' OR b = 2", true);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_lex_order WHERE (a = '\\'' OR b = 2) AND (`deleted_at` IS NULL)",
+            stmt,
+        );
+
+        // Escaped quote before `OR` inside the string must NOT trigger OR wrapping.
+        const inner = try withClause(frag, testing.allocator, "SELECT * FROM scope_lex_order WHERE a = 'it\\'s OR not'", true);
+        defer testing.allocator.free(inner);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_lex_order WHERE a = 'it\\'s OR not' AND (`deleted_at` IS NULL)",
+            inner,
+        );
+    }
+
+    // PostgreSQL `E'\''` and `e'\''` escape strings.
+    {
+        var frag = try forTable(infos, "scope_lex_order", testing.allocator, Dialect.postgres, null, null, .{});
+        defer frag.deinit();
+        const stmt_upper = try withClause(frag, testing.allocator, "SELECT * FROM scope_lex_order WHERE a = E'\\'' OR b = 2", true);
+        defer testing.allocator.free(stmt_upper);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_lex_order WHERE (a = E'\\'' OR b = 2) AND (\"deleted_at\" IS NULL)",
+            stmt_upper,
+        );
+
+        const stmt_lower = try withClause(frag, testing.allocator, "SELECT * FROM scope_lex_order WHERE a = e'\\'' OR b = 2", true);
+        defer testing.allocator.free(stmt_lower);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_lex_order WHERE (a = e'\\'' OR b = 2) AND (\"deleted_at\" IS NULL)",
+            stmt_lower,
+        );
+    }
+
+    // PostgreSQL nested block comments: an apostrophe in the outer comment
+    // after an inner `*/` must not start a fake string that hides `OR`.
+    {
+        var frag = try forTable(infos, "scope_lex_order", testing.allocator, Dialect.postgres, null, null, .{});
+        defer frag.deinit();
+        const stmt = try withClause(
+            frag,
+            testing.allocator,
+            "SELECT * FROM scope_lex_order WHERE /* outer /* inner */ 'still comment */ a = 1 OR b = 2",
+            true,
+        );
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT * FROM scope_lex_order WHERE (/* outer /* inner */ 'still comment */ a = 1 OR b = 2) AND (\"deleted_at\" IS NULL)",
+            stmt,
+        );
+    }
+}
+
+test "scope.withClause rejects compound queries, prevents positional ? arg reordering, and places WHERE before trailing clauses" {
+    const Order = schema("ScopeClauseOrder", .{
+        .fields = &.{field.Int("app_id")},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{Order});
+    const infos = graph.types;
+
+    var chain = intercept.InterceptorChain.init(testing.allocator);
+    defer chain.deinit();
+    try chain.use(.{ .intercept = struct {
+        fn f(_: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+            try view.whereEq("app_id", .{ .int = 7 });
+        }
+    }.f });
+
+    var sqlite_frag = try forTable(infos, "scope_clause_order", testing.allocator, Dialect.sqlite, null, &chain, .{});
+    defer sqlite_frag.deinit();
+
+    // 1. Top-level UNION / INTERSECT / EXCEPT fail closed when fragment is non-empty.
+    try testing.expectError(
+        error.CompoundQueryUnsupported,
+        withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order UNION SELECT id FROM scope_clause_order", false),
+    );
+    try testing.expectError(
+        error.CompoundQueryUnsupported,
+        withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order WHERE a = 1 INTERSECT SELECT id FROM other", true),
+    );
+    try testing.expectError(
+        error.CompoundQueryUnsupported,
+        withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order EXCEPT SELECT id FROM archived", false),
+    );
+
+    // Subquery UNION inside parens is allowed.
+    {
+        const stmt = try withClause(
+            sqlite_frag,
+            testing.allocator,
+            "SELECT id FROM scope_clause_order WHERE id IN (SELECT id FROM a UNION SELECT id FROM b)",
+            true,
+        );
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE id IN (SELECT id FROM a UNION SELECT id FROM b) AND (\"deleted_at\" IS NULL AND \"app_id\" = ?)",
+            stmt,
+        );
+    }
+
+    // 2. Positional `?` reordering in suffix fails closed when fragment binds args.
+    try testing.expectError(
+        error.PositionalArgReordered,
+        withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order WHERE a = ? LIMIT ?", true),
+    );
+    try testing.expectError(
+        error.PositionalArgReordered,
+        withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order GROUP BY id HAVING COUNT(*) > ?", false),
+    );
+
+    // PostgreSQL `.marker = .question` also preserves PG dialect AND rejects `?` suffix reordering.
+    {
+        var pg_q_frag = try forTable(infos, "scope_clause_order", testing.allocator, Dialect.postgres, null, &chain, .{ .marker = .question });
+        defer pg_q_frag.deinit();
+        try testing.expectEqual(Dialect.Kind.postgres, pg_q_frag.dialect.kind());
+        try testing.expectError(
+            error.PositionalArgReordered,
+            withClause(pg_q_frag, testing.allocator, "SELECT id FROM scope_clause_order ORDER BY id LIMIT ?", false),
+        );
+    }
+
+    // Numbered PostgreSQL `$N` does NOT reorder args when splicing before `LIMIT $2`.
+    {
+        var pg_frag = try forTable(infos, "scope_clause_order", testing.allocator, Dialect.postgres, null, &chain, .{ .arg_index = 3 });
+        defer pg_frag.deinit();
+        const stmt = try withClause(pg_frag, testing.allocator, "SELECT id FROM scope_clause_order WHERE a = $1 LIMIT $2", true);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE a = $1 AND (\"deleted_at\" IS NULL AND \"app_id\" = $3) LIMIT $2",
+            stmt,
+        );
+    }
+
+    // Zero-arg fragment (soft-delete only) does NOT reorder suffix `?`.
+    {
+        var no_arg_frag = try forTable(infos, "scope_clause_order", testing.allocator, Dialect.sqlite, null, null, .{});
+        defer no_arg_frag.deinit();
+        const stmt = try withClause(no_arg_frag, testing.allocator, "SELECT id FROM scope_clause_order ORDER BY id LIMIT ?", false);
+        defer testing.allocator.free(stmt);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE (\"deleted_at\" IS NULL) ORDER BY id LIMIT ?",
+            stmt,
+        );
+    }
+
+    // 3. `has_where = false` inserts WHERE before ORDER BY / LIMIT / WINDOW / RETURNING / `;`.
+    {
+        const s1 = try withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order ORDER BY id LIMIT 10", false);
+        defer testing.allocator.free(s1);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE (\"deleted_at\" IS NULL AND \"app_id\" = ?) ORDER BY id LIMIT 10",
+            s1,
+        );
+
+        const s2 = try withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order WINDOW w AS (ORDER BY id)", false);
+        defer testing.allocator.free(s2);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE (\"deleted_at\" IS NULL AND \"app_id\" = ?) WINDOW w AS (ORDER BY id)",
+            s2,
+        );
+
+        const s3 = try withClause(sqlite_frag, testing.allocator, "DELETE FROM scope_clause_order RETURNING id", false);
+        defer testing.allocator.free(s3);
+        try testing.expectEqualStrings(
+            "DELETE FROM scope_clause_order WHERE (\"deleted_at\" IS NULL AND \"app_id\" = ?) RETURNING id",
+            s3,
+        );
+
+        const s4 = try withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order;", false);
+        defer testing.allocator.free(s4);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE (\"deleted_at\" IS NULL AND \"app_id\" = ?);",
+            s4,
+        );
+    }
+
+    // 4. `RETURNING` and `WINDOW` also terminate an existing WHERE body (`has_where = true`).
+    {
+        const s1 = try withClause(sqlite_frag, testing.allocator, "DELETE FROM scope_clause_order WHERE a = 1 OR b = 2 RETURNING id", true);
+        defer testing.allocator.free(s1);
+        try testing.expectEqualStrings(
+            "DELETE FROM scope_clause_order WHERE (a = 1 OR b = 2) AND (\"deleted_at\" IS NULL AND \"app_id\" = ?) RETURNING id",
+            s1,
+        );
+
+        const s2 = try withClause(sqlite_frag, testing.allocator, "SELECT id FROM scope_clause_order WHERE a = 1 WINDOW w AS (ORDER BY id)", true);
+        defer testing.allocator.free(s2);
+        try testing.expectEqualStrings(
+            "SELECT id FROM scope_clause_order WHERE a = 1 AND (\"deleted_at\" IS NULL AND \"app_id\" = ?) WINDOW w AS (ORDER BY id)",
+            s2,
         );
     }
 }

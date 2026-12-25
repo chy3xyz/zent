@@ -87,7 +87,7 @@ pub fn run(
     }
 
     const zig_src = if (dsn) |uri| blk: {
-        var conn = connectFromDsn(gpa, uri) catch |e| {
+        var conn = connectFromDsn(gpa, io, uri) catch |e| {
             try err.print("gen_schema: cannot connect: {s}\n", .{@errorName(e)});
             return exit_error;
         };
@@ -155,57 +155,61 @@ const AnyDriver = union(enum) {
     }
 };
 
-fn connectFromDsn(allocator: std.mem.Allocator, dsn: []const u8) !AnyDriver {
+fn connectFromDsn(allocator: std.mem.Allocator, io: std.Io, dsn: []const u8) !AnyDriver {
     if (std.mem.startsWith(u8, dsn, "sqlite:")) {
-        return .{ .sqlite = try SQLiteDriver.open(allocator, dsn[7..]) };
+        var path = dsn["sqlite:".len..];
+        if (std.mem.startsWith(u8, path, "///")) {
+            path = path[2..]; // `sqlite:///abs/path.db` -> `/abs/path.db`
+        }
+        if (path.len == 0) return error.InvalidDsn;
+        if (!std.mem.eql(u8, path, ":memory:")) {
+            try std.Io.Dir.cwd().access(io, path, .{});
+        }
+        return .{ .sqlite = try SQLiteDriver.open(allocator, path) };
     }
-    if (std.mem.startsWith(u8, dsn, "postgres://") or std.mem.startsWith(u8, dsn, "postgresql://") or
-        std.mem.indexOf(u8, dsn, "host=") != null)
-    {
+    if (std.mem.startsWith(u8, dsn, "mysql://")) {
+        if (comptime build_options.have_mysql) {
+            return .{ .mysql = try connectMysqlUri(allocator, dsn) };
+        }
+        return error.UnsupportedDriver;
+    }
+    if (std.mem.startsWith(u8, dsn, "postgres://") or std.mem.startsWith(u8, dsn, "postgresql://")) {
         if (comptime build_options.have_pg) {
             return .{ .postgres = try PostgresDriver.connect(allocator, dsn) };
         }
         return error.UnsupportedDriver;
     }
-    if (std.mem.startsWith(u8, dsn, "mysql://")) {
-        if (comptime build_options.have_mysql) {
-            return .{ .mysql = try connectMysqlUri(allocator, dsn[8..]) };
+    if (std.mem.indexOf(u8, dsn, "host=") != null) {
+        if (comptime build_options.have_pg) {
+            return .{ .postgres = try PostgresDriver.connect(allocator, dsn) };
         }
         return error.UnsupportedDriver;
     }
     return error.UnsupportedDriver;
 }
 
-fn connectMysqlUri(allocator: std.mem.Allocator, rest: []const u8) !MySQLDriver {
-    // Minimal `[user[:pass]@]host[:port]/dbname` parser.
-    var auth: []const u8 = "";
-    var host_db: []const u8 = rest;
-    if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at_pos| {
-        auth = rest[0..at_pos];
-        host_db = rest[at_pos + 1 ..];
-    }
-    const slash = std.mem.indexOfScalar(u8, host_db, '/') orelse return error.InvalidDsn;
-    const host_port = host_db[0..slash];
-    const db_part = host_db[slash + 1 ..];
-    const db_name = if (std.mem.indexOfScalar(u8, db_part, '?')) |q| db_part[0..q] else db_part;
-
-    var user: []const u8 = auth;
-    var pass: []const u8 = "";
-    if (std.mem.indexOfScalar(u8, auth, ':')) |colon| {
-        user = auth[0..colon];
-        pass = auth[colon + 1 ..];
-    }
-
-    var host: []const u8 = host_port;
-    var port: u16 = 3306;
-    if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |colon| {
-        host = host_port[0..colon];
-        port = std.fmt.parseInt(u16, host_port[colon + 1 ..], 10) catch return error.InvalidDsn;
-    }
+fn connectMysqlUri(allocator: std.mem.Allocator, dsn: []const u8) !MySQLDriver {
+    const uri = std.Uri.parse(dsn) catch return error.InvalidDsn;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+
+    const host_comp = uri.host orelse return error.InvalidDsn;
+    var host = try host_comp.toRawMaybeAlloc(a);
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        host = host[1 .. host.len - 1];
+    }
+    if (host.len == 0) return error.InvalidDsn;
+
+    const port: u16 = uri.port orelse 3306;
+    const user = if (uri.user) |u| try u.toRawMaybeAlloc(a) else "";
+    const pass = if (uri.password) |p| try p.toRawMaybeAlloc(a) else "";
+
+    const raw_path = try uri.path.toRawMaybeAlloc(a);
+    const db_name = if (std.mem.startsWith(u8, raw_path, "/")) raw_path[1..] else raw_path;
+    if (db_name.len == 0) return error.InvalidDsn;
+
     return MySQLDriver.connect(
         allocator,
         try a.dupeSentinel(u8, host, 0),

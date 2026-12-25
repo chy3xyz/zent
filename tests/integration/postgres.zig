@@ -5912,7 +5912,13 @@ test "PostgreSQL: binary wire protocol (resultFormat=1) round-trips all scalar, 
         \\  NULL::INT4,
         \\  '10:30:05.25+08'::TIMETZ,
         \\  'infinity'::DATE,
-        \\  '-infinity'::TIMESTAMPTZ
+        \\  '-infinity'::TIMESTAMPTZ,
+        \\  0.1::FLOAT4,
+        \\  '0001-01-01 BC'::DATE,
+        \\  '1 day 2 hours'::INTERVAL,
+        \\  '127.0.0.1'::INET,
+        \\  '10.0.0.0/8'::CIDR,
+        \\  1.5::NUMERIC(600, 550)
     , &.{});
     defer rows.deinit();
 
@@ -5936,6 +5942,12 @@ test "PostgreSQL: binary wire protocol (resultFormat=1) round-trips all scalar, 
     try testing.expectEqualStrings("10:30:05.25+08", row.getText(14).?);
     try testing.expectEqualStrings("infinity", row.getText(15).?);
     try testing.expectEqualStrings("-infinity", row.getText(16).?);
+    try testing.expectEqualStrings("0.1", row.getText(17).?);
+    try testing.expectEqualStrings("0001-01-01 BC", row.getText(18).?);
+    try testing.expectEqualStrings("1 day 02:00:00", row.getText(19).?);
+    try testing.expectEqualStrings("127.0.0.1", row.getText(20).?);
+    try testing.expectEqualStrings("10.0.0.0/8", row.getText(21).?);
+    try testing.expectApproxEqAbs(@as(f64, 1.5), row.getFloat(22).?, 1e-12);
     try testing.expect(rows.next() == null);
     try testing.expect(rows.nextError() == null);
 }
@@ -5969,9 +5981,9 @@ test "PostgreSQL: COPY FROM STDIN bulk ingestion and streaming CopyIn round-trip
     // Dotted column names are rejected before issuing COPY
     try testing.expectError(error.QueryFailed, drv.beginCopyIn("zent_pg_copy_test", &.{"zent_pg_copy_test.id"}));
 
-    // Streaming CopyIn for a third row (including an extreme-magnitude float)
+    // Streaming CopyIn for a third row via schema-qualified table name (including an extreme-magnitude float)
     {
-        var stream = try drv.beginCopyIn("zent_pg_copy_test", &cols);
+        var stream = try drv.beginCopyIn("public.zent_pg_copy_test", &cols);
         defer stream.deinit();
         try stream.writeRow(&.{ .{ .int = 3 }, .{ .bool = true }, .{ .float = 1e100 }, .{ .string = "streamed" }, .{ .bytes = "ok" } });
         try testing.expectEqual(@as(usize, 1), try stream.finish());

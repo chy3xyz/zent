@@ -285,12 +285,12 @@ pub fn getExistingColumns(allocator: std.mem.Allocator, driver_drv: sql_driver.D
     const sql_text = if (is_sqlite)
         try allocator.print("PRAGMA table_info(\"{s}\")", .{table_name})
     else if (is_postgres)
-        try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default, udt_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema()")
+        try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default, udt_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema() ORDER BY ordinal_position")
     else if (is_mysql)
         // `character_maximum_length` is trailing so older three-column stubs
         // still answer name/type/nullable at 0/1/2; a missing trailing column
         // reads as null (`char_max_length` stays unset) rather than an error.
-        try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default, character_maximum_length FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()")
+        try allocator.dupe(u8, "SELECT column_name, data_type, is_nullable, column_default, character_maximum_length FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE() ORDER BY ordinal_position")
     else
         return error.UnsupportedDialect;
     defer allocator.free(sql_text);

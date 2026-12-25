@@ -338,7 +338,12 @@ pub const MySQLDriver = struct {
             if (self.classifyFailure(errno)) |err| return err;
             return error.MySQLExecFailed;
         }
-        _ = c.mysql_set_character_set(self.conn, "utf8mb4");
+        if (c.mysql_set_character_set(self.conn, "utf8mb4") != 0) {
+            const errno = c.mysql_errno(self.conn);
+            logMySQLError(self, self.conn, "session reset charset");
+            if (self.classifyFailure(errno)) |err| return err;
+            return error.MySQLExecFailed;
+        }
         self.current_server_timeout_ms = null;
         self.session_dirty = false;
         self.in_tx = false;
@@ -482,21 +487,29 @@ pub const MySQLDriver = struct {
         try self.ensureAlive();
 
         if (desired == null) {
-            if (self.exec("SET SESSION max_execution_time = DEFAULT", &.{})) |_| {
+            const reset_mysql_sql = "SET SESSION max_execution_time = DEFAULT";
+            if (c.mysql_real_query(self.conn, reset_mysql_sql.ptr, @intCast(reset_mysql_sql.len)) == 0) {
+                if (c.mysql_store_result(self.conn)) |res| c.mysql_free_result(res);
                 self.current_server_timeout_ms = null;
                 return;
-            } else |err| {
-                if (err == error.ConnectionFailed) return error.ConnectionFailed;
-                // MariaDB doesn't know max_execution_time.
-                if (self.exec("SET SESSION max_statement_time = DEFAULT", &.{})) |_| {
-                    self.current_server_timeout_ms = null;
-                    return;
-                } else |err2| {
-                    if (err2 == error.ConnectionFailed) return error.ConnectionFailed;
-                    zent_log.warn("mysql: could not reset server-side statement timeout ({s}, {s})", .{ @errorName(err), @errorName(err2) });
-                    return;
-                }
             }
+            const errno1 = c.mysql_errno(self.conn);
+            if (self.classifyFailure(errno1)) |err| {
+                if (err == error.ConnectionFailed) return error.ConnectionFailed;
+            }
+            // MariaDB doesn't know max_execution_time.
+            const reset_mariadb_sql = "SET SESSION max_statement_time = DEFAULT";
+            if (c.mysql_real_query(self.conn, reset_mariadb_sql.ptr, @intCast(reset_mariadb_sql.len)) == 0) {
+                if (c.mysql_store_result(self.conn)) |res| c.mysql_free_result(res);
+                self.current_server_timeout_ms = null;
+                return;
+            }
+            const errno2 = c.mysql_errno(self.conn);
+            if (self.classifyFailure(errno2)) |err| {
+                return err;
+            }
+            zent_log.warn("mysql: could not reset server-side statement timeout (errno {d}, {d})", .{ errno1, errno2 });
+            return error.ExecFailed;
         }
 
         const ms = desired.?;
@@ -717,7 +730,13 @@ pub const MySQLDriver = struct {
             break :blk p.stmt;
         } else try prepareMySQLStmt(self, sql);
         defer {
-            if (owns_stmt) _ = c.mysql_stmt_close(stmt);
+            if (owns_stmt and !self.dead) _ = c.mysql_stmt_close(stmt);
+        }
+        errdefer {
+            if (!owns_stmt and !self.dead) {
+                _ = c.mysql_stmt_free_result(stmt);
+                _ = c.mysql_stmt_reset(stmt);
+            }
         }
 
         // Reset before rebinding (needed when stmt came from cache).
@@ -809,12 +828,14 @@ pub const MySQLDriver = struct {
         // connection's prepare cache never hit again. A caller-owned handle
         // (oversized SQL or no evictable slot) is closed.
         errdefer {
-            if (self.cache) |*cached| {
-                _ = c.mysql_stmt_free_result(stmt);
-                _ = c.mysql_stmt_reset(stmt);
-                cached.releaseTaken(cache_slot, stmt, {}, closeStmt);
-            } else {
-                _ = c.mysql_stmt_close(stmt);
+            if (!self.dead) {
+                if (self.cache) |*cached| {
+                    _ = c.mysql_stmt_free_result(stmt);
+                    _ = c.mysql_stmt_reset(stmt);
+                    cached.releaseTaken(cache_slot, stmt, {}, closeStmt);
+                } else {
+                    _ = c.mysql_stmt_close(stmt);
+                }
             }
         }
 
@@ -1119,7 +1140,7 @@ const MySQLTx = struct {
 
     fn commit(ptr: *anyopaque) driver.Error!void {
         const self: *MySQLTx = @ptrCast(@alignCast(ptr));
-        if (self.state != .active) return;
+        if (self.state != .active) return error.TxFailed;
         _ = self.driver.exec("COMMIT", &.{}) catch |err| return toDriverError(err);
         self.state = .committed;
         self.driver.in_tx = false;
@@ -1310,18 +1331,21 @@ pub const MySQLRows = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *MySQLRows = @ptrCast(@alignCast(ptr));
+        const driver_dead = self.driver_ref != null and self.driver_ref.?.dead;
         c.mysql_free_result(self.metadata);
-        _ = c.mysql_stmt_free_result(self.stmt);
+        if (!driver_dead) {
+            _ = c.mysql_stmt_free_result(self.stmt);
 
-        if (self.cache_slot) |slot| {
-            _ = c.mysql_stmt_reset(self.stmt);
-            self.cache.?.returnStmt(slot, self.stmt, {}, struct {
-                fn f(_: anytype, s: *c.MYSQL_STMT) void {
-                    _ = c.mysql_stmt_close(s);
-                }
-            }.f);
-        } else {
-            _ = c.mysql_stmt_close(self.stmt);
+            if (self.cache_slot) |slot| {
+                _ = c.mysql_stmt_reset(self.stmt);
+                self.cache.?.returnStmt(slot, self.stmt, {}, struct {
+                    fn f(_: anytype, s: *c.MYSQL_STMT) void {
+                        _ = c.mysql_stmt_close(s);
+                    }
+                }.f);
+            } else {
+                _ = c.mysql_stmt_close(self.stmt);
+            }
         }
 
         if (self.row_bind) |binds| {
@@ -1398,7 +1422,11 @@ pub const MySQLRows = struct {
     fn getBool(ptr: *anyopaque, index: usize) ?bool {
         const self: *MySQLRows = @ptrCast(@alignCast(ptr));
         const text = self.textOf(index) orelse return null;
-        return !std.mem.eql(u8, text, "0") and !std.ascii.eqlIgnoreCase(text, "false");
+        const field_type: MySQLFieldType = if (index < self.num_fields and self.fields != null)
+            self.fields[index].type
+        else
+            c.MYSQL_TYPE_VAR_STRING;
+        return parseBoolValue(field_type, text);
     }
 
     fn getInt(ptr: *anyopaque, index: usize) ?i64 {
@@ -1801,4 +1829,63 @@ test "MySQL: mysqlFieldColumnType distinguishes text vs blob via charsetnr and m
     try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(c.MYSQL_TYPE_DATETIME, 63));
     try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(MYSQL_TYPE_JSON_CODE, 45));
     try std.testing.expectEqual(driver.ColumnType.unknown, mysqlFieldColumnType(255, 63));
+}
+
+fn parseBoolValue(field_type: MySQLFieldType, text: []const u8) bool {
+    if (field_type == c.MYSQL_TYPE_BIT) {
+        for (text) |b| {
+            if (b != 0) return true;
+        }
+        return false;
+    }
+    if (text.len == 0 or
+        std.mem.eql(u8, text, "0") or
+        std.ascii.eqlIgnoreCase(text, "false") or
+        std.ascii.eqlIgnoreCase(text, "f"))
+    {
+        return false;
+    }
+    return true;
+}
+
+test "MySQL: parseBoolValue handles BIT(1), empty string, and false/f" {
+    // BIT columns carry raw binary bytes: b'0' = "\x00", b'1' = "\x01".
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_BIT, "\x00"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_BIT, "\x00\x00"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_BIT, ""));
+    try std.testing.expect(parseBoolValue(c.MYSQL_TYPE_BIT, "\x01"));
+    try std.testing.expect(parseBoolValue(c.MYSQL_TYPE_BIT, "\x00\x01"));
+    try std.testing.expect(parseBoolValue(c.MYSQL_TYPE_BIT, "\x80"));
+
+    // Non-BIT columns treat "", "0", "false", "f" (case-insensitive) as false.
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_TINY, "0"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_VAR_STRING, ""));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "0"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "false"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "FALSE"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "f"));
+    try std.testing.expect(!parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "F"));
+    try std.testing.expect(parseBoolValue(c.MYSQL_TYPE_TINY, "1"));
+    try std.testing.expect(parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "true"));
+    try std.testing.expect(parseBoolValue(c.MYSQL_TYPE_VAR_STRING, "t"));
+}
+
+test "MySQL: MySQLTx.commit after rollback or commit returns TxFailed" {
+    var drv: MySQLDriver = .{
+        .conn = undefined,
+        .allocator = std.testing.allocator,
+        .in_tx = false,
+    };
+    {
+        const tx = try std.testing.allocator.create(MySQLTx);
+        tx.* = .{ .driver = &drv, .state = .rolled_back };
+        defer MySQLTx.deinit(tx);
+        try std.testing.expectError(error.TxFailed, MySQLTx.commit(tx));
+    }
+    {
+        const tx = try std.testing.allocator.create(MySQLTx);
+        tx.* = .{ .driver = &drv, .state = .committed };
+        defer MySQLTx.deinit(tx);
+        try std.testing.expectError(error.TxFailed, MySQLTx.commit(tx));
+    }
 }

@@ -426,11 +426,10 @@ pub fn paginatedWithOptions(
         if (!isValidField(@TypeOf(accessor).entity_info, col)) {
             return error.InvalidSortColumn;
         }
-        const sql_col = graph_mod.columnName(@TypeOf(accessor).entity_info, col);
         if (opts.desc) {
-            _ = try q.OrderBy(&.{sql_builder.OrderDesc(sql_col)});
+            _ = try q.OrderBy(&.{sql_builder.OrderDesc(col)});
         } else {
-            _ = try q.OrderBy(&.{sql_builder.OrderAsc(sql_col)});
+            _ = try q.OrderBy(&.{sql_builder.OrderAsc(col)});
         }
     }
 
@@ -466,11 +465,10 @@ pub fn latest(
     if (!isValidField(@TypeOf(accessor).entity_info, sort_col)) {
         return error.InvalidSortColumn;
     }
-    const sql_col = graph_mod.columnName(@TypeOf(accessor).entity_info, sort_col);
     var q = accessor.Query();
     defer q.deinit();
     _ = try q.Where(predicates);
-    _ = try q.OrderBy(&.{sql_builder.OrderDesc(sql_col)});
+    _ = try q.OrderBy(&.{sql_builder.OrderDesc(sort_col)});
     return try q.First();
 }
 
@@ -873,9 +871,9 @@ pub fn cursorPage(
     }
 
     if (opts.desc) {
-        _ = try q.OrderBy(&.{sql_builder.OrderDesc(cursor_sql)});
+        _ = try q.OrderBy(&.{sql_builder.OrderDesc(opts.cursor_col)});
     } else {
-        _ = try q.OrderBy(&.{sql_builder.OrderAsc(cursor_sql)});
+        _ = try q.OrderBy(&.{sql_builder.OrderAsc(opts.cursor_col)});
     }
 
     _ = q.Limit(safe_limit + 1);
@@ -2729,4 +2727,71 @@ test "Pass 28 crud_helpers: parseSortOptions accepts string literals" {
     const opts = try parseSortOptions("created_at");
     try std.testing.expectEqualStrings("created_at", opts.sort_col.?);
     try std.testing.expect(!opts.desc);
+}
+
+test "crud_helpers: paginatedWithOptions, latest, and cursorPage do not double-map StorageKey chains" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    // StorageKey chain: Zig field `a` -> column `b`, Zig field `b` -> column `c`.
+    // Double-mapping `a -> b -> c` sorts by `b`'s column `c` instead of `a`'s column `b`.
+    const ChainRow = Schema("ChainRow", .{
+        .fields = &.{
+            field.Int("a").StorageKey("b"),
+            field.Int("b").StorageKey("c"),
+        },
+    });
+    const info = comptime fromSchema(ChainRow);
+    const infos = &[_]graph_mod.TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+
+    const client = client_mod.makeClient(infos, allocator, driver);
+    // Give `a` and `b` opposite orderings so sorting by `a` vs `b` is unmistakable:
+    // row 1: a=10, b=300
+    // row 2: a=20, b=200
+    // row 3: a=30, b=100
+    {
+        var r1 = try create(client.chain_row, .{ .a = 10, .b = 300 });
+        defer deinitEntity(infos, info, &r1, allocator);
+        var r2 = try create(client.chain_row, .{ .a = 20, .b = 200 });
+        defer deinitEntity(infos, info, &r2, allocator);
+        var r3 = try create(client.chain_row, .{ .a = 30, .b = 100 });
+        defer deinitEntity(infos, info, &r3, allocator);
+    }
+
+    // 1. `paginatedWithOptions` sorting by `"a"` ASC must yield a = [10, 20, 30].
+    {
+        var page = try paginatedWithOptions(client.chain_row, .{}, .{ .sort_col = "a", .desc = false }, 1, 10);
+        defer deinitRows(infos, info, &page.items, allocator);
+        try std.testing.expectEqual(@as(usize, 3), page.items.items.len);
+        try std.testing.expectEqual(@as(i64, 10), page.items.items[0].a);
+        try std.testing.expectEqual(@as(i64, 20), page.items.items[1].a);
+        try std.testing.expectEqual(@as(i64, 30), page.items.items[2].a);
+    }
+
+    // 2. `latest` sorting by `"a"` DESC must return a = 30 (not a = 10 which has b = 300).
+    {
+        var row = (try latest(client.chain_row, .{}, "a")) orelse return error.ExpectedRow;
+        defer deinitEntity(infos, info, &row, allocator);
+        try std.testing.expectEqual(@as(i64, 30), row.a);
+    }
+
+    // 3. `cursorPage` on `"a"` ASC with `after = 10` must filter column `b > 10` AND
+    //    order by column `b` ASC, yielding a = [20, 30] with next_cursor = 30.
+    {
+        var cp = try cursorPage(client.chain_row, .{}, .{ .cursor_col = "a", .after = @as(i64, 10), .desc = false }, 10);
+        defer deinitRows(infos, info, &cp.items, allocator);
+        try std.testing.expectEqual(@as(usize, 2), cp.items.items.len);
+        try std.testing.expectEqual(@as(i64, 20), cp.items.items[0].a);
+        try std.testing.expectEqual(@as(i64, 30), cp.items.items[1].a);
+        try std.testing.expectEqual(@as(?i64, 30), cp.next_cursor);
+    }
 }

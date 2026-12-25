@@ -221,8 +221,17 @@ pub const SQLiteDriver = struct {
     pub fn resetSession(self: *SQLiteDriver) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.dropTempObjectsLocked();
-        try self.detachExtraDatabasesLocked();
+        {
+            errdefer {
+                if (self.enforce_foreign_keys) {
+                    self.enforceForeignKeysLocked() catch |fk_err| {
+                        zent_log.warn("sqlite resetSession: failed to restore foreign_keys=ON ({s})", .{@errorName(fk_err)});
+                    };
+                }
+            }
+            try self.dropTempObjectsLocked();
+            try self.detachExtraDatabasesLocked();
+        }
         _ = c.sqlite3_busy_timeout(self.db, self.default_busy_timeout);
         if (self.enforce_foreign_keys) try self.enforceForeignKeysLocked();
         self.session_dirty = false;
@@ -301,6 +310,13 @@ pub const SQLiteDriver = struct {
             if (fk_rc != c.SQLITE_OK) {
                 logSqliteError(self.db, "disable foreign_keys for temp cleanup");
                 return error.SqliteExecFailed;
+            }
+        }
+        errdefer {
+            if (self.enforce_foreign_keys) {
+                self.enforceForeignKeysLocked() catch |fk_err| {
+                    zent_log.warn("sqlite dropTempObjectsLocked: failed to restore foreign_keys=ON ({s})", .{@errorName(fk_err)});
+                };
             }
         }
 
@@ -491,13 +507,15 @@ pub const SQLiteDriver = struct {
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc != c.SQLITE_DONE and step_rc != c.SQLITE_ROW) {
             logSqliteError(self.db, "exec");
-            if (step_rc == c.SQLITE_INTERRUPT) return error.SqliteInterrupt;
+            // Extended codes share the low byte; mask it off so
+            // `sqlite3_extended_result_codes(db, 1)` still matches the primary
+            // codes for INTERRUPT, BUSY/LOCKED, and CONSTRAINT.
+            const primary_rc = step_rc & 0xff;
+            if (primary_rc == c.SQLITE_INTERRUPT) return error.SqliteInterrupt;
             // SQLITE_BUSY/LOCKED surface only after sqlite3_busy_timeout gives
             // up, so map them to the retryable lock-timeout classification.
-            // Extended codes share the low byte; mask it off.
-            const primary_rc = step_rc & 0xff;
             if (primary_rc == c.SQLITE_BUSY or primary_rc == c.SQLITE_LOCKED) return error.LockTimeout;
-            if (step_rc == c.SQLITE_CONSTRAINT) return toDriverError(sqliteErrnoToDriver(self.db, error.ExecFailed));
+            if (primary_rc == c.SQLITE_CONSTRAINT) return toDriverError(sqliteErrnoToDriver(self.db, error.ExecFailed));
             return error.SqliteExecFailed;
         }
         // A statement that stopped on SQLITE_ROW has not finished emitting rows,
@@ -1118,7 +1136,7 @@ const SQLiteRows = struct {
     fn getBool(ptr: *anyopaque, index: usize) ?bool {
         const self: *SQLiteRows = @ptrCast(@alignCast(ptr));
         if (c.sqlite3_column_type(self.stmt, @intCast(index)) == c.SQLITE_NULL) return null;
-        return c.sqlite3_column_int(self.stmt, @intCast(index)) != 0;
+        return c.sqlite3_column_int64(self.stmt, @intCast(index)) != 0;
     }
 
     fn getInt(ptr: *anyopaque, index: usize) ?i64 {
@@ -2360,4 +2378,45 @@ test "SQLite: Row.columnType reports SQLite storage classes and .unknown out of 
     try std.testing.expectEqual(driver.ColumnType.blob, row.columnType(4));
     try std.testing.expectEqual(driver.ColumnType.unknown, row.columnType(5));
     try std.testing.expectEqual(driver.ColumnType.unknown, row.columnType(999));
+}
+
+test "SQLite: getBool reads 64-bit integer so 1 << 32 is not truncated to false" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    var rows = try drv.query("SELECT 0, 1, 4294967296, -4294967296, NULL", &.{});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+
+    try std.testing.expectEqual(@as(?bool, false), row.getBool(0));
+    try std.testing.expectEqual(@as(?bool, true), row.getBool(1));
+    try std.testing.expectEqual(@as(?bool, true), row.getBool(2));
+    try std.testing.expectEqual(@as(?bool, true), row.getBool(3));
+    try std.testing.expectEqual(@as(?bool, null), row.getBool(4));
+}
+
+test "SQLite: execInner maps extended result codes to UniqueViolation/NotNullViolation/ForeignKeyViolation" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = c.sqlite3_extended_result_codes(drv.db, 1);
+
+    _ = try drv.exec("CREATE TABLE ext_parent (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE)", &.{});
+    _ = try drv.exec("CREATE TABLE ext_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES ext_parent(id))", &.{});
+    _ = try drv.exec("INSERT INTO ext_parent (id, code) VALUES (1, 'a')", &.{});
+
+    try std.testing.expectError(
+        error.UniqueViolation,
+        drv.asDriver().exec("INSERT INTO ext_parent (id, code) VALUES (2, 'a')", &.{}),
+    );
+    try std.testing.expectError(
+        error.NotNullViolation,
+        drv.asDriver().exec("INSERT INTO ext_parent (id, code) VALUES (3, NULL)", &.{}),
+    );
+    try std.testing.expectError(
+        error.ForeignKeyViolation,
+        drv.asDriver().exec("INSERT INTO ext_child (id, pid) VALUES (1, 999)", &.{}),
+    );
 }

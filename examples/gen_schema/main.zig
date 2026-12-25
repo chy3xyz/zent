@@ -21,12 +21,15 @@ pub fn main(init: std.process.Init) !void {
     var stderr_file = std.Io.File.stderr().writer(init.io, &stderr_buffer);
     const stderr = &stderr_file.interface;
 
-    const code = cli.run(gpa, init.io, stdout, stderr, argv) catch |e| blk: {
+    var code = cli.run(gpa, init.io, stdout, stderr, argv) catch |e| blk: {
         stderr.print("gen_schema: fatal error: {s}\n", .{@errorName(e)}) catch {};
         break :blk cli.exit_error;
     };
 
-    stdout.flush() catch {};
+    stdout.flush() catch |e| {
+        stderr.print("gen_schema: failed to flush stdout: {s}\n", .{@errorName(e)}) catch {};
+        if (code == cli.exit_ok) code = cli.exit_error;
+    };
     stderr.flush() catch {};
     if (code != cli.exit_ok) std.process.exit(code);
 }

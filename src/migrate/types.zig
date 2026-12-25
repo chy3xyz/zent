@@ -519,7 +519,7 @@ pub fn normalizeSqlType(sql_type: []const u8, buf: []u8, dialect: Dialect) ![]u8
         "char"
     else if (std.mem.eql(u8, normalized, "int") or std.mem.eql(u8, normalized, "int4") or std.mem.eql(u8, normalized, "serial"))
         "integer"
-    else if (std.mem.eql(u8, normalized, "int2"))
+    else if (std.mem.eql(u8, normalized, "int2") or std.mem.eql(u8, normalized, "smallserial"))
         "smallint"
     else if (std.mem.eql(u8, normalized, "int8") or std.mem.eql(u8, normalized, "bigserial"))
         "bigint"
@@ -733,4 +733,11 @@ pub const NormalizedType = struct {
 pub fn pgUdtBaseName(udt_name: []const u8, is_array: bool) []const u8 {
     if (is_array and udt_name.len > 1 and udt_name[0] == '_') return udt_name[1..];
     return udt_name;
+}
+
+test "normalizeSqlType maps smallserial to smallint" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("smallint", try normalizeSqlType("smallserial", &buf, Dialect.postgres));
+    try std.testing.expectEqualStrings("smallint", try normalizeSqlType("SMALLSERIAL", &buf, Dialect.postgres));
+    try std.testing.expectEqualStrings("smallint", try normalizeSqlType("int2", &buf, Dialect.postgres));
 }

@@ -11,13 +11,14 @@
 //! plus `pub const AllSchemas = .{ ... };`.
 
 const std = @import("std");
+const zent_log = @import("../base/log.zig");
 const sql_driver = @import("../sql/driver.zig");
 const introspect = @import("introspect.zig");
 
 pub const Options = struct {
     /// Emit `.table_name = "<physical>"` even when it matches `toSnakeCase(entity)`.
     always_emit_table_name: bool = false,
-    /// Skip internal migration-history tables (e.g. `zent_migrations`).
+    /// Skip internal migration-history tables (e.g. `zent_schema_migrations`, `zent_migrations`).
     skip_internal_tables: bool = true,
 };
 
@@ -176,12 +177,23 @@ pub fn generateFromDriver(allocator: std.mem.Allocator, drv: sql_driver.Driver, 
             try tbl.columns.append(allocator, col);
         }
 
+        // On MySQL, `information_schema.columns.data_type` omits display widths
+        // and enum variants (`tinyint` vs `tinyint(1)`, `enum` vs `enum('a','b')`).
+        // Read `column_type` so `TINYINT(1)` -> `Bool` and `ENUM(...)` -> `Enum`.
+        try applyMysqlColumnTypes(allocator, drv, tname, &tbl);
+
         // `introspect.getExistingColumns` only populates `.pk` on SQLite; query
         // primary key columns explicitly on PostgreSQL and MySQL so custom PKs
         // emit `.pk = "..."` and PK mirror indexes aren't misclassified as `.Unique()`.
         try markExistingPrimaryKeys(allocator, drv, tname, &tbl);
 
-        var idxs = try introspect.getExistingIndexes(allocator, drv, tname);
+        var idxs = introspect.getExistingIndexes(allocator, drv, tname) catch |err| blk: {
+            if (err == error.IndexCatalogUnavailable) {
+                zent_log.warn("zent: skipping index introspection for table '{s}' ({s})", .{ tname, @errorName(err) });
+                break :blk std.array_list.Managed(introspect.ExistingIndex).init(allocator);
+            }
+            return err;
+        };
         defer introspect.freeExistingIndexes(allocator, &idxs);
         for (idxs.items) |ei| {
             if (!ei.columns_comparable or ei.columns.len == 0) continue;
@@ -210,7 +222,13 @@ pub fn generateFromDriver(allocator: std.mem.Allocator, drv: sql_driver.Driver, 
             try tbl.indexes.append(allocator, pi);
         }
 
-        var fks = try introspect.getExistingForeignKeys(allocator, drv, tname);
+        var fks = introspect.getExistingForeignKeys(allocator, drv, tname) catch |err| blk: {
+            if (err == error.ForeignKeyCatalogUnavailable) {
+                zent_log.warn("zent: skipping foreign-key introspection for table '{s}' ({s})", .{ tname, @errorName(err) });
+                break :blk std.array_list.Managed(introspect.ExistingForeignKey).init(allocator);
+            }
+            return err;
+        };
         defer introspect.freeExistingForeignKeys(allocator, &fks);
         for (fks.items) |efk| {
             if (efk.columns.len == 0) continue;
@@ -235,7 +253,8 @@ pub fn generateFromDriver(allocator: std.mem.Allocator, drv: sql_driver.Driver, 
 }
 
 fn isInternalTable(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "zent_migrations") or
+    return std.ascii.eqlIgnoreCase(name, "zent_schema_migrations") or
+        std.ascii.eqlIgnoreCase(name, "zent_migrations") or
         std.ascii.eqlIgnoreCase(name, "schema_migrations") or
         std.ascii.startsWithIgnoreCase(name, "sqlite_");
 }
@@ -288,6 +307,32 @@ fn pgArrayUdtToSqlTypeAlloc(allocator: std.mem.Allocator, udt_name: []const u8) 
     return allocator.print("{s}[]", .{mapped});
 }
 
+fn applyMysqlColumnTypes(
+    allocator: std.mem.Allocator,
+    drv: sql_driver.Driver,
+    table_name: []const u8,
+    tbl: *ParsedTable,
+) !void {
+    if (drv.dialect().kind() != .mysql) return;
+    var rows = try drv.query(
+        "SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?",
+        &.{.{ .string = table_name }},
+    );
+    defer rows.deinit();
+    while (rows.next()) |row| {
+        const col_name = row.getText(0) orelse continue;
+        const col_type = row.getText(1) orelse continue;
+        if (col_type.len == 0) continue;
+        if (findCol(tbl, col_name)) |c| {
+            const owned = try allocator.dupe(u8, col_type);
+            allocator.free(c.raw_type);
+            c.raw_type = owned;
+            try extractTypeMetadata(allocator, c.raw_type, c);
+        }
+    }
+    if (rows.nextError()) |err| return err;
+}
+
 fn markExistingPrimaryKeys(
     allocator: std.mem.Allocator,
     drv: sql_driver.Driver,
@@ -295,13 +340,20 @@ fn markExistingPrimaryKeys(
     tbl: *ParsedTable,
 ) !void {
     _ = allocator;
-    const query_sql = switch (drv.dialect().kind()) {
+    const kind = drv.dialect().kind();
+    const query_sql = switch (kind) {
         .sqlite, .unknown => return,
-        .postgres => "SELECT a.attname FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) WHERE i.indisprimary AND c.relname = $1 AND n.nspname = current_schema()",
+        .postgres => "SELECT a.attname FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey[0 : i.indnkeyatts - 1]) WHERE i.indisprimary AND c.relname = $1 AND n.nspname = current_schema()",
         .mysql => "SELECT column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'PRIMARY' ORDER BY seq_in_index",
     };
 
-    var rows = try drv.query(query_sql, &.{.{ .string = table_name }});
+    var rows = drv.query(query_sql, &.{.{ .string = table_name }}) catch |err| {
+        if (kind == .postgres and introspect.postgresStatementRefused(err)) {
+            zent_log.warn("zent: skipping PostgreSQL primary-key introspection for table '{s}' ({s})", .{ table_name, @errorName(err) });
+            return;
+        }
+        return err;
+    };
     defer rows.deinit();
     while (rows.next()) |row| {
         const col_name = row.getText(0) orelse continue;
@@ -352,14 +404,50 @@ const TokenKind = enum {
     eof,
 };
 
+const StringStyle = enum {
+    standard, // '...' — only '' is escaped quote
+    escape, // E'...' / e'...' — '' and \ escapes
+    dollar, // $$...$$ / $tag$...$tag$ — verbatim raw
+};
+
 const Token = struct {
     kind: TokenKind,
     text: []const u8,
+    string_style: StringStyle = .standard,
 };
+
+fn isAllDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
 
 const Lexer = struct {
     src: []const u8,
     pos: usize = 0,
+    paren_depth: usize = 0,
+
+    const State = struct {
+        pos: usize,
+        paren_depth: usize,
+    };
+
+    fn init(src: []const u8) Lexer {
+        // Strip leading UTF-8 BOM (`\xEF\xBB\xBF`) if present.
+        const trimmed = if (std.mem.startsWith(u8, src, "\xEF\xBB\xBF")) src[3..] else src;
+        return .{ .src = trimmed };
+    }
+
+    fn save(self: *const Lexer) State {
+        return .{ .pos = self.pos, .paren_depth = self.paren_depth };
+    }
+
+    fn restore(self: *Lexer, state: State) void {
+        self.pos = state.pos;
+        self.paren_depth = state.paren_depth;
+    }
 
     fn skipWsAndComments(self: *Lexer) void {
         while (self.pos < self.src.len) {
@@ -368,8 +456,15 @@ const Lexer = struct {
                 self.pos += 1;
                 continue;
             }
-            // `--` or `#` line comment
-            if ((ch == '-' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '-') or ch == '#') {
+            // `--` line comment
+            if (ch == '-' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '-') {
+                self.pos += 2;
+                while (self.pos < self.src.len and self.src[self.pos] != '\n') self.pos += 1;
+                continue;
+            }
+            // MySQL `#` line comment — never inside parentheses (`paren_depth > 0`)
+            // and never when followed by `>` (PostgreSQL `#>` / `#>>` / `<#>`).
+            if (ch == '#' and self.paren_depth == 0 and !(self.pos + 1 < self.src.len and self.src[self.pos + 1] == '>')) {
                 self.pos += 1;
                 while (self.pos < self.src.len and self.src[self.pos] != '\n') self.pos += 1;
                 continue;
@@ -405,17 +500,19 @@ const Lexer = struct {
         switch (ch) {
             '(' => {
                 self.pos += 1;
+                self.paren_depth += 1;
                 return .{ .kind = .lparen, .text = self.src[start..self.pos] };
             },
             ')' => {
                 self.pos += 1;
+                if (self.paren_depth > 0) self.paren_depth -= 1;
                 return .{ .kind = .rparen, .text = self.src[start..self.pos] };
             },
             '[' => {
-                // SQLite/MSSQL bracketed ident `[col]` vs PG array `[]` / `INTEGER[3]`
-                if (self.pos + 1 < self.src.len and (std.ascii.isAlphabetic(self.src[self.pos + 1]) or self.src[self.pos + 1] == '_')) {
-                    if (std.mem.indexOfScalarPos(u8, self.src, self.pos + 1, ']')) |end_idx| {
-                        const inner = self.src[self.pos + 1 .. end_idx];
+                // SQLite/MSSQL bracketed ident `[col]` / `[2025_events]` vs PG array `[]` / `INTEGER[3]`
+                if (std.mem.indexOfScalarPos(u8, self.src, self.pos + 1, ']')) |end_idx| {
+                    const inner = self.src[self.pos + 1 .. end_idx];
+                    if (inner.len > 0 and !isAllDigits(inner) and std.mem.indexOfAny(u8, inner, "\r\n[") == null) {
                         self.pos = end_idx + 1;
                         return .{ .kind = .quoted_ident, .text = inner };
                     }
@@ -458,6 +555,7 @@ const Lexer = struct {
                 return .{ .kind = .quoted_ident, .text = self.src[inner_start..self.pos] };
             },
             '\'' => {
+                // Standard SQL single-quoted string: only `''` escapes a quote.
                 self.pos += 1;
                 const inner_start = self.pos;
                 while (self.pos < self.src.len) {
@@ -468,15 +566,53 @@ const Lexer = struct {
                         }
                         const inner = self.src[inner_start..self.pos];
                         self.pos += 1;
-                        return .{ .kind = .string, .text = inner };
-                    }
-                    if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
-                        self.pos += 2;
-                        continue;
+                        return .{ .kind = .string, .text = inner, .string_style = .standard };
                     }
                     self.pos += 1;
                 }
-                return .{ .kind = .string, .text = self.src[inner_start..self.pos] };
+                return .{ .kind = .string, .text = self.src[inner_start..self.pos], .string_style = .standard };
+            },
+            '$' => {
+                // PostgreSQL dollar-quoted string: `$$...$$` or `$tag$...$tag$` (`[A-Za-z_0-9]*`).
+                var j = self.pos + 1;
+                while (j < self.src.len and (std.ascii.isAlphanumeric(self.src[j]) or self.src[j] == '_')) {
+                    j += 1;
+                }
+                if (j < self.src.len and self.src[j] == '$') {
+                    const tag = self.src[self.pos .. j + 1];
+                    const inner_start = j + 1;
+                    if (std.mem.indexOfPos(u8, self.src, inner_start, tag)) |close_pos| {
+                        const inner = self.src[inner_start..close_pos];
+                        self.pos = close_pos + tag.len;
+                        return .{ .kind = .string, .text = inner, .string_style = .dollar };
+                    }
+                    self.pos = self.src.len;
+                    return .{ .kind = .string, .text = self.src[inner_start..], .string_style = .dollar };
+                }
+            },
+            'E', 'e' => {
+                // PostgreSQL escape string `E'...'` / `e'...'` supporting `\'`, `\\`, etc.
+                if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '\'') {
+                    self.pos += 2;
+                    const inner_start = self.pos;
+                    while (self.pos < self.src.len) {
+                        if (self.src[self.pos] == '\'') {
+                            if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '\'') {
+                                self.pos += 2;
+                                continue;
+                            }
+                            const inner = self.src[inner_start..self.pos];
+                            self.pos += 1;
+                            return .{ .kind = .string, .text = inner, .string_style = .escape };
+                        }
+                        if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
+                            self.pos += 2;
+                            continue;
+                        }
+                        self.pos += 1;
+                    }
+                    return .{ .kind = .string, .text = self.src[inner_start..self.pos], .string_style = .escape };
+                }
             },
             else => {},
         }
@@ -485,6 +621,19 @@ const Lexer = struct {
             self.pos += 1;
             while (self.pos < self.src.len and (std.ascii.isDigit(self.src[self.pos]) or self.src[self.pos] == '.')) {
                 self.pos += 1;
+            }
+            // Optional scientific notation exponent `[eE][+-]?[0-9]+`
+            if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
+                var exp_pos = self.pos + 1;
+                if (exp_pos < self.src.len and (self.src[exp_pos] == '+' or self.src[exp_pos] == '-')) {
+                    exp_pos += 1;
+                }
+                if (exp_pos < self.src.len and std.ascii.isDigit(self.src[exp_pos])) {
+                    self.pos = exp_pos + 1;
+                    while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) {
+                        self.pos += 1;
+                    }
+                }
             }
             return .{ .kind = .number, .text = self.src[start..self.pos] };
         }
@@ -502,17 +651,17 @@ const Lexer = struct {
     }
 
     fn peek(self: *Lexer) Token {
-        const saved = self.pos;
+        const saved = self.save();
         const tok = self.next();
-        self.pos = saved;
+        self.restore(saved);
         return tok;
     }
 
     fn eatKeyword(self: *Lexer, kw: []const u8) bool {
-        const saved = self.pos;
+        const saved = self.save();
         const tok = self.next();
         if (tok.kind == .word and std.ascii.eqlIgnoreCase(tok.text, kw)) return true;
-        self.pos = saved;
+        self.restore(saved);
         return false;
     }
 
@@ -592,13 +741,14 @@ pub fn parseSqlDdl(allocator: std.mem.Allocator, sql_text: []const u8) !ParsedSc
 
     // Pass 1: CREATE TABLE
     {
-        var lex = Lexer{ .src = sql_text };
+        var lex = Lexer.init(sql_text);
         while (true) {
             const tok = lex.next();
             if (tok.kind == .eof) break;
             if (tok.kind == .semicolon) continue;
 
             if (tok.kind == .word and std.ascii.eqlIgnoreCase(tok.text, "CREATE")) {
+                if (lex.eatKeyword("OR")) _ = lex.eatKeyword("REPLACE");
                 _ = lex.eatKeyword("TEMP") or lex.eatKeyword("TEMPORARY") or lex.eatKeyword("UNLOGGED");
                 if (lex.eatKeyword("TABLE")) {
                     if (lex.eatKeyword("IF")) {
@@ -628,13 +778,14 @@ pub fn parseSqlDdl(allocator: std.mem.Allocator, sql_text: []const u8) !ParsedSc
 
     // Pass 2: CREATE [UNIQUE] INDEX and ALTER TABLE ... ADD (PRIMARY KEY / UNIQUE / FOREIGN KEY)
     {
-        var lex = Lexer{ .src = sql_text };
+        var lex = Lexer.init(sql_text);
         while (true) {
             const tok = lex.next();
             if (tok.kind == .eof) break;
             if (tok.kind == .semicolon) continue;
 
             if (tok.kind == .word and std.ascii.eqlIgnoreCase(tok.text, "CREATE")) {
+                if (lex.eatKeyword("OR")) _ = lex.eatKeyword("REPLACE");
                 _ = lex.eatKeyword("TEMP") or lex.eatKeyword("TEMPORARY") or lex.eatKeyword("UNLOGGED");
                 const is_unique_idx = lex.eatKeyword("UNIQUE");
 
@@ -644,39 +795,63 @@ pub fn parseSqlDdl(allocator: std.mem.Allocator, sql_text: []const u8) !ParsedSc
                         _ = lex.eatKeyword("NOT");
                         _ = lex.eatKeyword("EXISTS");
                     }
-                    const idx_name = lex.readQualifiedName() orelse {
-                        lex.skipToSemicolon();
-                        continue;
-                    };
+                    // PostgreSQL allows unnamed indexes: `CREATE [UNIQUE] INDEX ON tbl (...)`.
+                    var idx_name: ?[]const u8 = null;
                     if (!lex.eatKeyword("ON")) {
-                        lex.skipToSemicolon();
-                        continue;
+                        idx_name = lex.readQualifiedName() orelse {
+                            lex.skipToSemicolon();
+                            continue;
+                        };
+                        if (!lex.eatKeyword("ON")) {
+                            lex.skipToSemicolon();
+                            continue;
+                        }
                     }
+                    _ = lex.eatKeyword("ONLY");
                     const table_name = lex.readQualifiedName() orelse {
                         lex.skipToSemicolon();
                         continue;
                     };
                     // Optional `USING <method>`
-                    if (lex.eatKeyword("USING")) {
-                        _ = lex.next();
-                    }
+                    skipOptionalUsing(&lex);
                     if (lex.peek().kind != .lparen) {
                         lex.skipToSemicolon();
                         continue;
                     }
                     _ = lex.next(); // `(`
                     var idx = ParsedIndex{
-                        .name = try unescapeIdentAlloc(allocator, idx_name),
+                        .name = if (idx_name) |n| try unescapeIdentAlloc(allocator, n) else null,
                         .unique = is_unique_idx,
                     };
                     errdefer idx.deinit(allocator);
                     const plain_cols = try parseIdentList(allocator, &lex, &idx.columns);
-                    lex.skipToSemicolon();
+
+                    // Discard partial (`WHERE ...`) and covering (`INCLUDE (...)`) indexes:
+                    // neither maps cleanly onto unconditional `.Unique()` or `index.Fields`.
+                    var is_partial_or_covering = false;
+                    {
+                        var depth: usize = 0;
+                        while (true) {
+                            const tail_tok = lex.next();
+                            switch (tail_tok.kind) {
+                                .eof => break,
+                                .lparen => depth += 1,
+                                .rparen => if (depth > 0) {
+                                    depth -= 1;
+                                },
+                                .semicolon => if (depth == 0) break,
+                                .word => if (depth == 0 and (std.ascii.eqlIgnoreCase(tail_tok.text, "WHERE") or std.ascii.eqlIgnoreCase(tail_tok.text, "INCLUDE"))) {
+                                    is_partial_or_covering = true;
+                                },
+                                else => {},
+                            }
+                        }
+                    }
 
                     const unescaped_table = try unescapeIdentAlloc(allocator, table_name);
                     defer allocator.free(unescaped_table);
 
-                    if (plain_cols and idx.columns.items.len > 0) {
+                    if (plain_cols and !is_partial_or_covering and idx.columns.items.len > 0) {
                         if (schema.findTable(unescaped_table)) |tbl| {
                             if (idx.unique and idx.columns.items.len == 1) {
                                 if (findCol(tbl, idx.columns.items[0])) |c| {
@@ -721,6 +896,42 @@ pub fn parseSqlDdl(allocator: std.mem.Allocator, sql_text: []const u8) !ParsedSc
     return schema;
 }
 
+fn isKeyword(tok: Token, kw: []const u8) bool {
+    return tok.kind == .word and std.ascii.eqlIgnoreCase(tok.text, kw);
+}
+
+fn skipOptionalUsing(lex: *Lexer) void {
+    if (lex.eatKeyword("USING")) {
+        const p = lex.peek();
+        if (p.kind == .word or p.kind == .quoted_ident) _ = lex.next();
+    }
+}
+
+fn startsBinaryOp(lex: *Lexer) bool {
+    const p = lex.peek();
+    if (p.kind == .other) {
+        if (std.mem.eql(u8, p.text, "+") or
+            std.mem.eql(u8, p.text, "-") or
+            std.mem.eql(u8, p.text, "*") or
+            std.mem.eql(u8, p.text, "/"))
+        {
+            return true;
+        }
+        if (std.mem.eql(u8, p.text, "|")) {
+            const saved = lex.save();
+            defer lex.restore(saved);
+            _ = lex.next();
+            const p2 = lex.next();
+            return p2.kind == .other and std.mem.eql(u8, p2.text, "|");
+        }
+    }
+    // `1+2` / `1-2` lexes the second operand as a signed `.number` token.
+    if (p.kind == .number and p.text.len > 0 and (p.text[0] == '+' or p.text[0] == '-')) {
+        return true;
+    }
+    return false;
+}
+
 fn parseAlterTableActions(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable) !void {
     while (true) {
         const p = lex.peek();
@@ -737,10 +948,13 @@ fn parseAlterTableActions(allocator: std.mem.Allocator, lex: *Lexer, tbl: *Parse
         if (lex.eatKeyword("ADD")) {
             var cname: ?[]const u8 = null;
             if (lex.eatKeyword("CONSTRAINT")) {
-                const nt = lex.next();
-                if (nt.kind == .word or nt.kind == .quoted_ident) cname = nt.text;
+                const nt = lex.peek();
+                if ((nt.kind == .word and !isPostConstraintKeyword(nt.text)) or nt.kind == .quoted_ident) {
+                    cname = lex.next().text;
+                }
             }
             if (lex.eatKeyword("PRIMARY") and lex.eatKeyword("KEY")) {
+                skipOptionalUsing(lex);
                 if (lex.peek().kind == .lparen) {
                     _ = lex.next();
                     var cols: std.ArrayListUnmanaged([]u8) = .empty;
@@ -760,9 +974,16 @@ fn parseAlterTableActions(allocator: std.mem.Allocator, lex: *Lexer, tbl: *Parse
                 }
             } else if (lex.eatKeyword("UNIQUE")) {
                 _ = lex.eatKeyword("INDEX") or lex.eatKeyword("KEY");
-                if (lex.peek().kind == .word or lex.peek().kind == .quoted_ident) {
+                if (lex.eatKeyword("NULLS")) {
+                    _ = lex.eatKeyword("NOT");
+                    _ = lex.eatKeyword("DISTINCT");
+                }
+                skipOptionalUsing(lex);
+                const next_p = lex.peek();
+                if ((next_p.kind == .word and !isKeyword(next_p, "USING")) or next_p.kind == .quoted_ident) {
                     cname = lex.next().text;
                 }
+                skipOptionalUsing(lex);
                 if (lex.peek().kind == .lparen) {
                     _ = lex.next();
                     var idx = ParsedIndex{
@@ -808,10 +1029,11 @@ fn findCol(tbl: *ParsedTable, name: []const u8) ?*ParsedColumn {
     return null;
 }
 
-/// Parse a parenthesized column list `(a, b DESC, c(10))`.
-/// Returns `true` when every entry is a plain column identifier; returns
-/// `false` if any entry is a functional or parenthesized expression such as
-/// `(lower(email))` or `((a + b))`.
+/// Parse a parenthesized column list `(a, b DESC)`.
+/// Returns `true` when every entry is a plain full-column identifier; returns
+/// `false` if any entry is a functional expression (`lower(email)`), a MySQL
+/// prefix length (`email(10)`), a parenthesized expression (`((a + b))`), or
+/// contains a binary operator (`a + b`, `a || b`).
 fn parseIdentList(allocator: std.mem.Allocator, lex: *Lexer, out: *std.ArrayListUnmanaged([]u8)) !bool {
     var all_plain = true;
     while (true) {
@@ -819,46 +1041,57 @@ fn parseIdentList(allocator: std.mem.Allocator, lex: *Lexer, out: *std.ArrayList
         if (tok.kind == .eof or tok.kind == .rparen) return all_plain;
         if (tok.kind == .comma) continue;
         if (tok.kind == .word or tok.kind == .quoted_ident) {
-            // Detect function call expression like `lower(email)` vs MySQL prefix `email(20)`.
-            if (tok.kind == .word and lex.peek().kind == .lparen) {
-                const saved = lex.pos;
-                _ = lex.next(); // `(`
-                const inner = lex.next();
-                lex.pos = saved;
-                if (inner.kind != .number) {
-                    all_plain = false;
-                    // Skip the rest of this expression until `,` or `)` at depth 0
-                    while (true) {
-                        const p = lex.peek();
-                        if (p.kind == .eof or p.kind == .comma or p.kind == .rparen) break;
-                        const skipped = lex.next();
-                        if (skipped.kind == .lparen) lex.skipBalancedParens();
-                    }
-                    continue;
+            // Reject both function calls (`lower(email)`) and MySQL prefix
+            // lengths (`email(10)`), plus binary operator expressions (`a + b`).
+            if (lex.peek().kind == .lparen or startsBinaryOp(lex)) {
+                all_plain = false;
+                while (true) {
+                    const p = lex.peek();
+                    if (p.kind == .eof or p.kind == .comma or p.kind == .rparen) break;
+                    const skipped = lex.next();
+                    if (skipped.kind == .lparen) lex.skipBalancedParens();
                 }
+                continue;
             }
             const copy = try unescapeIdentAlloc(allocator, tok.text);
             {
                 errdefer allocator.free(copy);
                 try out.append(allocator, copy);
             }
-            // Skip trailing direction/opclass/prefix length until `,` or `)`
+            // Skip trailing direction/opclass (`ASC`, `DESC`, `NULLS LAST`, …) until `,` or `)`
             while (true) {
                 const p = lex.peek();
                 if (p.kind == .eof or p.kind == .comma or p.kind == .rparen) break;
+                if (startsBinaryOp(lex)) all_plain = false;
                 const skipped = lex.next();
                 if (skipped.kind == .lparen) lex.skipBalancedParens();
             }
         } else if (tok.kind == .lparen) {
             all_plain = false;
             lex.skipBalancedParens();
+            while (true) {
+                const p = lex.peek();
+                if (p.kind == .eof or p.kind == .comma or p.kind == .rparen) break;
+                const skipped = lex.next();
+                if (skipped.kind == .lparen) lex.skipBalancedParens();
+            }
         } else {
             all_plain = false;
+            while (true) {
+                const p = lex.peek();
+                if (p.kind == .eof or p.kind == .comma or p.kind == .rparen) break;
+                const skipped = lex.next();
+                if (skipped.kind == .lparen) lex.skipBalancedParens();
+            }
         }
     }
 }
 
 fn parseForeignKeyTail(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable) !void {
+    // Optional constraint/index name (`FOREIGN KEY fk_user (user_id) REFERENCES ...`)
+    if (lex.peek().kind == .word or lex.peek().kind == .quoted_ident) {
+        _ = lex.next();
+    }
     if (lex.peek().kind != .lparen) return;
     _ = lex.next(); // `(`
     var fk_cols: std.ArrayListUnmanaged([]u8) = .empty;
@@ -924,8 +1157,8 @@ fn parseTableBody(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable) 
 }
 
 fn looksLikeTableConstraint(lex: *Lexer) bool {
-    const saved = lex.pos;
-    defer lex.pos = saved;
+    const saved = lex.save();
+    defer lex.restore(saved);
 
     const first = lex.next();
     if (first.kind != .word) return false;
@@ -945,11 +1178,24 @@ fn looksLikeTableConstraint(lex: *Lexer) bool {
     if (std.ascii.eqlIgnoreCase(first.text, "CHECK")) {
         return lex.next().kind == .lparen;
     }
+    if (std.ascii.eqlIgnoreCase(first.text, "EXCLUDE")) {
+        const next_t = lex.next();
+        if (next_t.kind == .lparen) return true;
+        return next_t.kind == .word and std.ascii.eqlIgnoreCase(next_t.text, "USING");
+    }
+    if (std.ascii.eqlIgnoreCase(first.text, "LIKE")) {
+        const next_t = lex.next();
+        return next_t.kind == .word or next_t.kind == .quoted_ident;
+    }
     if (std.ascii.eqlIgnoreCase(first.text, "UNIQUE")) {
         const next_t = lex.next();
         if (next_t.kind == .lparen) return true;
-        if (next_t.kind == .word and (std.ascii.eqlIgnoreCase(next_t.text, "INDEX") or std.ascii.eqlIgnoreCase(next_t.text, "KEY"))) {
+        if (next_t.kind == .word and (std.ascii.eqlIgnoreCase(next_t.text, "INDEX") or std.ascii.eqlIgnoreCase(next_t.text, "KEY") or std.ascii.eqlIgnoreCase(next_t.text, "USING"))) {
             return true;
+        }
+        if (next_t.kind == .word and std.ascii.eqlIgnoreCase(next_t.text, "NULLS")) {
+            _ = lex.eatKeyword("NOT");
+            return lex.eatKeyword("DISTINCT");
         }
         if (next_t.kind == .word or next_t.kind == .quoted_ident) {
             return followsIndexTarget(lex);
@@ -960,6 +1206,7 @@ fn looksLikeTableConstraint(lex: *Lexer) bool {
         _ = lex.eatKeyword("INDEX") or lex.eatKeyword("KEY");
         const next_t = lex.next();
         if (next_t.kind == .lparen) return true;
+        if (next_t.kind == .word and std.ascii.eqlIgnoreCase(next_t.text, "USING")) return true;
         if (next_t.kind == .word or next_t.kind == .quoted_ident) {
             return followsIndexTarget(lex);
         }
@@ -968,6 +1215,7 @@ fn looksLikeTableConstraint(lex: *Lexer) bool {
     if (std.ascii.eqlIgnoreCase(first.text, "INDEX") or std.ascii.eqlIgnoreCase(first.text, "KEY")) {
         const next_t = lex.next();
         if (next_t.kind == .lparen) return true;
+        if (next_t.kind == .word and std.ascii.eqlIgnoreCase(next_t.text, "USING")) return true;
         if (next_t.kind == .word or next_t.kind == .quoted_ident) {
             return followsIndexTarget(lex);
         }
@@ -984,14 +1232,14 @@ fn isPostConstraintKeyword(w: []const u8) bool {
         std.ascii.eqlIgnoreCase(w, "EXCLUDE");
 }
 
-/// True when the tokens after an index name look like `(<col>, ...)` or
-/// `USING <method> (...)`, and NOT a column type like `VARCHAR(64)`.
+/// True when the tokens after an index name look like `(<col>, ...)`,
+/// `((expr))`, or `USING <method> (...)`, and NOT a column type like `VARCHAR(64)`.
 fn followsIndexTarget(lex: *Lexer) bool {
     const after = lex.next();
     if (after.kind == .word and std.ascii.eqlIgnoreCase(after.text, "USING")) return true;
     if (after.kind != .lparen) return false;
     const inner = lex.next();
-    return inner.kind == .word or inner.kind == .quoted_ident;
+    return inner.kind == .word or inner.kind == .quoted_ident or inner.kind == .lparen;
 }
 
 fn skipToCommaOrClose(lex: *Lexer) void {
@@ -1008,11 +1256,14 @@ fn skipToCommaOrClose(lex: *Lexer) void {
 fn parseTableConstraint(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable) !void {
     var cname: ?[]const u8 = null;
     if (lex.eatKeyword("CONSTRAINT")) {
-        const nt = lex.next();
-        if (nt.kind == .word or nt.kind == .quoted_ident) cname = nt.text;
+        const nt = lex.peek();
+        if ((nt.kind == .word and !isPostConstraintKeyword(nt.text)) or nt.kind == .quoted_ident) {
+            cname = lex.next().text;
+        }
     }
 
     if (lex.eatKeyword("PRIMARY") and lex.eatKeyword("KEY")) {
+        skipOptionalUsing(lex);
         if (lex.peek().kind == .lparen) {
             _ = lex.next();
             var cols: std.ArrayListUnmanaged([]u8) = .empty;
@@ -1035,9 +1286,16 @@ fn parseTableConstraint(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedT
 
     if (lex.eatKeyword("UNIQUE")) {
         _ = lex.eatKeyword("INDEX") or lex.eatKeyword("KEY");
-        if (lex.peek().kind == .word or lex.peek().kind == .quoted_ident) {
+        if (lex.eatKeyword("NULLS")) {
+            _ = lex.eatKeyword("NOT");
+            _ = lex.eatKeyword("DISTINCT");
+        }
+        skipOptionalUsing(lex);
+        const next_p = lex.peek();
+        if ((next_p.kind == .word and !isKeyword(next_p, "USING")) or next_p.kind == .quoted_ident) {
             cname = lex.next().text;
         }
+        skipOptionalUsing(lex);
         if (lex.peek().kind == .lparen) {
             _ = lex.next();
             var idx = ParsedIndex{
@@ -1048,7 +1306,7 @@ fn parseTableConstraint(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedT
             const plain = try parseIdentList(allocator, lex, &idx.columns);
             if (plain and idx.columns.items.len == 1) {
                 if (findCol(tbl, idx.columns.items[0])) |c| {
-                    c.unique = true;
+                    if (!c.primary_key) c.unique = true;
                     idx.deinit(allocator);
                     return;
                 }
@@ -1068,9 +1326,12 @@ fn parseTableConstraint(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedT
     }
 
     if (lex.eatKeyword("INDEX") or lex.eatKeyword("KEY")) {
-        if (lex.peek().kind == .word or lex.peek().kind == .quoted_ident) {
+        skipOptionalUsing(lex);
+        const next_p = lex.peek();
+        if ((next_p.kind == .word and !isKeyword(next_p, "USING")) or next_p.kind == .quoted_ident) {
             cname = lex.next().text;
         }
+        skipOptionalUsing(lex);
         if (lex.peek().kind == .lparen) {
             _ = lex.next();
             var idx = ParsedIndex{
@@ -1103,7 +1364,10 @@ fn isColumnConstraintWord(w: []const u8) bool {
         std.ascii.eqlIgnoreCase(w, "GENERATED") or
         std.ascii.eqlIgnoreCase(w, "COLLATE") or
         std.ascii.eqlIgnoreCase(w, "COMMENT") or
-        std.ascii.eqlIgnoreCase(w, "ON");
+        std.ascii.eqlIgnoreCase(w, "ON") or
+        std.ascii.eqlIgnoreCase(w, "AS") or
+        std.ascii.eqlIgnoreCase(w, "CHARACTER") or
+        std.ascii.eqlIgnoreCase(w, "CHARSET");
 }
 
 fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, col_name: []const u8) !void {
@@ -1120,7 +1384,11 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
     while (true) {
         const p = lex.peek();
         if (p.kind == .eof or p.kind == .comma or p.kind == .rparen) break;
-        if (p.kind == .word and isColumnConstraintWord(p.text)) break;
+        if (p.kind == .word and isColumnConstraintWord(p.text)) {
+            // `CHARACTER VARYING(n)` / `CHARACTER(n)` starts a column type,
+            // whereas `<type> CHARACTER SET utf8mb4` starts a column constraint.
+            if (!(type_buf.items.len == 0 and std.ascii.eqlIgnoreCase(p.text, "CHARACTER"))) break;
+        }
 
         const tok = lex.next();
         if (tok.kind == .lparen) {
@@ -1141,7 +1409,7 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
                     try type_buf.appendSlice(allocator, ", ");
                 } else if (inner.kind == .string) {
                     if (is_enum and depth == 1) {
-                        const ev = try unescapeSqlStringAlloc(allocator, inner.text);
+                        const ev = try decodeSqlStringTokenAlloc(allocator, inner);
                         {
                             errdefer allocator.free(ev);
                             try enum_vals.append(allocator, ev);
@@ -1218,6 +1486,29 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
             col.default = try parseColumnDefaultFromLexer(allocator, lex);
             continue;
         }
+        if (lex.eatKeyword("ON")) {
+            if (lex.eatKeyword("DELETE") or lex.eatKeyword("UPDATE")) {
+                if (lex.eatKeyword("NO")) {
+                    _ = lex.eatKeyword("ACTION");
+                } else if (lex.eatKeyword("SET")) {
+                    _ = lex.eatKeyword("NULL") or lex.eatKeyword("DEFAULT");
+                } else if (lex.eatKeyword("RESTRICT") or lex.eatKeyword("CASCADE")) {
+                    // consumed
+                } else {
+                    const next_p = lex.peek();
+                    if (next_p.kind != .eof and next_p.kind != .comma and next_p.kind != .rparen) {
+                        const action = lex.next();
+                        if (action.kind == .lparen) {
+                            lex.skipBalancedParens();
+                        } else if (lex.peek().kind == .lparen) {
+                            _ = lex.next();
+                            lex.skipBalancedParens();
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if (lex.eatKeyword("REFERENCES")) {
             const ref_table = lex.readQualifiedName() orelse continue;
             var ref_col: []const u8 = "id";
@@ -1244,16 +1535,40 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
             });
             continue;
         }
-        if (lex.eatKeyword("CHECK") or lex.eatKeyword("GENERATED")) {
-            const next_t = lex.next();
-            if (next_t.kind == .lparen) lex.skipBalancedParens();
+        if (lex.eatKeyword("CHECK")) {
+            if (lex.peek().kind == .lparen) {
+                _ = lex.next();
+                lex.skipBalancedParens();
+            }
+            continue;
+        }
+        if (lex.eatKeyword("GENERATED")) {
+            if (lex.eatKeyword("BY")) {
+                _ = lex.eatKeyword("DEFAULT");
+            } else {
+                _ = lex.eatKeyword("ALWAYS");
+            }
+            if (lex.eatKeyword("AS")) {
+                if (lex.peek().kind == .lparen) {
+                    _ = lex.next();
+                    lex.skipBalancedParens();
+                } else if (lex.eatKeyword("IDENTITY")) {
+                    if (lex.peek().kind == .lparen) {
+                        _ = lex.next();
+                        lex.skipBalancedParens();
+                    }
+                }
+            }
             continue;
         }
         if (lex.eatKeyword("CONSTRAINT") or lex.eatKeyword("COLLATE") or lex.eatKeyword("COMMENT")) {
-            _ = lex.next();
+            const np = lex.peek();
+            if (np.kind != .eof and np.kind != .comma and np.kind != .rparen) {
+                _ = lex.next();
+            }
             continue;
         }
-        // Skip anything else (e.g. `ON DELETE CASCADE`, `ON UPDATE CURRENT_TIMESTAMP`)
+        // Skip any other column modifier tokens (e.g. `CHARACTER SET utf8mb4`, `AS (...) STORED`)
         const skipped = lex.next();
         if (skipped.kind == .lparen) lex.skipBalancedParens();
     }
@@ -1275,7 +1590,15 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
     try tbl.columns.append(allocator, col);
 }
 
-fn unescapeSqlStringAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+fn decodeSqlStringTokenAlloc(allocator: std.mem.Allocator, tok: Token) ![]u8 {
+    return switch (tok.string_style) {
+        .standard => unescapeSqlStringAlloc(allocator, tok.text, false),
+        .escape => unescapeSqlStringAlloc(allocator, tok.text, true),
+        .dollar => allocator.dupe(u8, tok.text),
+    };
+}
+
+fn unescapeSqlStringAlloc(allocator: std.mem.Allocator, raw: []const u8, allow_backslash: bool) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, raw.len);
@@ -1284,7 +1607,7 @@ fn unescapeSqlStringAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
         if (raw[i] == '\'' and i + 1 < raw.len and raw[i + 1] == '\'') {
             out.appendAssumeCapacity('\'');
             i += 2;
-        } else if (raw[i] == '\\' and i + 1 < raw.len) {
+        } else if (allow_backslash and raw[i] == '\\' and i + 1 < raw.len) {
             const next_ch = raw[i + 1];
             const decoded: u8 = switch (next_ch) {
                 '\'' => '\'',
@@ -1304,24 +1627,70 @@ fn unescapeSqlStringAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn skipDefaultExprTail(lex: *Lexer) void {
+    while (true) {
+        const p = lex.peek();
+        if (p.kind == .eof or p.kind == .comma or p.kind == .rparen or p.kind == .semicolon) break;
+        if (p.kind == .word and isColumnConstraintWord(p.text)) break;
+        const skipped = lex.next();
+        if (skipped.kind == .lparen) lex.skipBalancedParens();
+    }
+}
+
+fn skipOptionalPgTypeCast(lex: *Lexer) void {
+    while (lex.peek().kind == .other and std.mem.eql(u8, lex.peek().text, ":")) {
+        const saved = lex.save();
+        _ = lex.next();
+        if (lex.peek().kind == .other and std.mem.eql(u8, lex.peek().text, ":")) {
+            _ = lex.next();
+            const cast_t = lex.next();
+            if (cast_t.kind == .lparen) lex.skipBalancedParens();
+        } else {
+            lex.restore(saved);
+            break;
+        }
+    }
+}
+
 fn parseColumnDefaultFromLexer(allocator: std.mem.Allocator, lex: *Lexer) !DefaultVal {
+    const p0 = lex.peek();
+    if (p0.kind == .eof or p0.kind == .comma or p0.kind == .rparen or p0.kind == .semicolon) {
+        return .none;
+    }
+
     const tok = lex.next();
     switch (tok.kind) {
         .string => {
-            // Skip optional PG type cast (`'{}'::jsonb`)
-            while (lex.peek().kind == .other and std.mem.eql(u8, lex.peek().text, ":")) {
-                _ = lex.next();
-                if (lex.peek().kind == .other and std.mem.eql(u8, lex.peek().text, ":")) _ = lex.next();
-                _ = lex.next();
+            skipOptionalPgTypeCast(lex);
+            if (startsBinaryOp(lex)) {
+                skipDefaultExprTail(lex);
+                return .{ .expr = try allocator.dupe(u8, tok.text) };
             }
-            return .{ .string = try unescapeSqlStringAlloc(allocator, tok.text) };
+            return .{ .string = try decodeSqlStringTokenAlloc(allocator, tok) };
         },
         .number => {
+            skipOptionalPgTypeCast(lex);
+            if (startsBinaryOp(lex)) {
+                skipDefaultExprTail(lex);
+                return .{ .expr = try allocator.dupe(u8, tok.text) };
+            }
             return .{ .number = try allocator.dupe(u8, tok.text) };
         },
         .word => {
-            if (std.ascii.eqlIgnoreCase(tok.text, "TRUE")) return .{ .bool = true };
-            if (std.ascii.eqlIgnoreCase(tok.text, "FALSE")) return .{ .bool = false };
+            if (std.ascii.eqlIgnoreCase(tok.text, "TRUE")) {
+                if (startsBinaryOp(lex)) {
+                    skipDefaultExprTail(lex);
+                    return .{ .expr = try allocator.dupe(u8, tok.text) };
+                }
+                return .{ .bool = true };
+            }
+            if (std.ascii.eqlIgnoreCase(tok.text, "FALSE")) {
+                if (startsBinaryOp(lex)) {
+                    skipDefaultExprTail(lex);
+                    return .{ .expr = try allocator.dupe(u8, tok.text) };
+                }
+                return .{ .bool = false };
+            }
             if (std.ascii.eqlIgnoreCase(tok.text, "NULL")) return .none;
             // Function call expression like `NOW()`, `CURRENT_TIMESTAMP`, `gen_random_uuid()`
             var expr_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -1332,10 +1701,12 @@ fn parseColumnDefaultFromLexer(allocator: std.mem.Allocator, lex: *Lexer) !Defau
                 try expr_buf.appendSlice(allocator, "(...)");
                 lex.skipBalancedParens();
             }
+            if (startsBinaryOp(lex)) skipDefaultExprTail(lex);
             return .{ .expr = try allocator.dupe(u8, expr_buf.items) };
         },
         .lparen => {
             lex.skipBalancedParens();
+            if (startsBinaryOp(lex)) skipDefaultExprTail(lex);
             return .{ .expr = try allocator.dupe(u8, "(...)") };
         },
         else => return .none,
@@ -1364,15 +1735,41 @@ fn extractTypeMetadata(allocator: std.mem.Allocator, raw_type: []const u8, col: 
             if (dims > 0) col.vector_dims = dims;
         } else |_| {}
     } else if (std.ascii.eqlIgnoreCase(base, "ENUM") and col.enum_values.items.len == 0) {
-        // Live MySQL introspection reports `enum('a','b')` in data_type
-        var it = std.mem.splitScalar(u8, inside, ',');
-        while (it.next()) |part| {
-            const p = std.mem.trim(u8, part, " '\"");
-            if (p.len == 0) continue;
-            const copy = try allocator.dupe(u8, p);
-            {
-                errdefer allocator.free(copy);
-                try col.enum_values.append(allocator, copy);
+        // Parse comma-separated SQL single-quoted literals (e.g. `'a,b', 'it''s'`).
+        var i: usize = 0;
+        while (i < inside.len) {
+            while (i < inside.len and (std.ascii.isWhitespace(inside[i]) or inside[i] == ',')) i += 1;
+            if (i >= inside.len) break;
+            if (inside[i] == '\'') {
+                i += 1;
+                const lit_start = i;
+                while (i < inside.len) {
+                    if (inside[i] == '\'') {
+                        if (i + 1 < inside.len and inside[i + 1] == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                const raw_val = inside[lit_start..i];
+                if (i < inside.len and inside[i] == '\'') i += 1;
+                const decoded = try unescapeSqlStringAlloc(allocator, raw_val, false);
+                {
+                    errdefer allocator.free(decoded);
+                    try col.enum_values.append(allocator, decoded);
+                }
+            } else {
+                const tok_start = i;
+                while (i < inside.len and inside[i] != ',') i += 1;
+                const p = std.mem.trim(u8, inside[tok_start..i], " \"");
+                if (p.len == 0) continue;
+                const copy = try allocator.dupe(u8, p);
+                {
+                    errdefer allocator.free(copy);
+                    try col.enum_values.append(allocator, copy);
+                }
             }
         }
     }
@@ -1398,23 +1795,47 @@ const MappedField = enum {
     other_,
 };
 
-fn classifySqlType(col: *const ParsedColumn) MappedField {
-    if (col.enum_values.items.len > 0) return .enum_;
-    if (col.vector_dims != null) return .vector_;
+fn endsWithWordIgnoreCase(s: []const u8, word: []const u8) bool {
+    if (s.len <= word.len) return false;
+    if (!std.ascii.endsWithIgnoreCase(s, word)) return false;
+    return std.ascii.isWhitespace(s[s.len - word.len - 1]);
+}
 
+fn stripSqlTypeModifiers(s: []const u8) []const u8 {
+    var cur = std.mem.trim(u8, s, " ");
+    while (true) {
+        if (endsWithWordIgnoreCase(cur, "UNSIGNED")) {
+            cur = std.mem.trimEnd(u8, cur[0 .. cur.len - "UNSIGNED".len], " ");
+        } else if (endsWithWordIgnoreCase(cur, "SIGNED")) {
+            cur = std.mem.trimEnd(u8, cur[0 .. cur.len - "SIGNED".len], " ");
+        } else if (endsWithWordIgnoreCase(cur, "ZEROFILL")) {
+            cur = std.mem.trimEnd(u8, cur[0 .. cur.len - "ZEROFILL".len], " ");
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+fn classifySqlType(col: *const ParsedColumn) MappedField {
     const raw = std.mem.trim(u8, col.raw_type, " ");
-    // PostgreSQL array types (`integer[]`, `integer[3]`, `text[]`, `ARRAY`)
+    // PostgreSQL array types (`integer[]`, `integer[3]`, `text[]`, `VECTOR(1536)[]`, `ARRAY`)
+    // Must be checked BEFORE `col.vector_dims != null` so `VECTOR(1536)[]` -> `.other_`.
     if ((std.mem.indexOfScalar(u8, raw, '[') != null and std.mem.endsWith(u8, raw, "]")) or
         std.ascii.eqlIgnoreCase(raw, "ARRAY"))
     {
         return .other_;
     }
 
-    // Base type name before `(`
-    const head = if (std.mem.indexOfScalar(u8, raw, '(')) |lp|
+    if (col.enum_values.items.len > 0) return .enum_;
+    if (col.vector_dims != null) return .vector_;
+
+    // Base type name before `(`, with trailing MySQL modifiers (`UNSIGNED`/`SIGNED`/`ZEROFILL`) stripped.
+    const head_raw = if (std.mem.indexOfScalar(u8, raw, '(')) |lp|
         std.mem.trim(u8, raw[0..lp], " ")
     else
         raw;
+    const head = stripSqlTypeModifiers(head_raw);
 
     // MySQL `TINYINT(1)` is idiomatic BOOL
     if (std.ascii.eqlIgnoreCase(head, "TINYINT") and std.mem.indexOf(u8, raw, "(1)") != null) {
@@ -1548,6 +1969,58 @@ fn isReservedTopLevelIdent(name: []const u8) bool {
         std.mem.eql(u8, name, "AllSchemas");
 }
 
+fn isReservedClientField(snake: []const u8) bool {
+    return std.mem.eql(u8, snake, "allocator") or
+        std.mem.eql(u8, snake, "driver") or
+        std.mem.eql(u8, snake, "logger") or
+        std.mem.eql(u8, snake, "interceptors") or
+        std.mem.eql(u8, snake, "owns_interceptors");
+}
+
+fn needsEntitySuffixAlloc(allocator: std.mem.Allocator, candidate: []const u8) !bool {
+    if (isReservedTopLevelIdent(candidate)) return true;
+    const snake = try toSnakeCaseAlloc(allocator, candidate);
+    defer allocator.free(snake);
+    return isReservedClientField(snake);
+}
+
+fn isReservedEntityFieldName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "edges") or
+        std.mem.eql(u8, name, "select_values") or
+        std.mem.eql(u8, name, "json_arena");
+}
+
+fn tableHasExactColName(tbl: *const ParsedTable, name: []const u8) bool {
+    for (tbl.columns.items) |*col| {
+        if (std.mem.eql(u8, col.name, name)) return true;
+    }
+    return false;
+}
+
+const ResolvedFieldName = struct {
+    field_name: []u8,
+    needs_storage_key: bool,
+};
+
+fn resolveFieldNameAlloc(allocator: std.mem.Allocator, tbl: *const ParsedTable, col_name: []const u8) !ResolvedFieldName {
+    if (!isReservedEntityFieldName(col_name)) {
+        return .{ .field_name = try allocator.dupe(u8, col_name), .needs_storage_key = false };
+    }
+    const first = try allocator.print("{s}_col", .{col_name});
+    if (!tableHasExactColName(tbl, first)) {
+        return .{ .field_name = first, .needs_storage_key = true };
+    }
+    allocator.free(first);
+    var suffix: usize = 2;
+    while (true) : (suffix += 1) {
+        const cand = try allocator.print("{s}_col_{d}", .{ col_name, suffix });
+        if (!tableHasExactColName(tbl, cand)) {
+            return .{ .field_name = cand, .needs_storage_key = true };
+        }
+        allocator.free(cand);
+    }
+}
+
 fn hasName(list: []const []u8, candidate: []const u8) bool {
     for (list) |existing| {
         if (std.mem.eql(u8, existing, candidate)) return true;
@@ -1561,10 +2034,17 @@ fn uniqueEntityNameAlloc(
     existing: []const []u8,
 ) ![]u8 {
     var base = try toPascalCaseAlloc(allocator, raw_table_name);
-    if (isReservedTopLevelIdent(base)) {
-        const old = base;
-        defer allocator.free(old);
-        base = try allocator.print("{s}Entity", .{old});
+    const needs_suffix = needsEntitySuffixAlloc(allocator, base) catch |e| {
+        allocator.free(base);
+        return e;
+    };
+    if (needs_suffix) {
+        const renamed = allocator.print("{s}Entity", .{base}) catch |e| {
+            allocator.free(base);
+            return e;
+        };
+        allocator.free(base);
+        base = renamed;
     }
     if (!hasName(existing, base)) return base;
 
@@ -1572,7 +2052,11 @@ fn uniqueEntityNameAlloc(
     var suffix: usize = 2;
     while (true) : (suffix += 1) {
         const cand = try allocator.print("{s}_{d}", .{ base, suffix });
-        if (!hasName(existing, cand) and !isReservedTopLevelIdent(cand)) return cand;
+        const bad = hasName(existing, cand) or (needsEntitySuffixAlloc(allocator, cand) catch |e| {
+            allocator.free(cand);
+            return e;
+        });
+        if (!bad) return cand;
         allocator.free(cand);
     }
 }
@@ -1600,10 +2084,24 @@ fn appendEscapedZigString(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.A
             '\n' => try buf.appendSlice(allocator, "\\n"),
             '\r' => try buf.appendSlice(allocator, "\\r"),
             '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => try buf.append(allocator, ch),
+            else => {
+                if (ch < 0x20 or ch >= 0x7f) {
+                    var esc: [4]u8 = undefined;
+                    const hex = std.fmt.bufPrint(&esc, "\\x{x:0>2}", .{ch}) catch unreachable;
+                    try buf.appendSlice(allocator, hex);
+                } else {
+                    try buf.append(allocator, ch);
+                }
+            },
         }
     }
     try buf.append(allocator, '"');
+}
+
+fn appendSanitizedComment(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |ch| {
+        try buf.append(allocator, if (ch == '\r' or ch == '\n') ' ' else ch);
+    }
 }
 
 fn indexIsValidForTable(tbl: *const ParsedTable, idx: *const ParsedIndex) bool {
@@ -1674,7 +2172,7 @@ pub fn emitZigSchemas(allocator: std.mem.Allocator, tables: []const ParsedTable,
                 pk_count += 1;
             }
             const mapped = classifySqlType(col);
-            if (std.ascii.eqlIgnoreCase(col.name, "deleted_at") and col.nullable and (mapped == .time_ or mapped == .int_)) {
+            if (std.mem.eql(u8, col.name, "deleted_at") and col.nullable and !col.primary_key and (mapped == .time_ or mapped == .int_)) {
                 has_soft_delete = true;
             }
         }
@@ -1687,14 +2185,15 @@ pub fn emitZigSchemas(allocator: std.mem.Allocator, tables: []const ParsedTable,
         for (tbl.foreign_keys.items) |fk| {
             const target_entity = try toPascalCaseAlloc(allocator, fk.ref_table);
             defer allocator.free(target_entity);
-            const line = try allocator.print("// FK: {s} -> {s}({s})  [suggested edge to {s}]\n", .{
-                fk.column,
-                fk.ref_table,
-                fk.ref_column,
-                target_entity,
-            });
-            defer allocator.free(line);
-            try out.appendSlice(allocator, line);
+            try out.appendSlice(allocator, "// FK: ");
+            try appendSanitizedComment(&out, allocator, fk.column);
+            try out.appendSlice(allocator, " -> ");
+            try appendSanitizedComment(&out, allocator, fk.ref_table);
+            try out.append(allocator, '(');
+            try appendSanitizedComment(&out, allocator, fk.ref_column);
+            try out.appendSlice(allocator, ")  [suggested edge to ");
+            try appendSanitizedComment(&out, allocator, target_entity);
+            try out.appendSlice(allocator, "]\n");
         }
 
         const header = try allocator.print("pub const {s} = Schema(\"{s}\", .{{\n", .{ entity_name, entity_name });
@@ -1707,8 +2206,10 @@ pub fn emitZigSchemas(allocator: std.mem.Allocator, tables: []const ParsedTable,
             try out.appendSlice(allocator, ",\n");
         }
         if (custom_pk) |pk| {
+            const resolved_pk = try resolveFieldNameAlloc(allocator, tbl, pk);
+            defer allocator.free(resolved_pk.field_name);
             try out.appendSlice(allocator, "    .pk = ");
-            try appendEscapedZigString(&out, allocator, pk);
+            try appendEscapedZigString(&out, allocator, resolved_pk.field_name);
             try out.appendSlice(allocator, ",\n");
         }
         if (has_soft_delete) {
@@ -1722,8 +2223,10 @@ pub fn emitZigSchemas(allocator: std.mem.Allocator, tables: []const ParsedTable,
             if (pk_count == 1 and col.primary_key and std.mem.eql(u8, col.name, "id") and mapped == .int_) {
                 continue;
             }
+            const resolved = try resolveFieldNameAlloc(allocator, tbl, col.name);
+            defer allocator.free(resolved.field_name);
             try out.appendSlice(allocator, "        ");
-            try emitFieldExpr(&out, allocator, col, mapped);
+            try emitFieldExpr(&out, allocator, col, mapped, resolved.field_name, resolved.needs_storage_key);
             try out.appendSlice(allocator, ",\n");
         }
         try out.appendSlice(allocator, "    },\n");
@@ -1739,7 +2242,9 @@ pub fn emitZigSchemas(allocator: std.mem.Allocator, tables: []const ParsedTable,
                 try out.appendSlice(allocator, "        index.Fields(&.{ ");
                 for (idx.columns.items, 0..) |cname, ci| {
                     if (ci > 0) try out.appendSlice(allocator, ", ");
-                    try appendEscapedZigString(&out, allocator, cname);
+                    const resolved_col = try resolveFieldNameAlloc(allocator, tbl, cname);
+                    defer allocator.free(resolved_col.field_name);
+                    try appendEscapedZigString(&out, allocator, resolved_col.field_name);
                 }
                 try out.appendSlice(allocator, " })");
                 if (idx.unique) try out.appendSlice(allocator, ".Unique()");
@@ -1768,31 +2273,33 @@ fn emitFieldExpr(
     allocator: std.mem.Allocator,
     col: *const ParsedColumn,
     mapped: MappedField,
+    field_name: []const u8,
+    needs_storage_key: bool,
 ) !void {
     switch (mapped) {
         .bool_ => {
             try out.appendSlice(allocator, "field.Bool(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .int_ => {
             try out.appendSlice(allocator, "field.Int(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .float_ => {
             try out.appendSlice(allocator, "field.Float(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .decimal_ => {
             try out.appendSlice(allocator, "field.Decimal(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .string_ => {
             try out.appendSlice(allocator, "field.String(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
             if (col.max_length) |n| {
                 const vc = try allocator.print(".VarChar({d})", .{n});
@@ -1802,32 +2309,32 @@ fn emitFieldExpr(
         },
         .text_ => {
             try out.appendSlice(allocator, "field.Text(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .bytes_ => {
             try out.appendSlice(allocator, "field.Bytes(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .time_ => {
             try out.appendSlice(allocator, "field.Time(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .uuid_ => {
             try out.appendSlice(allocator, "field.UUID(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .json_ => {
             try out.appendSlice(allocator, "field.JSONValue(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.append(allocator, ')');
         },
         .enum_ => {
             try out.appendSlice(allocator, "field.Enum(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.appendSlice(allocator, ", &.{ ");
             for (col.enum_values.items, 0..) |ev, i| {
                 if (i > 0) try out.appendSlice(allocator, ", ");
@@ -1838,20 +2345,25 @@ fn emitFieldExpr(
         .vector_ => {
             const dims = col.vector_dims orelse 1;
             try out.appendSlice(allocator, "field.Vector(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             const tail = try allocator.print(", {d})", .{dims});
             defer allocator.free(tail);
             try out.appendSlice(allocator, tail);
         },
         .other_ => {
             try out.appendSlice(allocator, "field.Other(");
-            try appendEscapedZigString(out, allocator, col.name);
+            try appendEscapedZigString(out, allocator, field_name);
             try out.appendSlice(allocator, ", ");
             try appendEscapedZigString(out, allocator, col.raw_type);
             try out.append(allocator, ')');
         },
     }
 
+    if (needs_storage_key) {
+        try out.appendSlice(allocator, ".StorageKey(");
+        try appendEscapedZigString(out, allocator, col.name);
+        try out.append(allocator, ')');
+    }
     if (col.nullable and !col.primary_key) {
         try out.appendSlice(allocator, ".Optional()");
     }
@@ -1879,9 +2391,11 @@ fn emitFieldExpr(
             },
             .float_ => {
                 if (std.fmt.parseFloat(f64, raw_num)) |v| {
-                    const d = try allocator.print(".Default(@as(f64, {d}))", .{v});
-                    defer allocator.free(d);
-                    try out.appendSlice(allocator, d);
+                    if (std.math.isFinite(v)) {
+                        const d = try allocator.print(".Default(@as(f64, {d}))", .{v});
+                        defer allocator.free(d);
+                        try out.appendSlice(allocator, d);
+                    }
                 } else |_| {}
             },
             .decimal_ => {
@@ -2108,4 +2622,92 @@ test "reverse: pg_dump ALTER TABLE PK/UNIQUE/multi-FK, out-of-order indexes, fun
             alloc.free(out);
         }
     }.run, .{drv.asDriver()});
+}
+
+test "reverse: hardened lexer, DDL constraints, type classification, collisions, and internal tables" {
+    const allocator = std.testing.allocator;
+
+    // `isInternalTable` recognizes `zent_schema_migrations` (created by `migrate.zig`).
+    try std.testing.expect(isInternalTable("zent_schema_migrations"));
+    try std.testing.expect(isInternalTable("ZENT_SCHEMA_MIGRATIONS"));
+
+    // UTF-8 BOM + PG dollar-quoted function body + ON DELETE SET DEFAULT/SET NULL
+    // + DEFAULT '\' + `#>>` in CHECK + partial WHERE index + USING BTREE / UNIQUE NULLS NOT DISTINCT / EXCLUDE
+    // + `driver` table & `edges` column collisions + 1e400 / 1.5e-3 / 1 + 2 defaults + VECTOR(1536)[] + ENUM('a,b', 'it''s')
+    const ddl = "\xEF\xBB\xBF" ++
+        \\CREATE FUNCTION touch_row() RETURNS trigger AS $$
+        \\BEGIN
+        \\  NEW.updated_at := NOW();
+        \\  RETURN NEW;
+        \\END;
+        \\$$ LANGUAGE plpgsql;
+        \\
+        \\CREATE TABLE driver (
+        \\    id INTEGER PRIMARY KEY,
+        \\    parent_id INTEGER NOT NULL DEFAULT 1 REFERENCES driver(id) ON DELETE SET DEFAULT ON UPDATE SET NULL,
+        \\    sep VARCHAR(4) NOT NULL DEFAULT '\',
+        \\    meta JSONB CHECK (meta #>> '{a,b}' IS NOT NULL),
+        \\    edges TEXT NOT NULL,
+        \\    rate DOUBLE PRECISION NOT NULL DEFAULT 1.5e-3,
+        \\    huge DOUBLE PRECISION NOT NULL DEFAULT 1e400,
+        \\    sum_val INTEGER NOT NULL DEFAULT 1 + 2,
+        \\    vecs VECTOR(1536)[],
+        \\    kind ENUM('a,b', 'it''s') NOT NULL,
+        \\    code VARCHAR(32) NOT NULL,
+        \\    tag VARCHAR(32) NOT NULL,
+        \\    UNIQUE NULLS NOT DISTINCT (code, tag),
+        \\    INDEX idx_tag USING BTREE (tag),
+        \\    EXCLUDE USING gist (code WITH =)
+        \\);
+        \\CREATE UNIQUE INDEX idx_driver_partial_code ON driver (code) WHERE code <> '';
+    ;
+
+    const zig_src = try generateFromSql(allocator, ddl, .{});
+    defer allocator.free(zig_src);
+
+    // Table `driver` renamed to `DriverEntity` (avoids colliding with `zent.Client.driver`).
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const DriverEntity = Schema(\"DriverEntity\", .{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, ".table_name = \"driver\",") != null);
+
+    // `ON DELETE SET DEFAULT ON UPDATE SET NULL` did not wipe default or flip nullable.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Int(\"parent_id\").Default(@as(i64, 1)),") != null);
+
+    // Standard SQL `DEFAULT '\'` did not swallow the rest of the table.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.String(\"sep\").VarChar(4).Default(\"\\\\\"),") != null);
+
+    // `#>>` inside CHECK did not comment out the rest of the line, and `edges` renamed with `.StorageKey("edges")`.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.JSONValue(\"meta\").Optional(),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Text(\"edges_col\").StorageKey(\"edges\"),") != null);
+
+    // Scientific notation finite float default emitted; non-finite `1e400` omitted; `1 + 2` degraded to `.expr` (no default).
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Float(\"rate\").Default(@as(f64, 0.0015)),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Float(\"huge\"),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Int(\"sum_val\"),") != null);
+
+    // `VECTOR(1536)[]` mapped to `field.Other`, not `field.Vector`.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Other(\"vecs\", \"VECTOR(1536)[]\").Optional(),") != null);
+
+    // `ENUM('a,b', 'it''s')` preserved comma and unescaped quote.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Enum(\"kind\", &.{ \"a,b\", \"it's\" }),") != null);
+
+    // Partial `WHERE` unique index did NOT promote `code` to unconditional `.Unique()`.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.String(\"code\").VarChar(32),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.String(\"code\").VarChar(32).Unique()") == null);
+
+    // `UNIQUE NULLS NOT DISTINCT`, `INDEX ... USING BTREE`, and `EXCLUDE` parsed cleanly with no phantom columns.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "index.Fields(&.{ \"code\", \"tag\" }).Unique(),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "index.Fields(&.{ \"tag\" }),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "\"EXCLUDE\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "\"UNIQUE\"") == null);
+
+    // Also exercise `extractTypeMetadata` directly on MySQL `column_type` ENUM with comma & `''`.
+    var enum_col = ParsedColumn{
+        .name = try allocator.dupe(u8, "kind"),
+        .raw_type = try allocator.dupe(u8, "enum('a,b','it''s')"),
+    };
+    defer enum_col.deinit(allocator);
+    try extractTypeMetadata(allocator, enum_col.raw_type, &enum_col);
+    try std.testing.expectEqual(@as(usize, 2), enum_col.enum_values.items.len);
+    try std.testing.expectEqualStrings("a,b", enum_col.enum_values.items[0]);
+    try std.testing.expectEqualStrings("it's", enum_col.enum_values.items[1]);
 }

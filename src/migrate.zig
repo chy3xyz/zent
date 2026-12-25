@@ -565,10 +565,17 @@ fn lockMigration(drv: sql_driver.Driver, timeout_ms: u32) MigrationLockError!boo
                     };
 
                     if (sp) |*s| {
-                        if (res == .unavailable) {
-                            s.rollback() catch {};
-                        } else {
-                            s.commit() catch {};
+                        switch (res) {
+                            .unavailable => s.rollback() catch |err| {
+                                zent_log.warn("zent migrations: pg advisory lock savepoint rollback failed ({s})", .{@errorName(err)});
+                            },
+                            .acquired => s.commit() catch |err| {
+                                zent_log.warn("zent migrations: pg advisory lock savepoint release failed ({s})", .{@errorName(err)});
+                                return err;
+                            },
+                            .busy => s.commit() catch |err| {
+                                zent_log.warn("zent migrations: pg advisory lock savepoint release failed ({s})", .{@errorName(err)});
+                            },
                         }
                     }
                     break :blk res;
@@ -1790,6 +1797,16 @@ pub fn planMigrateStatements(
     return plan;
 }
 
+fn declaredIndexExists(comptime info: TypeInfo, table: TableDef, name: []const u8) bool {
+    for (table.indexes) |idx| {
+        if (std.mem.eql(u8, idx.name, name)) return true;
+    }
+    inline for (info.indexes) |idx| {
+        if (std.mem.eql(u8, idx.name, name)) return true;
+    }
+    return false;
+}
+
 /// Plan the unique index a **column-level** `UNIQUE` needs on a table that
 /// already exists — see the call site in `planMigrateStatements` for why the
 /// declaration is not there already.
@@ -1811,12 +1828,21 @@ fn planUniqueColumnIndex(
 ) !void {
     if (!uniqueColumnChecked(col, table)) return;
     if (indexForcesColumnAlone(existing_idxs, col.name)) return;
+    // Skip when an explicit single-column unique index on `col.name` is already
+    // declared in `table.indexes` or `info.indexes` (planned in Step 2 above);
+    // planning a second `CREATE UNIQUE INDEX` collides on MySQL (errno 1061).
+    for (table.indexes) |idx| {
+        if (idx.unique and idx.columns.len == 1 and std.mem.eql(u8, idx.columns[0], col.name)) return;
+    }
+    inline for (info.indexes) |idx| {
+        if (idx.unique and idx.columns.len == 1 and std.mem.eql(u8, idx.columns[0], col.name)) return;
+    }
 
     var name_buf: [256]u8 = undefined;
     var idx_name = std.fmt.bufPrint(&name_buf, "uq_{s}_{s}", .{ table.name, col.name }) catch return;
-    if (indexExists(existing_idxs, idx_name)) {
+    if (indexExists(existing_idxs, idx_name) or declaredIndexExists(info, table, idx_name)) {
         idx_name = std.fmt.bufPrint(&name_buf, "uq_{s}_{s}_zent", .{ table.name, col.name }) catch return;
-        if (indexExists(existing_idxs, idx_name)) return;
+        if (indexExists(existing_idxs, idx_name) or declaredIndexExists(info, table, idx_name)) return;
     }
 
     const uniq_def = IndexDef{ .name = idx_name, .columns = &[_][]const u8{col.name}, .unique = true };
@@ -2441,12 +2467,14 @@ fn skipSqlDollarQuoted(sql: []const u8, start: usize) ?usize {
 }
 
 /// Split a SQL script into individual statements on unquoted `;` terminators.
-/// Tracks `'strings'`, `"quoted identifiers"`, `` `backtick identifiers` ``,
-/// `--` line comments, nested `/* block comments */`, and PostgreSQL
+/// Tracks `'strings'` (including MySQL backslash escapes and PostgreSQL
+/// `E'...'`), `"quoted identifiers"`, `` `backtick identifiers` ``, `--` (and
+/// MySQL `#`) line comments, nested `/* block comments */`, and PostgreSQL
 /// `$tag$...$tag$` dollar-quoted bodies so apostrophes/semicolons in comments
 /// or procedure bodies do not corrupt splitting, and comment-only segments are
 /// never emitted as empty statements.
-fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []const u8 {
+fn splitSqlStatementsForDialect(allocator: std.mem.Allocator, sql: []const u8, dialect: Dialect) ![]const []const u8 {
+    const is_mysql = dialect.kind() == .mysql;
     var statements = std.array_list.Managed([]const u8).init(allocator);
     errdefer {
         for (statements.items) |s| allocator.free(s);
@@ -2461,8 +2489,9 @@ fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []
             i += 1;
             continue;
         }
-        if (c == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
-            i = std.mem.indexOfScalarPos(u8, sql, i + 2, '\n') orelse sql.len;
+        if ((c == '-' and i + 1 < sql.len and sql[i + 1] == '-') or (is_mysql and c == '#')) {
+            const skip_from = if (c == '#') i + 1 else i + 2;
+            i = std.mem.indexOfScalarPos(u8, sql, skip_from, '\n') orelse sql.len;
             continue;
         }
         if (c == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
@@ -2471,7 +2500,7 @@ fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []
         }
         if (c == '\'' or c == '"' or c == '`') {
             if (start == null) start = i;
-            const allow_bs = c == '\'' and isPgEscapeStringPrefix(sql, i);
+            const allow_bs = c == '\'' and (is_mysql or isPgEscapeStringPrefix(sql, i));
             i = skipSqlQuoted(sql, i, c, allow_bs);
             continue;
         }
@@ -2513,8 +2542,12 @@ fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []
     return statements.toOwnedSlice();
 }
 
+fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []const u8 {
+    return splitSqlStatementsForDialect(allocator, sql, Dialect.postgres);
+}
+
 fn executeMigrationSql(allocator: std.mem.Allocator, drv: sql_driver.Driver, sql: []const u8) !void {
-    const statements = try splitSqlStatements(allocator, sql);
+    const statements = try splitSqlStatementsForDialect(allocator, sql, drv.dialect());
     defer {
         for (statements) |s| allocator.free(s);
         allocator.free(statements);
@@ -8567,4 +8600,254 @@ test "requiredPostgresExtensions respects sql_type_override priority and halfvec
     const exts2 = comptime requiredPostgresExtensions(g2.types);
     try std.testing.expectEqual(@as(usize, 1), exts2.len);
     try std.testing.expectEqualStrings("vector", exts2[0]);
+}
+
+test "migrate/types sub-module tests" {
+    _ = types_mod;
+}
+
+test "lockMigration propagates savepoint commit failure on acquired lock and warns on failed savepoint rollback" {
+    const FakeLockDriver = struct {
+        mode: enum { acquired_commit_fails, unavailable_rollback_fails },
+        row_served: bool = false,
+        sp_deinit_count: usize = 0,
+
+        fn asDriver(self: *@This()) sql_driver.Driver {
+            return .{ .ptr = self, .vtable = &drv_vtable };
+        }
+
+        fn execHook(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const Value) sql_driver.Error!sql_driver.Result {
+            return .{ .rows_affected = 0, .last_insert_id = null };
+        }
+
+        fn queryHook(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const Value) sql_driver.Error!sql_driver.Rows {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.mode == .unavailable_rollback_fails) return error.QueryFailed;
+            self.row_served = false;
+            return .{ .ptr = self, .vtable = &rows_vtable };
+        }
+
+        fn beginTxHook(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.TxFailed;
+        }
+
+        fn beginSavepointHook(ptr: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{
+                .inner = self.asDriver(),
+                .commitFn = spCommit,
+                .rollbackFn = spRollback,
+                .deinitFn = spDeinit,
+                .ptr = self,
+            };
+        }
+
+        fn spCommit(ptr: *anyopaque) sql_driver.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.mode == .acquired_commit_fails) return error.TxFailed;
+        }
+
+        fn spRollback(ptr: *anyopaque) sql_driver.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.mode == .unavailable_rollback_fails) return error.TxFailed;
+        }
+
+        fn spDeinit(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.sp_deinit_count += 1;
+        }
+
+        fn closeHook(_: *anyopaque) void {}
+        fn dialectHook(_: *anyopaque) Dialect {
+            return Dialect.postgres;
+        }
+        fn pingHook(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransactionHook(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn rowsNext(ptr: *anyopaque) ?sql_driver.Row {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.row_served) return null;
+            self.row_served = true;
+            return .{ .ptr = self, .vtable = &row_vtable };
+        }
+        fn rowsDeinit(_: *anyopaque) void {}
+
+        fn rowColumnCount(_: *anyopaque) usize {
+            return 1;
+        }
+        fn rowColumnName(_: *anyopaque, _: usize) []const u8 {
+            return "pg_try_advisory_xact_lock";
+        }
+        fn rowGetBool(_: *anyopaque, _: usize) ?bool {
+            return true;
+        }
+        fn rowGetInt(_: *anyopaque, _: usize) ?i64 {
+            return null;
+        }
+        fn rowGetFloat(_: *anyopaque, _: usize) ?f64 {
+            return null;
+        }
+        fn rowGetText(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn rowGetBlob(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn rowIsNull(_: *anyopaque, _: usize) bool {
+            return false;
+        }
+
+        const drv_vtable = sql_driver.Driver.VTable{
+            .exec = execHook,
+            .query = queryHook,
+            .beginTx = beginTxHook,
+            .close = closeHook,
+            .dialect = dialectHook,
+            .ping = pingHook,
+            .inTransaction = inTransactionHook,
+            .beginSavepoint = beginSavepointHook,
+        };
+        const rows_vtable = sql_driver.Rows.VTable{
+            .next = rowsNext,
+            .deinit = rowsDeinit,
+        };
+        const row_vtable = sql_driver.Row.VTable{
+            .columnCount = rowColumnCount,
+            .columnName = rowColumnName,
+            .getBool = rowGetBool,
+            .getInt = rowGetInt,
+            .getFloat = rowGetFloat,
+            .getText = rowGetText,
+            .getBlob = rowGetBlob,
+            .isNull = rowIsNull,
+        };
+    };
+
+    zent_log.setSink(WarnCapture.sink);
+    defer zent_log.setSink(null);
+
+    // Acquired lock whose savepoint release fails MUST return the error (not `false`),
+    // otherwise `defer s.deinit()` rolls back the lock and migration runs unlocked.
+    {
+        WarnCapture.reset();
+        var drv = FakeLockDriver{ .mode = .acquired_commit_fails };
+        try std.testing.expectError(error.TxFailed, lockMigration(drv.asDriver(), 100));
+        try std.testing.expectEqual(@as(usize, 1), drv.sp_deinit_count);
+        try std.testing.expect(WarnCapture.occurrences("savepoint release failed") >= 1);
+    }
+
+    // Unavailable lock whose savepoint rollback fails must warn (not silently swallow).
+    {
+        WarnCapture.reset();
+        var drv = FakeLockDriver{ .mode = .unavailable_rollback_fails };
+        const held = try lockMigration(drv.asDriver(), 100);
+        try std.testing.expect(!held);
+        try std.testing.expectEqual(@as(usize, 1), drv.sp_deinit_count);
+        try std.testing.expect(WarnCapture.occurrences("savepoint rollback failed") >= 1);
+    }
+}
+
+test "splitSqlStatementsForDialect handles MySQL # line comments and backslash escapes without breaking PostgreSQL #>" {
+    const allocator = std.testing.allocator;
+
+    const mysql_script =
+        \\# MySQL hash comment; with 'apostrophe'
+        \\CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(64) DEFAULT 'it\'s;fine');
+        \\INSERT INTO notes (id, body) VALUES (1, 'a\\');
+        \\# trailing MySQL comment must not produce a statement
+    ;
+    const mysql_stmts = try splitSqlStatementsForDialect(allocator, mysql_script, Dialect.mysql);
+    defer {
+        for (mysql_stmts) |s| allocator.free(s);
+        allocator.free(mysql_stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 2), mysql_stmts.len);
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(64) DEFAULT 'it\\'s;fine')",
+        mysql_stmts[0],
+    );
+    try std.testing.expectEqualStrings(
+        "INSERT INTO notes (id, body) VALUES (1, 'a\\\\')",
+        mysql_stmts[1],
+    );
+
+    // PostgreSQL `#>` JSONB operator is not a line comment.
+    const pg_script = "SELECT data #> '{a}'; SELECT 2;";
+    const pg_stmts = try splitSqlStatementsForDialect(allocator, pg_script, Dialect.postgres);
+    defer {
+        for (pg_stmts) |s| allocator.free(s);
+        allocator.free(pg_stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 2), pg_stmts.len);
+    try std.testing.expectEqualStrings("SELECT data #> '{a}'", pg_stmts[0]);
+    try std.testing.expectEqualStrings("SELECT 2", pg_stmts[1]);
+}
+
+test "planUniqueColumnIndex skips duplicate unique index already declared in table.indexes or info.indexes" {
+    const allocator = std.testing.allocator;
+    const Schema = @import("./core/schema.zig").Schema;
+    const index_mod = @import("./core/index.zig");
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+
+    // 1. Schema with both `field.String("email").Unique()` and explicit single-column
+    //    unique index on `"email"` in `info.indexes`: `planUniqueColumnIndex` must not
+    //    plan a second `CREATE UNIQUE INDEX`.
+    {
+        const User = Schema("P29DedupUser", .{
+            .fields = &.{field_mod.String("email").Unique()},
+            .indexes = &.{index_mod.Named("uq_p29_dedup_user_email", &.{"email"}).Unique()},
+        });
+        const g = comptime buildGraph(&.{User});
+        const info = g.types[0];
+        const table = comptime tableFromTypeInfoCrossRef(info, g.types);
+
+        var plan = std.array_list.Managed(PlannedStatement).init(allocator);
+        defer freePlannedStatements(allocator, &plan);
+
+        try planUniqueColumnIndex(allocator, &plan, info, table, table.columns[1], &.{}, Dialect.mysql, .mysql);
+        try std.testing.expectEqual(@as(usize, 0), plan.items.len);
+    }
+
+    // 2. Direct `table.indexes` carrying an explicit single-column unique index on `col.name`
+    //    also suppresses the duplicate planned unique index.
+    {
+        const Account = Schema("P29DedupAccount", .{
+            .fields = &.{field_mod.String("code").Unique()},
+        });
+        const g = comptime buildGraph(&.{Account});
+        const info = g.types[0];
+        var table = comptime tableFromTypeInfoCrossRef(info, g.types);
+        const explicit_idxs = [_]IndexDef{
+            .{ .name = "idx_account_code_uniq", .columns = &.{"code"}, .unique = true },
+        };
+        table.indexes = &explicit_idxs;
+
+        var plan = std.array_list.Managed(PlannedStatement).init(allocator);
+        defer freePlannedStatements(allocator, &plan);
+
+        try planUniqueColumnIndex(allocator, &plan, info, table, table.columns[1], &.{}, Dialect.mysql, .mysql);
+        try std.testing.expectEqual(@as(usize, 0), plan.items.len);
+    }
+
+    // 3. A composite unique index `(code, org_id)` does NOT make `code` unique alone,
+    //    so `planUniqueColumnIndex` still plans the single-column unique index (and
+    //    avoids colliding with the composite index's name if it used `uq_<table>_<col>`).
+    {
+        const Member = Schema("P29CompMember", .{
+            .fields = &.{ field_mod.String("code").Unique(), field_mod.Int("org_id") },
+            .indexes = &.{index_mod.Named("uq_p29_comp_member_code", &.{ "code", "org_id" }).Unique()},
+        });
+        const g = comptime buildGraph(&.{Member});
+        const info = g.types[0];
+        const table = comptime tableFromTypeInfoCrossRef(info, g.types);
+
+        var plan = std.array_list.Managed(PlannedStatement).init(allocator);
+        defer freePlannedStatements(allocator, &plan);
+
+        try planUniqueColumnIndex(allocator, &plan, info, table, table.columns[1], &.{}, Dialect.mysql, .mysql);
+        try std.testing.expectEqual(@as(usize, 1), plan.items.len);
+        try std.testing.expect(std.mem.indexOf(u8, plan.items[0].sql, "uq_p29_comp_member_code_zent") != null);
+    }
 }
