@@ -177,6 +177,7 @@ zig build run-complex     # 电商高级 SQL 演示
 zig build run-pool        # 连接池演示
 zig build run-interceptor # 多租户透明查询改写演示
 zig build run-check-sql   # 原始 SQL 静态预编译检查 CLI
+zig build run-gen-schema  # SQL DDL / 线上库 → Zig Schema 反向生成 CLI
 zig build benchmark       # ReleaseFast 微基准测试
 ```
 
@@ -329,8 +330,8 @@ XCOMPILE_ROOT=/path/to/sysroot zig build -Dtarget=aarch64-linux-gnu
 - [x] Hooks、隐私策略、`DataScopeFilter` 与多租户 Interceptors
 - [x] 生产级 `ConnPool`、`ReadWritePool`、`ShardSet` 与事务性 `Outbox`
 - [x] 报表 DTO（`Query.Modify` + `Scan`、`Update.Modify`）与静态 SQL 检查器（`checkStatement`）
-- [ ] SQL → Zig Schema 反向生成 CLI
-- [ ] PostgreSQL 二进制线协议（`resultFormat=1`）与 COPY 批量写入
+- [x] SQL DDL / 线上库 → Zig Schema 反向生成引擎与 CLI（`zent.migrate.reverse`、`gen_schema`）
+- [x] PostgreSQL 二进制线协议（`resultFormat=1`）与 `COPY FROM STDIN` 批量流式写入（`PostgresDriver.copyFrom` / `beginCopyIn`）
 
 ---
 

@@ -142,6 +142,18 @@ pub const PostgresDriver = struct {
     /// `resetSession` when this is still false. `ping` uses `PQexec` directly
     /// and does not set it.
     session_dirty: bool = false,
+    /// Wire format requested for query result columns (`resultFormat` passed to
+    /// `PQexecParams` / `PQexecPrepared`). Defaults to `.text` for broadest
+    /// server compatibility (including partial PG-wire servers); set `.binary`
+    /// (`resultFormat = 1`) for zero-copy `bytea` and direct big-endian binary
+    /// decoding of booleans, integers, floats, UUIDs, timestamps, and numerics.
+    result_format: ResultFormat = .text,
+
+    pub const ResultFormat = enum { text, binary };
+
+    pub fn setResultFormat(self: *PostgresDriver, fmt: ResultFormat) void {
+        self.result_format = fmt;
+    }
 
     const StatementTimeoutState = union(enum) {
         unknown,
@@ -848,7 +860,7 @@ pub const PostgresDriver = struct {
                 params.valuesPtr(),
                 params.lengthsPtr(),
                 params.formatsPtr(),
-                0, // text results
+                if (self.result_format == .binary) 1 else 0,
             );
             if (res == null) {
                 logPgError(self.conn, "query-prepared");
@@ -899,7 +911,7 @@ pub const PostgresDriver = struct {
             params.valuesPtr(),
             params.lengthsPtr(),
             params.formatsPtr(),
-            0,
+            if (self.result_format == .binary) 1 else 0,
         );
         if (res == null) {
             logPgError(self.conn, "query");
@@ -941,6 +953,169 @@ pub const PostgresDriver = struct {
             .ptr = rows_ptr,
             .vtable = &PostgresRows.vtable,
         };
+    }
+
+    /// Active `COPY <table> (<cols>) FROM STDIN` bulk-ingestion stream.
+    ///
+    /// Stream rows via `writeRow` (chunked in 64 KiB network writes so arbitrarily
+    /// large batches stay bounded in memory), then call `finish()` to complete
+    /// ingestion and receive the server's inserted row count. Always pair with
+    /// `defer copy.deinit()` so an early return or error aborts the server-side
+    /// COPY state cleanly without wedging the connection.
+    pub const CopyIn = struct {
+        driver: *PostgresDriver,
+        col_count: usize,
+        buf: std.ArrayListUnmanaged(u8) = .empty,
+        active: bool = true,
+
+        const flush_threshold: usize = 64 * 1024;
+
+        /// Encode one row in PostgreSQL COPY text format and flush when the
+        /// staging buffer reaches 64 KiB.
+        pub fn writeRow(self: *CopyIn, values: []const Value) driver.Error!void {
+            if (!self.active) return error.ProtocolError;
+            if (values.len != self.col_count) return error.ParamCountMismatch;
+            const prev_len = self.buf.items.len;
+            appendCopyTextRow(&self.buf, self.driver.allocator, values) catch |err| {
+                self.buf.items.len = prev_len;
+                return self.driver.noteError(driver.asDriverError(err));
+            };
+            if (self.buf.items.len >= flush_threshold) {
+                try self.flush();
+            }
+        }
+
+        /// Flush buffered COPY data to libpq.
+        pub fn flush(self: *CopyIn) driver.Error!void {
+            if (!self.active or self.buf.items.len == 0) return;
+            var offset: usize = 0;
+            while (offset < self.buf.items.len) {
+                const remaining = self.buf.items.len - offset;
+                const chunk_len: usize = @min(remaining, @as(usize, std.math.maxInt(c_int)));
+                const rc = c.PQputCopyData(
+                    self.driver.conn,
+                    @ptrCast(self.buf.items.ptr + offset),
+                    @intCast(chunk_len),
+                );
+                if (rc != 1) {
+                    logPgError(self.driver.conn, "copy-put-data");
+                    self.abort();
+                    return self.driver.noteError(error.ExecFailed);
+                }
+                offset += chunk_len;
+            }
+            self.buf.clearRetainingCapacity();
+        }
+
+        /// Flush remaining bytes, signal end-of-copy (`PQputCopyEnd`), and
+        /// return the number of rows ingested by PostgreSQL.
+        pub fn finish(self: *CopyIn) driver.Error!usize {
+            if (!self.active) return error.ProtocolError;
+            try self.flush();
+            self.active = false;
+            const end_rc = c.PQputCopyEnd(self.driver.conn, null);
+            if (end_rc != 1) {
+                logPgError(self.driver.conn, "copy-put-end");
+                drainCopyResults(self.driver.conn);
+                return self.driver.noteError(error.ExecFailed);
+            }
+            const res = c.PQgetResult(self.driver.conn);
+            if (res == null) {
+                logPgError(self.driver.conn, "copy-result");
+                return self.driver.errorFromNullResult();
+            }
+            defer c.PQclear(res);
+            // Drain any trailing NULL-terminated results so the connection is idle.
+            drainCopyResults(self.driver.conn);
+
+            const status = c.PQresultStatus(res);
+            if (status != c.PGRES_COMMAND_OK) {
+                const err = self.driver.noteError(sqlstateToError(self.driver.conn, res.?));
+                if (err != error.QueryTimeout and err != error.UniqueViolation and
+                    err != error.NotNullViolation and err != error.ForeignKeyViolation)
+                {
+                    logPgResultError(self.driver.conn, res, "copy-finish");
+                }
+                return err;
+            }
+
+            const tuples_ptr = c.PQcmdTuples(res);
+            const tag: []const u8 = if (tuples_ptr != null) std.mem.span(tuples_ptr) else "";
+            const reported = reportedRowsFromCommandTag(tag) catch return self.driver.noteError(error.DriverFailed);
+            return reported.rows;
+        }
+
+        /// Abort an in-progress COPY stream so the connection leaves
+        /// `PGRES_COPY_IN` and can execute further statements.
+        pub fn abort(self: *CopyIn) void {
+            if (!self.active) return;
+            self.active = false;
+            _ = c.PQputCopyEnd(self.driver.conn, "aborted by client");
+            drainCopyResults(self.driver.conn);
+        }
+
+        /// Release staging buffer and abort if `finish()` was not called.
+        pub fn deinit(self: *CopyIn) void {
+            if (self.active) self.abort();
+            self.buf.deinit(self.driver.allocator);
+        }
+    };
+
+    /// Begin a streaming `COPY "table" ("col1", ...) FROM STDIN` session.
+    ///
+    /// Table and column names are validated via `sql_ident.validateIdent` and
+    /// double-quoted; callers must not pass unvalidated SQL expressions.
+    pub fn beginCopyIn(
+        self: *PostgresDriver,
+        table: []const u8,
+        columns: []const []const u8,
+    ) driver.Error!CopyIn {
+        try self.ensureAlive();
+        if (columns.len == 0) return error.QueryFailed;
+        sql_ident.validateIdent(table) catch return error.QueryFailed;
+        for (columns) |col| {
+            sql_ident.validateIdent(col) catch return error.QueryFailed;
+        }
+
+        var stmt_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer stmt_buf.deinit(self.allocator);
+        try buildCopyStatement(&stmt_buf, self.allocator, table, columns);
+        try stmt_buf.append(self.allocator, 0);
+
+        self.session_dirty = true;
+        const res = c.PQexec(self.conn, @ptrCast(stmt_buf.items.ptr));
+        if (res == null) {
+            logPgError(self.conn, "copy-begin");
+            return self.errorFromNullResult();
+        }
+        defer c.PQclear(res);
+
+        if (c.PQresultStatus(res) != c.PGRES_COPY_IN) {
+            const err = self.noteError(sqlstateToError(self.conn, res.?));
+            logPgResultError(self.conn, res, "copy-begin");
+            return err;
+        }
+
+        return CopyIn{
+            .driver = self,
+            .col_count = columns.len,
+        };
+    }
+
+    /// Bulk-ingest `rows` into `table` using PostgreSQL's `COPY ... FROM STDIN`
+    /// protocol and return the inserted row count.
+    pub fn copyFrom(
+        self: *PostgresDriver,
+        table: []const u8,
+        columns: []const []const u8,
+        rows: []const []const Value,
+    ) driver.Error!usize {
+        var copy = try self.beginCopyIn(table, columns);
+        defer copy.deinit();
+        for (rows) |row| {
+            try copy.writeRow(row);
+        }
+        return try copy.finish();
     }
 
     pub fn ping(self: *PostgresDriver) !void {
@@ -1529,47 +1704,116 @@ const PostgresRows = struct {
         return pgOidColumnType(c.PQftype(self.result, col));
     }
 
+    inline fn isBinaryColumn(self: *PostgresRows, index: usize) bool {
+        return c.PQfformat(self.result, @intCast(index)) == 1;
+    }
+
     fn getInt(ptr: *anyopaque, index: usize) ?i64 {
         const self: *PostgresRows = @ptrCast(@alignCast(ptr));
-        const text = self.textOf(index) orelse return null;
-        return std.fmt.parseInt(i64, text, 10) catch null;
+        const raw = self.textOf(index) orelse return null;
+        if (self.isBinaryColumn(index)) {
+            return decodeBinaryInt(c.PQftype(self.result, @intCast(index)), raw);
+        }
+        return std.fmt.parseInt(i64, raw, 10) catch null;
     }
 
     fn getFloat(ptr: *anyopaque, index: usize) ?f64 {
         const self: *PostgresRows = @ptrCast(@alignCast(ptr));
-        const text = self.textOf(index) orelse return null;
-        return std.fmt.parseFloat(f64, text) catch null;
+        const raw = self.textOf(index) orelse return null;
+        if (self.isBinaryColumn(index)) {
+            return decodeBinaryFloat(c.PQftype(self.result, @intCast(index)), raw);
+        }
+        return std.fmt.parseFloat(f64, raw) catch null;
     }
 
     /// The column's value as text.
     ///
-    /// A `bytea` column is decoded to its raw bytes here as well, so that
-    /// `getText` and `getBlob` mean the same thing for it: a `bytea`'s text form
-    /// is an *encoding* of the value (`\xdeadbeef` for four bytes), never the
-    /// value, and which getter a consumer reached for must not change that. A
-    /// caller who wants the encoded text asks the server for it
-    /// (`encode(col,'hex')`), which arrives as `text` and is passed through.
+    /// In text wire format, a `bytea` column is decoded to its raw bytes here
+    /// as well, so that `getText` and `getBlob` mean the same thing for it. In
+    /// binary wire format (`resultFormat = 1`), text/json/bytea columns return
+    /// zero-copy views into `PGresult`, `jsonb` strips the 1-byte version header,
+    /// and scalar/temporal/UUID/numeric values format into the per-column
+    /// scratch buffer.
     fn getText(ptr: *anyopaque, index: usize) ?[]const u8 {
         const self: *PostgresRows = @ptrCast(@alignCast(ptr));
-        const text = self.textOf(index) orelse return null;
-        if (!self.isByteaColumn(index)) return text;
-        return self.decodedBytea(index, text);
-    }
-
-    /// The column's bytes: a `bytea` decoded from its text form, everything else
-    /// the text libpq delivered — which for a non-`bytea` column is what a blob
-    /// reader has always been handed, so nothing else moves.
-    fn getBlob(ptr: *anyopaque, index: usize) ?[]const u8 {
-        const self: *PostgresRows = @ptrCast(@alignCast(ptr));
-        if (c.PQgetisnull(self.result, self.currentRow(), @intCast(index)) != 0) return null;
-        const val = c.PQgetvalue(self.result, self.currentRow(), @intCast(index));
-        if (val == null) return null;
-        // PQgetlength, not the span: a text result is sliced by its length.
-        const length = c.PQgetlength(self.result, self.currentRow(), @intCast(index));
-        if (length < 0) return null;
-        const raw = val[0..@intCast(length)];
+        const raw = self.textOf(index) orelse return null;
+        if (self.isBinaryColumn(index)) {
+            return self.decodeBinaryText(index, c.PQftype(self.result, @intCast(index)), raw);
+        }
         if (!self.isByteaColumn(index)) return raw;
         return self.decodedBytea(index, raw);
+    }
+
+    /// The column's bytes: zero-copy raw wire bytes in binary format, or a
+    /// decoded `bytea` / raw text slice in text format.
+    fn getBlob(ptr: *anyopaque, index: usize) ?[]const u8 {
+        const self: *PostgresRows = @ptrCast(@alignCast(ptr));
+        const raw = self.textOf(index) orelse return null;
+        if (self.isBinaryColumn(index)) return raw;
+        if (!self.isByteaColumn(index)) return raw;
+        return self.decodedBytea(index, raw);
+    }
+
+    fn decodeBinaryText(self: *PostgresRows, index: usize, oid: c.Oid, raw: []const u8) ?[]const u8 {
+        switch (oid) {
+            18, 19, 25, 114, 142, 1042, 1043, BYTEA_OID => return raw,
+            3802 => { // JSONBOID: 1-byte version (1) + UTF-8 JSON
+                if (raw.len >= 1 and raw[0] == 1) return raw[1..];
+                return raw;
+            },
+            16 => { // BOOLOID
+                if (raw.len < 1) return null;
+                return if (raw[0] != 0) "true" else "false";
+            },
+            20, 21, 23, 26 => {
+                const v = decodeBinaryInt(oid, raw) orelse return null;
+                var tmp: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch return null;
+                return self.copyToScratch(index, s);
+            },
+            700, 701 => {
+                const v = decodeBinaryFloat(oid, raw) orelse return null;
+                var tmp: [64]u8 = undefined;
+                const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch return null;
+                return self.copyToScratch(index, s);
+            },
+            2950 => { // UUIDOID
+                var tmp: [36]u8 = undefined;
+                const s = formatBinaryUuid(raw, &tmp) orelse return null;
+                return self.copyToScratch(index, s);
+            },
+            1082 => { // DATEOID
+                var tmp: [16]u8 = undefined;
+                const s = formatBinaryDate(raw, &tmp) orelse return null;
+                return self.copyToScratch(index, s);
+            },
+            1083 => { // TIMEOID
+                var tmp: [24]u8 = undefined;
+                const s = formatBinaryTime(raw, &tmp) orelse return null;
+                return self.copyToScratch(index, s);
+            },
+            1114, 1184 => { // TIMESTAMP / TIMESTAMPTZ
+                var tmp: [40]u8 = undefined;
+                const s = formatBinaryTimestamp(raw, oid == 1184, &tmp) orelse return null;
+                return self.copyToScratch(index, s);
+            },
+            1700 => { // NUMERICOID
+                var out: std.ArrayListUnmanaged(u8) = .empty;
+                defer out.deinit(self.allocator);
+                appendBinaryNumeric(&out, self.allocator, raw) catch return null;
+                return self.copyToScratch(index, out.items);
+            },
+            else => return raw,
+        }
+    }
+
+    fn copyToScratch(self: *PostgresRows, index: usize, src: []const u8) ?[]const u8 {
+        const buf = self.byteaScratch(index, src.len) catch |err| {
+            zent_log.warn("postgres: cannot allocate {d}-byte binary decode scratch: {s}", .{ src.len, @errorName(err) });
+            return null;
+        };
+        @memcpy(buf[0..src.len], src);
+        return buf[0..src.len];
     }
 
     /// Whether column `index` arrived as `bytea` — the one case where the text
@@ -1618,10 +1862,13 @@ const PostgresRows = struct {
 
     fn getBool(ptr: *anyopaque, index: usize) ?bool {
         const self: *PostgresRows = @ptrCast(@alignCast(ptr));
-        const text = self.textOf(index) orelse return null;
+        const raw = self.textOf(index) orelse return null;
+        if (self.isBinaryColumn(index)) {
+            return decodeBinaryBool(c.PQftype(self.result, @intCast(index)), raw);
+        }
         // An empty text answers false, as the raw `val[0]` read of the NUL
         // terminator did; the length guard keeps the slice access in bounds.
-        return text.len != 0 and text[0] == 't';
+        return raw.len != 0 and raw[0] == 't';
     }
 
     fn isNull(ptr: *anyopaque, index: usize) bool {
@@ -2183,4 +2430,428 @@ test "Postgres: pgOidColumnType maps standard pg_type OIDs to ColumnType" {
     try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(1184));
     try std.testing.expectEqual(driver.ColumnType.unknown, pgOidColumnType(705)); // UNKNOWNOID
     try std.testing.expectEqual(driver.ColumnType.unknown, pgOidColumnType(999999));
+}
+
+// ------------------------------------------------------------------
+// PostgreSQL binary wire format (resultFormat = 1) decoders
+// ------------------------------------------------------------------
+
+fn decodeBinaryBool(oid: c.Oid, raw: []const u8) ?bool {
+    return switch (oid) {
+        16 => if (raw.len >= 1) raw[0] != 0 else null,
+        20, 21, 23, 26 => if (decodeBinaryInt(oid, raw)) |v| v != 0 else null,
+        else => if (raw.len >= 1) raw[0] == 't' or raw[0] == 1 else null,
+    };
+}
+
+fn decodeBinaryInt(oid: c.Oid, raw: []const u8) ?i64 {
+    return switch (oid) {
+        21 => if (raw.len == 2) @as(i64, std.mem.readInt(i16, raw[0..2], .big)) else null,
+        23 => if (raw.len == 4) @as(i64, std.mem.readInt(i32, raw[0..4], .big)) else null,
+        20 => if (raw.len == 8) std.mem.readInt(i64, raw[0..8], .big) else null,
+        26 => if (raw.len == 4) @as(i64, std.mem.readInt(u32, raw[0..4], .big)) else null,
+        16 => if (raw.len >= 1) @as(i64, if (raw[0] != 0) 1 else 0) else null,
+        1700 => blk: {
+            var buf: [512]u8 = undefined;
+            var out: std.ArrayListUnmanaged(u8) = .initBuffer(&buf);
+            var no_grow = std.heap.FixedBufferAllocator.init(&.{});
+            appendBinaryNumeric(&out, no_grow.allocator(), raw) catch break :blk null;
+            break :blk std.fmt.parseInt(i64, out.items, 10) catch null;
+        },
+        else => std.fmt.parseInt(i64, raw, 10) catch null,
+    };
+}
+
+fn decodeBinaryFloat(oid: c.Oid, raw: []const u8) ?f64 {
+    return switch (oid) {
+        700 => if (raw.len == 4) @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, raw[0..4], .big)))) else null,
+        701 => if (raw.len == 8) @as(f64, @bitCast(std.mem.readInt(u64, raw[0..8], .big))) else null,
+        20, 21, 23, 26 => if (decodeBinaryInt(oid, raw)) |v| @as(f64, @floatFromInt(v)) else null,
+        1700 => blk: {
+            var buf: [512]u8 = undefined;
+            var out: std.ArrayListUnmanaged(u8) = .initBuffer(&buf);
+            var no_grow = std.heap.FixedBufferAllocator.init(&.{});
+            appendBinaryNumeric(&out, no_grow.allocator(), raw) catch break :blk null;
+            break :blk std.fmt.parseFloat(f64, out.items) catch null;
+        },
+        else => std.fmt.parseFloat(f64, raw) catch null,
+    };
+}
+
+fn formatBinaryUuid(raw: []const u8, buf: *[36]u8) ?[]const u8 {
+    if (raw.len != 16) return null;
+    const hex = "0123456789abcdef";
+    var out_i: usize = 0;
+    for (raw, 0..) |b, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            buf[out_i] = '-';
+            out_i += 1;
+        }
+        buf[out_i] = hex[b >> 4];
+        buf[out_i + 1] = hex[b & 0x0f];
+        out_i += 2;
+    }
+    return buf[0..36];
+}
+
+const CivilDate = struct { year: i64, month: u8, day: u8 };
+
+/// Convert days since PostgreSQL epoch (2000-01-01) to proleptic Gregorian
+/// civil date (Howard Hinnant's algorithm).
+fn civilFromPgDays(pg_days: i64) CivilDate {
+    const z = pg_days + 10957 + 719468;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const d: u8 = @intCast(doy - @divFloor(153 * mp + 2, 5) + 1);
+    const m: u8 = @intCast(mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9)));
+    const year = y + (if (m <= 2) @as(i64, 1) else @as(i64, 0));
+    return .{ .year = year, .month = m, .day = d };
+}
+
+fn formatBinaryDate(raw: []const u8, buf: *[16]u8) ?[]const u8 {
+    if (raw.len != 4) return null;
+    const days = std.mem.readInt(i32, raw[0..4], .big);
+    const dt = civilFromPgDays(@as(i64, days));
+    if (dt.year < 0) return null;
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(dt.year)), dt.month, dt.day }) catch null;
+}
+
+fn formatBinaryTime(raw: []const u8, buf: *[24]u8) ?[]const u8 {
+    if (raw.len != 8) return null;
+    const us = std.mem.readInt(i64, raw[0..8], .big);
+    if (us < 0) return null;
+    const u: u64 = @intCast(us);
+    const total_secs = u / 1_000_000;
+    const frac = u % 1_000_000;
+    const hh = total_secs / 3600;
+    const mm = (total_secs % 3600) / 60;
+    const ss = total_secs % 60;
+    if (frac == 0) {
+        return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ hh, mm, ss }) catch null;
+    }
+    var frac_buf: [6]u8 = undefined;
+    _ = std.fmt.bufPrint(&frac_buf, "{d:0>6}", .{frac}) catch return null;
+    const trimmed = std.mem.trimEnd(u8, &frac_buf, "0");
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}.{s}", .{ hh, mm, ss, trimmed }) catch null;
+}
+
+fn formatBinaryTimestamp(raw: []const u8, is_tz: bool, buf: *[40]u8) ?[]const u8 {
+    if (raw.len != 8) return null;
+    const us = std.mem.readInt(i64, raw[0..8], .big);
+    const us_per_day: i64 = 86_400_000_000;
+    const days = @divFloor(us, us_per_day);
+    const rem: u64 = @intCast(@mod(us, us_per_day));
+    const dt = civilFromPgDays(days);
+    if (dt.year < 0) return null;
+    const total_secs = rem / 1_000_000;
+    const frac = rem % 1_000_000;
+    const hh = total_secs / 3600;
+    const mm = (total_secs % 3600) / 60;
+    const ss = total_secs % 60;
+    const suffix: []const u8 = if (is_tz) "+00" else "";
+    if (frac == 0) {
+        return std.fmt.bufPrint(
+            buf,
+            "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}{s}",
+            .{ @as(u64, @intCast(dt.year)), dt.month, dt.day, hh, mm, ss, suffix },
+        ) catch null;
+    }
+    var frac_buf: [6]u8 = undefined;
+    _ = std.fmt.bufPrint(&frac_buf, "{d:0>6}", .{frac}) catch return null;
+    const trimmed = std.mem.trimEnd(u8, &frac_buf, "0");
+    return std.fmt.bufPrint(
+        buf,
+        "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{s}{s}",
+        .{ @as(u64, @intCast(dt.year)), dt.month, dt.day, hh, mm, ss, trimmed, suffix },
+    ) catch null;
+}
+
+/// Decode PostgreSQL binary `numeric` wire format into exact decimal text.
+fn appendBinaryNumeric(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+) error{ OutOfMemory, InvalidNumeric }!void {
+    if (raw.len < 8) return error.InvalidNumeric;
+    const ndigits: usize = std.mem.readInt(u16, raw[0..2], .big);
+    const weight: i32 = std.mem.readInt(i16, raw[2..4], .big);
+    const sign: u16 = std.mem.readInt(u16, raw[4..6], .big);
+    const dscale: usize = std.mem.readInt(u16, raw[6..8], .big);
+
+    if (sign == 0xC000) {
+        try out.appendSlice(allocator, "NaN");
+        return;
+    }
+    if (sign == 0xD000) {
+        try out.appendSlice(allocator, "Infinity");
+        return;
+    }
+    if (sign == 0xF000) {
+        try out.appendSlice(allocator, "-Infinity");
+        return;
+    }
+    if (sign != 0x0000 and sign != 0x4000) return error.InvalidNumeric;
+    if (raw.len < 8 + ndigits * 2) return error.InvalidNumeric;
+
+    if (sign == 0x4000 and ndigits > 0) try out.append(allocator, '-');
+
+    const digitAt = struct {
+        fn get(r: []const u8, n: usize, idx: i32) u16 {
+            if (idx < 0) return 0;
+            const u: usize = @intCast(idx);
+            if (u >= n) return 0;
+            const off = 8 + u * 2;
+            return std.mem.readInt(u16, r[off..][0..2], .big);
+        }
+    }.get;
+
+    // Integer part: groups 0..=weight
+    if (weight < 0 or ndigits == 0) {
+        try out.append(allocator, '0');
+    } else {
+        var i: i32 = 0;
+        var started = false;
+        while (i <= weight) : (i += 1) {
+            const d = digitAt(raw, ndigits, i);
+            var gbuf: [4]u8 = undefined;
+            if (!started) {
+                if (d == 0 and i < weight) continue;
+                const s = std.fmt.bufPrint(&gbuf, "{d}", .{d}) catch unreachable;
+                try out.appendSlice(allocator, s);
+                started = true;
+            } else {
+                const s = std.fmt.bufPrint(&gbuf, "{d:0>4}", .{d}) catch unreachable;
+                try out.appendSlice(allocator, s);
+            }
+        }
+        if (!started) try out.append(allocator, '0');
+    }
+
+    // Fractional part: `dscale` decimal digits starting at group `weight + 1`.
+    if (dscale > 0) {
+        try out.append(allocator, '.');
+        var emitted: usize = 0;
+        var grp: i32 = weight + 1;
+        while (emitted < dscale) : (grp += 1) {
+            const d = digitAt(raw, ndigits, grp);
+            var gbuf: [4]u8 = undefined;
+            const s = std.fmt.bufPrint(&gbuf, "{d:0>4}", .{d}) catch unreachable;
+            const take = @min(@as(usize, 4), dscale - emitted);
+            try out.appendSlice(allocator, s[0..take]);
+            emitted += take;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// PostgreSQL COPY FROM STDIN helpers
+// ------------------------------------------------------------------
+
+fn drainCopyResults(conn: *c.PGconn) void {
+    while (c.PQgetResult(conn)) |extra| {
+        c.PQclear(extra);
+    }
+}
+
+fn buildCopyStatement(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    table: []const u8,
+    columns: []const []const u8,
+) error{OutOfMemory}!void {
+    try buf.appendSlice(allocator, "COPY ");
+    try appendQuotedPgIdent(buf, allocator, table);
+    try buf.appendSlice(allocator, " (");
+    for (columns, 0..) |col, i| {
+        if (i > 0) try buf.appendSlice(allocator, ", ");
+        try appendQuotedPgIdent(buf, allocator, col);
+    }
+    try buf.appendSlice(allocator, ") FROM STDIN");
+}
+
+fn appendQuotedPgIdent(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    ident: []const u8,
+) error{OutOfMemory}!void {
+    var it = std.mem.splitScalar(u8, ident, '.');
+    var first = true;
+    while (it.next()) |part| {
+        if (!first) try buf.append(allocator, '.');
+        first = false;
+        try buf.append(allocator, '"');
+        for (part) |ch| {
+            if (ch == '"') {
+                try buf.appendSlice(allocator, "\"\"");
+            } else {
+                try buf.append(allocator, ch);
+            }
+        }
+        try buf.append(allocator, '"');
+    }
+}
+
+/// Append one row in PostgreSQL COPY text format (tab-delimited, `\N` for NULL,
+/// backslash-escaped special characters, `\\x<hex>` for `bytea`, trailing `\n`).
+pub fn appendCopyTextRow(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    values: []const Value,
+) error{OutOfMemory}!void {
+    const hex = "0123456789abcdef";
+    for (values, 0..) |val, i| {
+        if (i > 0) try buf.append(allocator, '\t');
+        switch (val) {
+            .null => try buf.appendSlice(allocator, "\\N"),
+            .bool => |b| try buf.append(allocator, if (b) 't' else 'f'),
+            .int => |v| {
+                var tmp: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch unreachable;
+                try buf.appendSlice(allocator, s);
+            },
+            .float => |v| {
+                if (std.math.isNan(v)) {
+                    try buf.appendSlice(allocator, "NaN");
+                } else if (std.math.isPositiveInf(v)) {
+                    try buf.appendSlice(allocator, "Infinity");
+                } else if (std.math.isNegativeInf(v)) {
+                    try buf.appendSlice(allocator, "-Infinity");
+                } else {
+                    var tmp: [64]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch unreachable;
+                    try buf.appendSlice(allocator, s);
+                }
+            },
+            .string => |s| {
+                for (s) |ch| {
+                    switch (ch) {
+                        '\\' => try buf.appendSlice(allocator, "\\\\"),
+                        '\t' => try buf.appendSlice(allocator, "\\t"),
+                        '\n' => try buf.appendSlice(allocator, "\\n"),
+                        '\r' => try buf.appendSlice(allocator, "\\r"),
+                        0x08 => try buf.appendSlice(allocator, "\\b"),
+                        0x0c => try buf.appendSlice(allocator, "\\f"),
+                        0x0b => try buf.appendSlice(allocator, "\\v"),
+                        else => try buf.append(allocator, ch),
+                    }
+                }
+            },
+            .bytes => |bytes| {
+                // COPY text format parses `\\` -> literal `\`, so `\\x<hex>`
+                // arrives at PostgreSQL's `bytea` input function as `\x<hex>`.
+                try buf.appendSlice(allocator, "\\\\x");
+                try buf.ensureUnusedCapacity(allocator, bytes.len * 2);
+                for (bytes) |b| {
+                    buf.appendAssumeCapacity(hex[b >> 4]);
+                    buf.appendAssumeCapacity(hex[b & 0x0f]);
+                }
+            },
+        }
+    }
+    try buf.append(allocator, '\n');
+}
+
+test "Postgres binary decoders: bool, int2/4/8/oid, float4/8, uuid, date, time, timestamp, numeric" {
+    // bool
+    try std.testing.expectEqual(@as(?bool, true), decodeBinaryBool(16, &.{1}));
+    try std.testing.expectEqual(@as(?bool, false), decodeBinaryBool(16, &.{0}));
+    try std.testing.expectEqual(@as(?bool, null), decodeBinaryBool(16, &.{}));
+
+    // int2, int4, int8, oid
+    var b2: [2]u8 = undefined;
+    std.mem.writeInt(i16, &b2, -321, .big);
+    try std.testing.expectEqual(@as(?i64, -321), decodeBinaryInt(21, &b2));
+
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(i32, &b4, 123456, .big);
+    try std.testing.expectEqual(@as(?i64, 123456), decodeBinaryInt(23, &b4));
+
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(i64, &b8, -9_000_000_000_000, .big);
+    try std.testing.expectEqual(@as(?i64, -9_000_000_000_000), decodeBinaryInt(20, &b8));
+
+    // float4 & float8
+    var f4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &f4, @bitCast(@as(f32, 1.5)), .big);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), decodeBinaryFloat(700, &f4).?, 1e-6);
+
+    var f8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &f8, @bitCast(@as(f64, -3.14159265)), .big);
+    try std.testing.expectApproxEqAbs(@as(f64, -3.14159265), decodeBinaryFloat(701, &f8).?, 1e-12);
+
+    // uuid
+    const uuid_bytes = [_]u8{ 0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a, 0x11 };
+    var uuid_buf: [36]u8 = undefined;
+    try std.testing.expectEqualStrings("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", formatBinaryUuid(&uuid_bytes, &uuid_buf).?);
+
+    // date: PG epoch 2000-01-01 = 0; 2025-01-15 = 9146 days
+    var d_buf: [16]u8 = undefined;
+    var d0: [4]u8 = undefined;
+    std.mem.writeInt(i32, &d0, 0, .big);
+    try std.testing.expectEqualStrings("2000-01-01", formatBinaryDate(&d0, &d_buf).?);
+    std.mem.writeInt(i32, &d0, 9146, .big);
+    try std.testing.expectEqualStrings("2025-01-15", formatBinaryDate(&d0, &d_buf).?);
+
+    // time: 10:30:05.25
+    var t_buf: [24]u8 = undefined;
+    var t0: [8]u8 = undefined;
+    std.mem.writeInt(i64, &t0, ((10 * 3600 + 30 * 60 + 5) * 1_000_000) + 250_000, .big);
+    try std.testing.expectEqualStrings("10:30:05.25", formatBinaryTime(&t0, &t_buf).?);
+
+    // timestamp & timestamptz (including pre-2000 negative us: 1999-12-31 23:59:59)
+    var ts_buf: [40]u8 = undefined;
+    std.mem.writeInt(i64, &t0, -1_000_000, .big);
+    try std.testing.expectEqualStrings("1999-12-31 23:59:59+00", formatBinaryTimestamp(&t0, true, &ts_buf).?);
+    std.mem.writeInt(i64, &t0, 0, .big);
+    try std.testing.expectEqualStrings("2000-01-01 00:00:00", formatBinaryTimestamp(&t0, false, &ts_buf).?);
+
+    // numeric: -12345.6700 (ndigits=3, weight=1, sign=0x4000, dscale=4, digits=[1, 2345, 6700])
+    var num_wire: [14]u8 = undefined;
+    std.mem.writeInt(u16, num_wire[0..2], 3, .big);
+    std.mem.writeInt(i16, num_wire[2..4], 1, .big);
+    std.mem.writeInt(u16, num_wire[4..6], 0x4000, .big);
+    std.mem.writeInt(u16, num_wire[6..8], 4, .big);
+    std.mem.writeInt(u16, num_wire[8..10], 1, .big);
+    std.mem.writeInt(u16, num_wire[10..12], 2345, .big);
+    std.mem.writeInt(u16, num_wire[12..14], 6700, .big);
+    var num_out: std.ArrayListUnmanaged(u8) = .empty;
+    defer num_out.deinit(std.testing.allocator);
+    try appendBinaryNumeric(&num_out, std.testing.allocator, &num_wire);
+    try std.testing.expectEqualStrings("-12345.6700", num_out.items);
+    try std.testing.expectApproxEqAbs(@as(f64, -12345.67), decodeBinaryFloat(1700, &num_wire).?, 1e-9);
+
+    // numeric: 0.0005 (ndigits=1, weight=-1, sign=0, dscale=4, digits=[5])
+    var small_wire: [10]u8 = undefined;
+    std.mem.writeInt(u16, small_wire[0..2], 1, .big);
+    std.mem.writeInt(i16, small_wire[2..4], -1, .big);
+    std.mem.writeInt(u16, small_wire[4..6], 0, .big);
+    std.mem.writeInt(u16, small_wire[6..8], 4, .big);
+    std.mem.writeInt(u16, small_wire[8..10], 5, .big);
+    num_out.clearRetainingCapacity();
+    try appendBinaryNumeric(&num_out, std.testing.allocator, &small_wire);
+    try std.testing.expectEqualStrings("0.0005", num_out.items);
+}
+
+test "Postgres COPY text format: escaping, NULL, scalars, bytea, and COPY SQL builder" {
+    const alloc = std.testing.allocator;
+    var sql_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer sql_buf.deinit(alloc);
+    try buildCopyStatement(&sql_buf, alloc, "public.events", &.{ "id", "payload", "raw" });
+    try std.testing.expectEqualStrings("COPY \"public\".\"events\" (\"id\", \"payload\", \"raw\") FROM STDIN", sql_buf.items);
+
+    var row_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    try appendCopyTextRow(&row_buf, alloc, &.{
+        .{ .int = 42 },
+        .{ .bool = true },
+        .{ .float = 3.5 },
+        .null,
+        .{ .string = "a\tb\nc\\d\re" },
+        .{ .bytes = &.{ 0xde, 0xad, 0xbe, 0xef } },
+    });
+    try std.testing.expectEqualStrings("42\tt\t3.5\t\\N\ta\\tb\\nc\\\\d\\re\t\\\\xdeadbeef\n", row_buf.items);
 }

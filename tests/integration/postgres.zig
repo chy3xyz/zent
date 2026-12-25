@@ -5876,3 +5876,128 @@ test "PostgreSQL: Tx.savepoint / savepointRollback / savepointRelease round-trip
     try testing.expect(rows.next() == null);
     try testing.expect(rows.nextError() == null);
 }
+
+fn isHeliosDB(drv: *zent.sql_postgres.PostgresDriver) bool {
+    var rows = drv.query("SELECT version()", &.{}) catch return false;
+    defer rows.deinit();
+    const row = rows.next() orelse return false;
+    const ver = row.getText(0) orelse return false;
+    return std.mem.indexOf(u8, ver, "HeliosDB") != null;
+}
+
+test "PostgreSQL: binary wire protocol (resultFormat=1) round-trips all scalar, bytea, jsonb, uuid, temporal, and numeric types" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+    if (isHeliosDB(&drv)) return error.SkipZigTest;
+
+    drv.setResultFormat(.binary);
+    defer drv.setResultFormat(.text);
+
+    var rows = try drv.query(
+        \\SELECT
+        \\  true,
+        \\  42::INT2,
+        \\  100000::INT4,
+        \\  9000000000000::INT8,
+        \\  1.5::FLOAT4,
+        \\  -3.14159265::FLOAT8,
+        \\  '-12345.6700'::NUMERIC(12,4),
+        \\  'hello world'::TEXT,
+        \\  '{"k":1}'::JSONB,
+        \\  'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID,
+        \\  '2025-01-15'::DATE,
+        \\  '2025-01-15 10:30:05.25'::TIMESTAMP,
+        \\  '\x00deadbeef'::BYTEA,
+        \\  NULL::INT4
+    , &.{});
+    defer rows.deinit();
+
+    const row = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(?bool, true), row.getBool(0));
+    try testing.expectEqual(@as(?i64, 42), row.getInt(1));
+    try testing.expectEqual(@as(?i64, 100000), row.getInt(2));
+    try testing.expectEqual(@as(?i64, 9_000_000_000_000), row.getInt(3));
+    try testing.expectApproxEqAbs(@as(f64, 1.5), row.getFloat(4).?, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, -3.14159265), row.getFloat(5).?, 1e-9);
+    try testing.expectEqualStrings("-12345.6700", row.getText(6).?);
+    try testing.expectEqualStrings("hello world", row.getText(7).?);
+    try testing.expectEqualStrings("{\"k\": 1}", row.getText(8).?);
+    try testing.expectEqualStrings("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", row.getText(9).?);
+    try testing.expectEqualStrings("2025-01-15", row.getText(10).?);
+    try testing.expectEqualStrings("2025-01-15 10:30:05.25", row.getText(11).?);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0xde, 0xad, 0xbe, 0xef }, row.getBlob(12).?);
+    try testing.expect(row.isNull(13));
+    try testing.expectEqual(zent.sql_driver.ColumnType.null, row.columnType(13));
+    try testing.expectEqual(zent.sql_driver.ColumnType.blob, row.columnType(12));
+    try testing.expect(rows.next() == null);
+    try testing.expect(rows.nextError() == null);
+}
+
+test "PostgreSQL: COPY FROM STDIN bulk ingestion and streaming CopyIn round-trip" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+    if (isHeliosDB(&drv)) return error.SkipZigTest;
+
+    _ = try drv.exec("DROP TABLE IF EXISTS zent_pg_copy_test", &.{});
+    _ = try drv.exec(
+        \\CREATE TABLE zent_pg_copy_test (
+        \\  id BIGINT PRIMARY KEY,
+        \\  active BOOLEAN NOT NULL,
+        \\  score DOUBLE PRECISION,
+        \\  note TEXT,
+        \\  raw BYTEA
+        \\)
+    , &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS zent_pg_copy_test", &.{}) catch {};
+
+    const cols = [_][]const u8{ "id", "active", "score", "note", "raw" };
+    const r0 = [_]zent.sql.Value{ .{ .int = 1 }, .{ .bool = true }, .{ .float = 9.5 }, .{ .string = "line1\nwith\ttab\\slash" }, .{ .bytes = "\x00\xde\xad" } };
+    const r1 = [_]zent.sql.Value{ .{ .int = 2 }, .{ .bool = false }, .null, .null, .null };
+    const batch = [_][]const zent.sql.Value{ &r0, &r1 };
+
+    const inserted = try drv.copyFrom("zent_pg_copy_test", &cols, &batch);
+    try testing.expectEqual(@as(usize, 2), inserted);
+
+    // Streaming CopyIn for a third row
+    {
+        var stream = try drv.beginCopyIn("zent_pg_copy_test", &cols);
+        defer stream.deinit();
+        try stream.writeRow(&.{ .{ .int = 3 }, .{ .bool = true }, .{ .float = 1.25 }, .{ .string = "streamed" }, .{ .bytes = "ok" } });
+        try testing.expectEqual(@as(usize, 1), try stream.finish());
+    }
+
+    // Abort mid-stream leaves connection healthy for subsequent queries
+    {
+        var aborted = try drv.beginCopyIn("zent_pg_copy_test", &cols);
+        defer aborted.deinit();
+        try aborted.writeRow(&.{ .{ .int = 99 }, .{ .bool = false }, .null, .{ .string = "rolled_back" }, .null });
+        aborted.abort();
+    }
+
+    var rows = try drv.query("SELECT id, active, score, note, raw FROM zent_pg_copy_test ORDER BY id", &.{});
+    defer rows.deinit();
+
+    const row1 = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(?i64, 1), row1.getInt(0));
+    try testing.expectEqual(@as(?bool, true), row1.getBool(1));
+    try testing.expectApproxEqAbs(@as(f64, 9.5), row1.getFloat(2).?, 1e-9);
+    try testing.expectEqualStrings("line1\nwith\ttab\\slash", row1.getText(3).?);
+    try testing.expectEqualSlices(u8, "\x00\xde\xad", row1.getBlob(4).?);
+
+    const row2 = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(?i64, 2), row2.getInt(0));
+    try testing.expectEqual(@as(?bool, false), row2.getBool(1));
+    try testing.expect(row2.isNull(2));
+    try testing.expect(row2.isNull(3));
+    try testing.expect(row2.isNull(4));
+
+    const row3 = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(?i64, 3), row3.getInt(0));
+    try testing.expectEqualStrings("streamed", row3.getText(3).?);
+    try testing.expectEqualSlices(u8, "ok", row3.getBlob(4).?);
+
+    try testing.expect(rows.next() == null);
+    try testing.expect(rows.nextError() == null);
+}

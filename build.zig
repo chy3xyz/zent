@@ -318,6 +318,46 @@ pub fn build(b: *std.Build) void {
     check_sql_step.dependOn(&run_check_sql.step);
 
     // -------------------------------------------------------------
+    // Example: gen_schema (SQL DDL / live DB -> Zig zent Schema)
+    // -------------------------------------------------------------
+    const gen_schema_cli_mod = b.createModule(.{
+        .root_source_file = b.path("examples/gen_schema/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    gen_schema_cli_mod.addImport("zent", zent_mod);
+    if (sqlite_c_mod) |sqlite_c| gen_schema_cli_mod.addImport("sqlite3_c", sqlite_c);
+    if (pg_c_mod) |m| gen_schema_cli_mod.addImport("pg_c", m);
+    if (my_c_mod) |m| gen_schema_cli_mod.addImport("mysql_c", m);
+    gen_schema_cli_mod.addImport("build_options", build_options_mod);
+    link.sqlite(gen_schema_cli_mod);
+    if (pg) |info| link.pg(gen_schema_cli_mod, info);
+    if (my) |info| link.mysql(gen_schema_cli_mod, info);
+
+    const gen_schema_mod = b.createModule(.{
+        .root_source_file = b.path("examples/gen_schema/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    gen_schema_mod.addImport("gen_schema_cli", gen_schema_cli_mod);
+    link.sqlite(gen_schema_mod);
+    if (pg) |info| link.pg(gen_schema_mod, info);
+    if (my) |info| link.mysql(gen_schema_mod, info);
+
+    const gen_schema_exe = b.addExecutable(.{
+        .name = "gen_schema",
+        .root_module = gen_schema_mod,
+    });
+    b.installArtifact(gen_schema_exe);
+
+    const run_gen_schema = b.addRunArtifact(gen_schema_exe);
+    run_gen_schema.addFileArg(b.path("examples/gen_schema/sample.sql"));
+    const gen_schema_step = b.step("run-gen-schema", "Generate Zig zent Schemas from examples/gen_schema/sample.sql");
+    gen_schema_step.dependOn(&run_gen_schema.step);
+
+    // -------------------------------------------------------------
     // Benchmarks
     // -------------------------------------------------------------
     const bench_mod = b.createModule(.{

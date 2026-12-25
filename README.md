@@ -177,6 +177,7 @@ zig build run-complex     # E-commerce demo with advanced SQL
 zig build run-pool        # Connection-pool demo
 zig build run-interceptor # Multi-tenant query-rewriting demo
 zig build run-check-sql   # Static raw-SQL validator CLI
+zig build run-gen-schema  # SQL DDL / live DB -> Zig schema reverse generator CLI
 zig build benchmark       # ReleaseFast micro-benchmarks
 ```
 
@@ -352,8 +353,8 @@ Most of a consumer's **first** build is `translate-c` over C driver headers (one
 - [x] Hooks, Privacy Policies, DataScopeFilter & Multi-Tenant Interceptors
 - [x] Production `ConnPool`, `ReadWritePool`, `ShardSet`, and Transactional `Outbox`
 - [x] Report DTOs (`Query.Modify` + `Scan`, `Update.Modify`) & Static SQL Checker (`checkStatement`)
-- [ ] CLI tool for SQL → Zig schema reverse generation
-- [ ] PostgreSQL binary wire protocol (`resultFormat=1`) & COPY bulk ingestion
+- [x] CLI tool & library API for SQL DDL / live DB → Zig schema reverse generation (`zent.migrate.reverse`, `gen_schema`)
+- [x] PostgreSQL binary wire protocol (`resultFormat=1`) & `COPY FROM STDIN` bulk ingestion (`PostgresDriver.copyFrom` / `beginCopyIn`)
 
 ---
 

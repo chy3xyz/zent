@@ -11,6 +11,7 @@ const DeclaredPgType = types_mod.DeclaredPgType;
 const ddl_mod = @import("migrate/ddl.zig");
 const introspect_mod = @import("migrate/introspect.zig");
 const drift_mod = @import("migrate/drift.zig");
+pub const reverse = @import("migrate/reverse.zig");
 // ------------------------------------------------------------------
 // Drift comparison, extracted (see `migrate/drift.zig`).
 // ------------------------------------------------------------------
