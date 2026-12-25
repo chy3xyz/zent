@@ -519,7 +519,25 @@ fn buildIncomingTable(comptime infos: []const TypeInfo) [infos.len][]const Incom
     }
 }
 
-fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdge) TypeInfo {
+fn pkFieldOf(comptime info: TypeInfo) ?FieldInfo {
+    comptime {
+        for (info.fields) |f| {
+            if (std.mem.eql(u8, f.name, info.pk_field)) return f;
+        }
+        return null;
+    }
+}
+
+fn findTargetPkField(comptime all_infos: []const TypeInfo, comptime target_name: []const u8) ?FieldInfo {
+    comptime {
+        for (all_infos) |ti| {
+            if (std.mem.eql(u8, ti.name, target_name)) return pkFieldOf(ti);
+        }
+        return null;
+    }
+}
+
+fn addEdgeFields(comptime all_infos: []const TypeInfo, comptime info: TypeInfo, comptime incoming: []const IncomingEdge) TypeInfo {
     comptime {
         // A hub entity (every other entity To-edges it) runs the incoming loop
         // once per incoming edge over a field list that grows with each
@@ -544,16 +562,19 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
                     }
                 }
                 if (exists) continue;
+                const ref_pk = findTargetPkField(all_infos, e.target_name);
                 fields = fields ++ &[_]FieldInfo{FieldInfo{
                     .name = fk_col_name,
                     .column_name = fk_col_name,
-                    .field_type = .int,
-                    .zig_type = i64,
-                    .sql_type = "INTEGER",
+                    .field_type = if (ref_pk) |pk| pk.field_type else .int,
+                    .zig_type = if (ref_pk) |pk| pk.zig_type else i64,
+                    .sql_type = if (ref_pk) |pk| pk.sql_type else "INTEGER",
+                    .max_length = if (ref_pk) |pk| pk.max_length else null,
+                    .sql_type_override = if (ref_pk) |pk| pk.sql_type_override else null,
                     .optional = !e.required,
                     .nillable = false,
                     .unique = e.relation == .o2o,
-                    .immutable = false,
+                    .immutable = e.immutable,
                     .default = .none,
                     .validators = &.{},
                     .enum_values = &.{},
@@ -584,7 +605,7 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
             }
             if (has_from_inverse) continue;
 
-            if (e.relation == .o2m or e.relation == .o2o) {
+            if ((e.relation == .o2m or e.relation == .o2o) and e.through == null) {
                 const fk_col_name = e.field_name orelse toSnakeCase(other_info.name) ++ "_id";
                 var exists = false;
                 for (fields) |f| {
@@ -594,16 +615,19 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
                     }
                 }
                 if (!exists) {
+                    const ref_pk = pkFieldOf(other_info);
                     fields = fields ++ &[_]FieldInfo{FieldInfo{
                         .name = fk_col_name,
                         .column_name = fk_col_name,
-                        .field_type = .int,
-                        .zig_type = i64,
-                        .sql_type = "INTEGER",
+                        .field_type = if (ref_pk) |pk| pk.field_type else .int,
+                        .zig_type = if (ref_pk) |pk| pk.zig_type else i64,
+                        .sql_type = if (ref_pk) |pk| pk.sql_type else "INTEGER",
+                        .max_length = if (ref_pk) |pk| pk.max_length else null,
+                        .sql_type_override = if (ref_pk) |pk| pk.sql_type_override else null,
                         .optional = false,
                         .nillable = false,
                         .unique = e.relation == .o2o,
-                        .immutable = false,
+                        .immutable = e.immutable,
                         .default = .none,
                         .validators = &.{},
                         .enum_values = &.{},
@@ -637,7 +661,7 @@ fn addEdgeFieldsToAll(comptime infos: []const TypeInfo) []const TypeInfo {
         const incoming = buildIncomingTable(infos);
         var result: [infos.len]TypeInfo = undefined;
         for (infos, 0..) |info, i| {
-            result[i] = addEdgeFields(info, incoming[i]);
+            result[i] = addEdgeFields(infos, info, incoming[i]);
         }
         const result_const = result;
         return &result_const;
@@ -1218,7 +1242,7 @@ test "Graph stress: 300-entity graph instantiates Client, Entity and predicates"
     // One predicate-namespace generation, including the edge predicates that
     // lower through buildEdgeStep.
     const preds = comptime @import("predicate.zig").makePredicates(infos, infos[200]);
-    try std.testing.expect(preds.HasHub() == .exists_fn);
+    try std.testing.expect(preds.HasHub() == .has_neighbors_with);
     try std.testing.expect(preds.valueEQ(.{ .string = "x" }) == .eq);
 }
 
@@ -1426,4 +1450,69 @@ test "Pass 28 graph: M2O Unique From FK is non-unique and self-ref To is not M2M
 
     // Self-referencing To("children", Node) must stay O2M, not become M2M.
     try std.testing.expectEqual(edge_mod.Relation.o2m, node_info.edges[0].relation);
+}
+
+test "Track1 graph: one-sided To.Through does not inject FK, UUID PK FK inherits type, Immutable propagates" {
+    const S = struct {
+        const ThroughJoin = struct {
+            pub const schema_name = "T1ThroughJoin";
+            pub const fields: []const field_mod.Field = &.{field_mod.Int("weight")};
+            pub const edges: []const edge_mod.Edge = &.{};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Tag = struct {
+            pub const schema_name = "T1Tag";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("name")};
+            pub const edges: []const edge_mod.Edge = &.{};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Article = struct {
+            pub const schema_name = "T1Article";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("title")};
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("tags", Tag).Through(ThroughJoin),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const UuidUser = struct {
+            pub const schema_name = "T1UuidUser";
+            pub const fields: []const field_mod.Field = &.{
+                field_mod.UUID("id"),
+                field_mod.String("name"),
+            };
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("posts", UuidPost),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const UuidPost = struct {
+            pub const schema_name = "T1UuidPost";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("title")};
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.From("author", UuidUser).Ref("posts").Unique().Immutable(),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.ThroughJoin, S.Tag, S.Article, S.UuidUser, S.UuidPost });
+    const tag_info = g.types[1];
+    const post_info = g.types[4];
+
+    // Bug #8: one-sided To.Through must NOT inject t1_article_id on Tag.
+    inline for (tag_info.fields) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f.name, "t1_article_id"));
+    }
+
+    // Bug #9 & #13: synthesized author_id inherits UUID type and Immutable().
+    var found_author_fk = false;
+    inline for (post_info.fields) |f| {
+        if (std.mem.eql(u8, f.name, "author_id")) {
+            found_author_fk = true;
+            try std.testing.expectEqual(field_mod.FieldType.uuid, f.field_type);
+            try std.testing.expect(f.zig_type == []const u8);
+            try std.testing.expect(f.immutable);
+        }
+    }
+    try std.testing.expect(found_author_fk);
 }

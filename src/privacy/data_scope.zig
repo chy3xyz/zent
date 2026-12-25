@@ -50,6 +50,10 @@ const deny_pred: sql.Predicate = sql.Raw("1 = 0");
 /// pass its address via `PrivacyContext.extra`, and keep it alive for the
 /// duration of the queries - the injected predicate borrows from it.
 pub const DataScopeFilter = struct {
+    const state_uninit: u8 = 0;
+    const state_initializing: u8 = 1;
+    const state_ready: u8 = 2;
+
     scope: DataScope = .self_,
     user_id: i64 = 0,
     self_dept_id: i64 = 0,
@@ -61,11 +65,13 @@ pub const DataScopeFilter = struct {
     user_column: []const u8 = "user_id",
     pred: ?sql.Predicate = null,
     value_buf: [max_dept_ids]sql.Value = undefined,
+    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(state_uninit),
 
     /// Configure the scope. `dept_column`/`user_column` are the table columns
-    /// the scope applies to. The predicate is materialized lazily by
-    /// `ensurePred` so IN-value slices point into this instance's own buffer
-    /// (safe across the init() return copy).
+    /// the scope applies to. The predicate is materialized by `context()` (or
+    /// lazily by `ensurePred`, synchronized with an atomic state machine) so
+    /// IN-value slices point into this instance's own buffer (safe across the
+    /// init() return copy).
     pub fn init(
         comptime dept_column: []const u8,
         comptime user_column: []const u8,
@@ -86,9 +92,31 @@ pub const DataScopeFilter = struct {
         };
     }
 
-    /// Materialize the scope predicate on this instance (idempotent).
+    /// Materialize the scope predicate on this instance (idempotent and
+    /// thread-safe so a shared `DataScopeFilter` can be queried concurrently
+    /// even when a caller bypasses `context()` and sets `.extra = &scope`).
     pub fn ensurePred(self: *DataScopeFilter) void {
-        if (self.pred != null) return;
+        if (self.state.load(.acquire) == state_ready) return;
+
+        while (true) {
+            if (self.state.cmpxchgStrong(
+                state_uninit,
+                state_initializing,
+                .acquire,
+                .monotonic,
+            ) == null) {
+                defer self.state.store(state_ready, .release);
+                self.materializePred();
+                return;
+            }
+            while (self.state.load(.acquire) == state_initializing) {
+                std.atomic.spinLoopHint();
+            }
+            if (self.state.load(.acquire) == state_ready) return;
+        }
+    }
+
+    fn materializePred(self: *DataScopeFilter) void {
         switch (self.scope) {
             .all => {},
             .self_ => self.pred = sql.EQ(self.user_column, .{ .int = self.user_id }),
@@ -163,12 +191,14 @@ pub const DataScopeFilter = struct {
     }
 
     /// Build a `PrivacyContext` that carries this filter, ready for
-    /// `client.withContext(ctx)`.
+    /// `client.withContext(ctx)`. Materializes the predicate eagerly so the
+    /// filter is immutable before concurrent queries share it.
     pub fn context(self: *DataScopeFilter, opts: struct {
         user_id: ?i64 = null,
         tenant_id: ?i64 = null,
         role: ?[]const u8 = null,
     }) rtp.PrivacyContext {
+        self.ensurePred();
         return .{
             .user_id = opts.user_id,
             .tenant_id = opts.tenant_id,
@@ -719,5 +749,161 @@ test "DataScopePolicy denies a context that carries no filter" {
         _ = try cb.setFieldValue("dept_id", @as(i64, 3));
         _ = try cb.setFieldValue("title", "blocked-wide");
         try testing.expectError(error.PrivacyDenied, cb.Save());
+    }
+}
+
+test "DataScopeFilter concurrent queries are race-free via context() and direct .extra" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const deinitEntity = @import("../codegen/entity.zig").deinitEntity;
+
+    const ConcurrentDoc = Schema("ConcurrentScopedDoc", .{
+        .table_name = "concurrent_scoped_doc",
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.Int("owner_id"),
+            field.Int("dept_id"),
+            field.String("title"),
+        },
+        .policy = Policy,
+    });
+    const info = comptime fromSchema(ConcurrentDoc);
+    const infos = &[_]TypeInfo{info};
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+
+    const Client = @import("../codegen/client.zig").EntityClient(infos, info);
+    const base = Client.init(allocator, driver.asDriver());
+
+    var seed_scope = DataScopeFilter.init("dept_id", "owner_id", .all, .{});
+    const seed_client = base.withContext(seed_scope.context(.{ .tenant_id = 1 }));
+    inline for (.{
+        .{ .dept = 3, .title = "d3" },
+        .{ .dept = 9, .title = "d9" },
+        .{ .dept = 42, .title = "hidden" },
+    }) |item| {
+        var b = try seed_client.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 1));
+        _ = try b.setFieldValue("owner_id", @as(i64, 1));
+        _ = try b.setFieldValue("dept_id", @as(i64, item.dept));
+        _ = try b.setFieldValue("title", item.title);
+        var row = try b.Save();
+        deinitEntity(infos, info, &row, allocator);
+    }
+
+    const Worker = struct {
+        client: Client,
+        alloc: std.mem.Allocator,
+        ready: *std.atomic.Value(usize),
+        go: *std.atomic.Value(bool),
+        failures: *std.atomic.Value(usize),
+
+        fn run(self: *@This()) void {
+            _ = self.ready.fetchAdd(1, .release);
+            while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..16) |_| {
+                var q = self.client.Query();
+                defer q.deinit();
+                var rows = q.All() catch {
+                    _ = self.failures.fetchAdd(1, .monotonic);
+                    return;
+                };
+                defer {
+                    for (rows.items) |*e| deinitEntity(infos, info, e, self.alloc);
+                    rows.deinit();
+                }
+                if (rows.items.len != 2) {
+                    _ = self.failures.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+
+    const allowed = [_]i64{ 3, 9 };
+
+    // Case 1: via context() (eagerly materialized before threads start).
+    {
+        var scope = DataScopeFilter.init("dept_id", "owner_id", .dept_custom, .{ .dept_ids = &allowed });
+        const ctx = scope.context(.{ .user_id = 1, .tenant_id = 1 });
+        // Already materialized before any worker starts.
+        try testing.expectEqual(DataScopeFilter.state_ready, scope.state.load(.acquire));
+
+        const scoped_client = base.withContext(ctx);
+        var ready = std.atomic.Value(usize).init(0);
+        var go = std.atomic.Value(bool).init(false);
+        var failures = std.atomic.Value(usize).init(0);
+
+        const n_threads = 4;
+        var workers: [n_threads]Worker = undefined;
+        var threads: [n_threads]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (&workers, &threads) |*w, *t| {
+            w.* = .{
+                .client = scoped_client,
+                .alloc = allocator,
+                .ready = &ready,
+                .go = &go,
+                .failures = &failures,
+            };
+            t.* = std.Thread.spawn(.{}, Worker.run, .{w}) catch |err| {
+                go.store(true, .release);
+                for (threads[0..spawned]) |*jt| jt.join();
+                return err;
+            };
+            spawned += 1;
+        }
+        while (ready.load(.acquire) < n_threads) std.atomic.spinLoopHint();
+        go.store(true, .release);
+        for (&threads) |*t| t.join();
+        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+    }
+
+    // Case 2: direct `.extra = &scope` bypassing context(), racing all 4
+    // threads into lazy ensurePred() simultaneously.
+    {
+        var scope = DataScopeFilter.init("dept_id", "owner_id", .dept_custom, .{ .dept_ids = &allowed });
+        try testing.expectEqual(DataScopeFilter.state_uninit, scope.state.load(.acquire));
+        const direct_client = base.withContext(.{
+            .user_id = 1,
+            .tenant_id = 1,
+            .extra = @ptrCast(&scope),
+        });
+
+        var ready = std.atomic.Value(usize).init(0);
+        var go = std.atomic.Value(bool).init(false);
+        var failures = std.atomic.Value(usize).init(0);
+
+        const n_threads = 4;
+        var workers: [n_threads]Worker = undefined;
+        var threads: [n_threads]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (&workers, &threads) |*w, *t| {
+            w.* = .{
+                .client = direct_client,
+                .alloc = allocator,
+                .ready = &ready,
+                .go = &go,
+                .failures = &failures,
+            };
+            t.* = std.Thread.spawn(.{}, Worker.run, .{w}) catch |err| {
+                go.store(true, .release);
+                for (threads[0..spawned]) |*jt| jt.join();
+                return err;
+            };
+            spawned += 1;
+        }
+        while (ready.load(.acquire) < n_threads) std.atomic.spinLoopHint();
+        go.store(true, .release);
+        for (&threads) |*t| t.join();
+        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+        try testing.expectEqual(DataScopeFilter.state_ready, scope.state.load(.acquire));
     }
 }

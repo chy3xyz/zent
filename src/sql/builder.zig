@@ -41,6 +41,23 @@ pub const Builder = struct {
     /// A plain `?` dialect ignores this (its placeholders carry no number), and
     /// the default of 0 keeps every existing output byte-identical.
     arg_base: usize = 0,
+    /// Outer table/alias qualifier for correlated EXISTS subqueries
+    /// (`.has_neighbors_with`, `.exists_fn`, `.not_exists_fn`) when rendered
+    /// under `appendQualifiedPred`. `null` correlates against `step.from_table`.
+    parent_qual: ?[]const u8 = null,
+    /// Monotonic counter for unique self-referencing subquery aliases
+    /// (`__t`, `__t1`, `__t2`, ...), preventing alias collisions in nested self-refs.
+    subquery_alias_seq: usize = 0,
+
+    /// Allocate the next unique alias for a self-referencing subquery.
+    /// Returns `"__t"` when `seq == 0` so single-level output stays unchanged,
+    /// and `"__t1"`, `"__t2"`, ... for deeper or subsequent self-refs.
+    pub fn nextSubqueryAlias(self: *Builder, buf: *[16]u8) []const u8 {
+        const seq = self.subquery_alias_seq;
+        self.subquery_alias_seq += 1;
+        if (seq == 0) return "__t";
+        return std.fmt.bufPrint(buf, "__t{d}", .{seq}) catch "__t";
+    }
 
     /// Cannot fail: the two capacities below are an optimization, and a
     /// failure here falls back to empty lists whose first append reports the
@@ -142,17 +159,16 @@ pub const Builder = struct {
         b.buffer.appendAssumeCapacity(quote);
     }
 
-    /// Render an identifier, honoring the `qualifier.name` dotted form as
-    /// `"qualifier"."name"` (single-part names stay `"name"`). Predicates
-    /// commonly reference joined columns like `group.name`, which must not be
-    /// quoted as one literal identifier.
+    /// Render an identifier, honoring dotted forms like `qualifier.name` or
+    /// `schema.table.column` by quoting each dot-separated segment individually
+    /// (`"schema"."table"."column"`). Single-part names stay `"name"`.
     pub fn qualifiedIdent(b: *Builder, name: []const u8) !void {
-        if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
-            try b.ident(name[0..dot]);
-            try b.writeByte('.');
-            try b.ident(name[dot + 1 ..]);
-        } else {
-            try b.ident(name);
+        var it = std.mem.splitScalar(u8, name, '.');
+        var first = true;
+        while (it.next()) |part| {
+            if (!first) try b.writeByte('.');
+            first = false;
+            try b.ident(part);
         }
     }
 
@@ -790,16 +806,25 @@ pub fn appendQualifiedPred(b: *Builder, pred: Predicate, qualifier: ?[]const u8)
             try b.writeByte(')');
         },
         .exists_fn => |f| {
+            const prev_qual = b.parent_qual;
+            b.parent_qual = qualifier;
+            defer b.parent_qual = prev_qual;
             try b.writeString("EXISTS (");
             try f(b);
             try b.writeByte(')');
         },
         .not_exists_fn => |f| {
+            const prev_qual = b.parent_qual;
+            b.parent_qual = qualifier;
+            defer b.parent_qual = prev_qual;
             try b.writeString("NOT EXISTS (");
             try f(b);
             try b.writeByte(')');
         },
         .has_neighbors_with => |h| {
+            const prev_qual = b.parent_qual;
+            b.parent_qual = qualifier;
+            defer b.parent_qual = prev_qual;
             try b.writeString("EXISTS (");
             try h.render(b, h.step, h.preds, h.soft_delete);
             try b.writeByte(')');
@@ -1635,11 +1660,16 @@ pub const Selector = struct {
 
     pub fn forUpdate(s: *Selector) *Selector {
         s.for_update = true;
+        s.for_share = false;
         return s;
     }
 
     pub fn forShare(s: *Selector) *Selector {
         s.for_share = true;
+        s.for_update = false;
+        s.for_update_of = null;
+        s.skip_locked = false;
+        s.nowait = false;
         return s;
     }
 
@@ -1654,6 +1684,7 @@ pub const Selector = struct {
 
     pub fn forUpdateWith(s: *Selector, opts: LockOpts) *Selector {
         s.for_update = true;
+        s.for_share = false;
         s.for_update_of = opts.of;
         s.skip_locked = opts.skip_locked;
         s.nowait = opts.nowait;
@@ -1661,6 +1692,7 @@ pub const Selector = struct {
     }
 
     fn writeLockSuffix(s: *Selector) !void {
+        if (s.skip_locked and s.nowait) return error.ConflictingLockOptions;
         if (s.for_update) {
             try s.b.writeString(" FOR UPDATE");
         } else if (s.for_share) {
@@ -1721,12 +1753,29 @@ pub const Selector = struct {
     fn writeStatement(s: *Selector) !void {
         s.b.buffer.clearRetainingCapacity();
         s.b.args.clearRetainingCapacity();
+        s.b.subquery_alias_seq = 0;
         if (s.ctes.items.len > 0) {
             try s.b.writeString("WITH ");
             for (s.ctes.items, 0..) |cte, i| {
                 if (i > 0) try s.b.writeString(", ");
                 try s.b.ident(cte.name);
-                try s.b.writeString(" AS (");
+                if (cte.columns) |cols| {
+                    if (cols.len > 0) {
+                        try s.b.writeString(" (");
+                        for (cols, 0..) |col, ci| {
+                            if (ci > 0) try s.b.writeString(", ");
+                            try s.b.ident(col);
+                        }
+                        try s.b.writeByte(')');
+                    }
+                }
+                try s.b.writeString(" AS ");
+                if (cte.materialized) |mat| {
+                    if (s.b.dialect.kind() != .mysql) {
+                        try s.b.writeString(if (mat) "MATERIALIZED " else "NOT MATERIALIZED ");
+                    }
+                }
+                try s.b.writeByte('(');
                 // Merge the subquery's args first so placeholders align,
                 // then rebase PostgreSQL $N placeholders in the CTE SQL.
                 const arg_offset = s.b.arg_base + s.b.args.items.len;
@@ -2245,6 +2294,7 @@ pub const UpdateBuilder = struct {
     fn writeStatement(u: *UpdateBuilder) !void {
         u.b.buffer.clearRetainingCapacity();
         u.b.args.clearRetainingCapacity();
+        u.b.subquery_alias_seq = 0;
         const mysql_join = u.b.dialect.kind() == .mysql;
         if (!mysql_join) {
             // PostgreSQL and SQLite render joined UPDATE via `FROM ... WHERE ...`,
@@ -2331,19 +2381,108 @@ pub const UpdateBuilder = struct {
     }
 };
 
-/// Render an expression with `?` placeholders, replacing each `?` with the
-/// dialect placeholder and binding the matching arg (SET args come before
-/// WHERE args, matching SQL order).
+/// Render an expression with `?` placeholders, replacing each unquoted `?`
+/// with the dialect placeholder and binding the matching arg (SET args come
+/// before WHERE args, matching SQL order).
+///
+/// Scans lexically so `?` inside string/identifier quotes (`'...'` with `''`,
+/// plus `\'` on MySQL or PostgreSQL `E'...'`, `"..."`, `` `...` ``), line
+/// comments (`--...\n`, and `#...\n` on MySQL), block comments (`/* ... */`,
+/// nested on PostgreSQL), and PostgreSQL dollar-quoted strings
+/// (`$$...$$`, `$tag$...$tag$`) is copied verbatim and never treated as a
+/// parameter placeholder.
 pub fn appendExprWithArgs(b: *Builder, expr: []const u8, args: []const Value) !void {
+    const dk = b.dialect.kind();
     var arg_idx: usize = 0;
     var start: usize = 0;
-    for (expr, 0..) |c, i| {
-        if (c == '?') {
-            try b.writeString(expr[start..i]);
-            if (arg_idx >= args.len) return error.ExprArgMismatch;
-            try b.arg(args[arg_idx]);
-            arg_idx += 1;
-            start = i + 1;
+    var i: usize = 0;
+    while (i < expr.len) {
+        const ch = expr[i];
+        switch (ch) {
+            '?' => {
+                try b.writeString(expr[start..i]);
+                if (arg_idx >= args.len) return error.ExprArgMismatch;
+                try b.arg(args[arg_idx]);
+                arg_idx += 1;
+                i += 1;
+                start = i;
+            },
+            '\'', '"', '`' => {
+                const quote = ch;
+                const allow_backslash = quote == '\'' and (dk == .mysql or
+                    (dk == .postgres and i > 0 and (expr[i - 1] == 'E' or expr[i - 1] == 'e') and
+                        (i == 1 or !isSqlIdentChar(expr[i - 2]))));
+                i += 1;
+                while (i < expr.len) {
+                    const c = expr[i];
+                    i += 1;
+                    if (allow_backslash and c == '\\' and i < expr.len) {
+                        i += 1;
+                        continue;
+                    }
+                    if (c == quote) {
+                        if (i < expr.len and expr[i] == quote) {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            },
+            '-' => {
+                if (i + 1 < expr.len and expr[i + 1] == '-') {
+                    i += 2;
+                    while (i < expr.len and expr[i] != '\n') : (i += 1) {}
+                    if (i < expr.len) i += 1;
+                } else {
+                    i += 1;
+                }
+            },
+            '#' => {
+                if (dk == .mysql) {
+                    i += 1;
+                    while (i < expr.len and expr[i] != '\n') : (i += 1) {}
+                    if (i < expr.len) i += 1;
+                } else {
+                    i += 1;
+                }
+            },
+            '/' => {
+                if (i + 1 < expr.len and expr[i + 1] == '*') {
+                    i += 2;
+                    var depth: usize = 1;
+                    while (i < expr.len and depth > 0) {
+                        if (dk == .postgres and expr[i] == '/' and i + 1 < expr.len and expr[i + 1] == '*') {
+                            depth += 1;
+                            i += 2;
+                        } else if (expr[i] == '*' and i + 1 < expr.len and expr[i + 1] == '/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            },
+            '$' => {
+                if (dk == .postgres and (i == 0 or !isSqlIdentChar(expr[i - 1]))) {
+                    if (matchDollarQuoteTag(expr, i)) |tag_end| {
+                        const tag = expr[i..tag_end];
+                        if (std.mem.indexOfPos(u8, expr, tag_end, tag)) |close_pos| {
+                            i = close_pos + tag.len;
+                        } else {
+                            i = expr.len;
+                        }
+                        continue;
+                    }
+                }
+                i += 1;
+            },
+            else => {
+                i += 1;
+            },
         }
     }
     try b.writeString(expr[start..]);
@@ -2402,6 +2541,7 @@ pub const DeleteBuilder = struct {
     fn writeStatement(d: *DeleteBuilder) !void {
         d.b.buffer.clearRetainingCapacity();
         d.b.args.clearRetainingCapacity();
+        d.b.subquery_alias_seq = 0;
         try d.b.writeString("DELETE FROM ");
         try d.b.ident(d.table);
         if (d.wheres.items.len > 0) {
@@ -2502,6 +2642,12 @@ pub const BulkUpdateBuilder = struct {
     pub fn set(u: *BulkUpdateBuilder, column: []const u8, value: Value) !*BulkUpdateBuilder {
         if (u.rows.items.len == 0) return error.NoFieldsToUpdate;
         var current = &u.rows.items[u.rows.items.len - 1];
+        for (current.sets.items) |*s| {
+            if (std.mem.eql(u8, s.column, column)) {
+                s.value = value;
+                return u;
+            }
+        }
         try current.sets.append(.{ .column = column, .value = value });
         return u;
     }
@@ -2512,6 +2658,7 @@ pub const BulkUpdateBuilder = struct {
     fn writeStatement(u: *BulkUpdateBuilder) !void {
         u.b.buffer.clearRetainingCapacity();
         u.b.args.clearRetainingCapacity();
+        u.b.subquery_alias_seq = 0;
         if (u.rows.items.len == 0) return;
 
         var columns = std.array_list.Managed([]const u8).init(u.b.allocator);
@@ -2651,6 +2798,7 @@ pub const BulkDeleteBuilder = struct {
         try d.requirePredicate();
         d.b.buffer.clearRetainingCapacity();
         d.b.args.clearRetainingCapacity();
+        d.b.subquery_alias_seq = 0;
 
         try d.b.writeString("DELETE FROM ");
         try d.b.ident(d.table);
@@ -3993,5 +4141,217 @@ test "Pass 24 builder regressions: Table.c alias, Join ON, Order qualified, idem
         _ = outer.from(Table("c1"));
         const full = try outer.query();
         try std.testing.expect(std.mem.indexOf(u8, full.sql, "\"x\" = $4") != null);
+    }
+}
+
+test "appendExprWithArgs skips quotes, comments, and PG dollar-quotes" {
+    const allocator = std.testing.allocator;
+
+    // 1. Single-quoted literal containing `?` + doubled quote escape + real arg.
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        try appendExprWithArgs(&b, "coalesce(note, 'missing?', 'it''s ?') = ?", &.{.{ .string = "ok" }});
+        try std.testing.expectEqualStrings("coalesce(note, 'missing?', 'it''s ?') = $1", b.query().sql);
+        try std.testing.expectEqual(@as(usize, 1), b.query().args.len);
+    }
+
+    // 2. PostgreSQL E'...' backslash-escaped quote + dollar-quoted strings + JSONB/quoted `?` literals + #> operator.
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        try appendExprWithArgs(
+            &b,
+            "E'it\\'s ?' || $$?$$ || $tag$still ?$tag$ || (meta #> '{a}') ->> '?' = ?",
+            &.{.{ .string = "v" }},
+        );
+        try std.testing.expectEqualStrings(
+            "E'it\\'s ?' || $$?$$ || $tag$still ?$tag$ || (meta #> '{a}') ->> '?' = $1",
+            b.query().sql,
+        );
+        try std.testing.expectEqual(@as(usize, 1), b.query().args.len);
+    }
+
+    // 3. Comments: `-- ?\n`, `/* ? */`, and PG nested `/* /* ? */ ? */`.
+    {
+        var b = Builder.init(allocator, Dialect.postgres);
+        defer b.deinit();
+        try appendExprWithArgs(&b, "-- ?\n/* ? /* ? */ ? */ \"col?\" = ?", &.{.{ .int = 9 }});
+        try std.testing.expectEqualStrings("-- ?\n/* ? /* ? */ ? */ \"col?\" = $1", b.query().sql);
+        try std.testing.expectEqual(@as(usize, 1), b.query().args.len);
+    }
+
+    // 4. MySQL backslash escape in '...', backtick identifier, and `# ?\n` comment.
+    {
+        var b = Builder.init(allocator, Dialect.mysql);
+        defer b.deinit();
+        try appendExprWithArgs(&b, "# ?\n`col?` = CONCAT('it\\'s ?', ?)", &.{.{ .string = "!" }});
+        try std.testing.expectEqualStrings("# ?\n`col?` = CONCAT('it\\'s ?', ?)", b.query().sql);
+        try std.testing.expectEqual(@as(usize, 1), b.query().args.len);
+    }
+
+    // 5. Quoted `?` is not a placeholder, so supplying an arg returns ExprArgMismatch.
+    {
+        var b = Builder.init(allocator, Dialect.sqlite);
+        defer b.deinit();
+        try std.testing.expectError(error.ExprArgMismatch, appendExprWithArgs(&b, "note = 'missing?'", &.{.{ .int = 1 }}));
+    }
+}
+
+test "Builder.qualifiedIdent quotes every dot-separated segment across dialects" {
+    const allocator = std.testing.allocator;
+
+    const cases = [_]struct { dialect: Dialect, expected: []const u8 }{
+        .{ .dialect = Dialect.sqlite, .expected = "\"analytics\".\"orders\".\"id\"" },
+        .{ .dialect = Dialect.postgres, .expected = "\"analytics\".\"orders\".\"id\"" },
+        .{ .dialect = Dialect.mysql, .expected = "`analytics`.`orders`.`id`" },
+    };
+    for (cases) |tc| {
+        var b = Builder.init(allocator, tc.dialect);
+        defer b.deinit();
+        try b.qualifiedIdent("analytics.orders.id");
+        try std.testing.expectEqualStrings(tc.expected, b.query().sql);
+    }
+}
+
+test "Selector CTE emits columns and materialized clauses" {
+    const allocator = std.testing.allocator;
+
+    // PostgreSQL: columns + MATERIALIZED + NOT MATERIALIZED.
+    {
+        var sub1 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer sub1.deinit();
+        _ = sub1.from(Table("orders"));
+        const q1 = try sub1.takeQuery();
+
+        var sub2 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer sub2.deinit();
+        _ = sub2.from(Table("users"));
+        const q2 = try sub2.takeQuery();
+
+        var outer = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "oid" }});
+        defer outer.deinit();
+        try outer.ctes.append(.{
+            .name = "recent",
+            .columns = &.{ "oid", "uid" },
+            .query = q1,
+            .materialized = true,
+        });
+        try outer.ctes.append(.{
+            .name = "active",
+            .columns = &.{},
+            .query = q2,
+            .materialized = false,
+        });
+        _ = outer.from(Table("recent"));
+        const full = try outer.query();
+        try std.testing.expectEqualStrings(
+            "WITH \"recent\" (\"oid\", \"uid\") AS MATERIALIZED (SELECT \"id\" FROM \"orders\"), \"active\" AS NOT MATERIALIZED (SELECT \"id\" FROM \"users\") SELECT \"oid\" FROM \"recent\"",
+            full.sql,
+        );
+    }
+
+    // SQLite: supports MATERIALIZED / NOT MATERIALIZED too.
+    {
+        var sub = try Select(allocator, Dialect.sqlite, &.{.{ .table = null, .name = "id" }});
+        defer sub.deinit();
+        _ = sub.from(Table("orders"));
+        const q = try sub.takeQuery();
+
+        var outer = try Select(allocator, Dialect.sqlite, &.{.{ .table = null, .name = "oid" }});
+        defer outer.deinit();
+        try outer.ctes.append(.{
+            .name = "recent",
+            .columns = &.{"oid"},
+            .query = q,
+            .materialized = true,
+        });
+        _ = outer.from(Table("recent"));
+        try std.testing.expectEqualStrings(
+            "WITH \"recent\" (\"oid\") AS MATERIALIZED (SELECT \"id\" FROM \"orders\") SELECT \"oid\" FROM \"recent\"",
+            (try outer.query()).sql,
+        );
+    }
+
+    // MySQL: emits columns, omits MATERIALIZED keyword (unsupported on MySQL).
+    {
+        var sub = try Select(allocator, Dialect.mysql, &.{.{ .table = null, .name = "id" }});
+        defer sub.deinit();
+        _ = sub.from(Table("orders"));
+        const q = try sub.takeQuery();
+
+        var outer = try Select(allocator, Dialect.mysql, &.{.{ .table = null, .name = "oid" }});
+        defer outer.deinit();
+        try outer.ctes.append(.{
+            .name = "recent",
+            .columns = &.{"oid"},
+            .query = q,
+            .materialized = true,
+        });
+        _ = outer.from(Table("recent"));
+        try std.testing.expectEqualStrings(
+            "WITH `recent` (`oid`) AS (SELECT `id` FROM `orders`) SELECT `oid` FROM `recent`",
+            (try outer.query()).sql,
+        );
+    }
+}
+
+test "BulkUpdateBuilder.set overwrites duplicate column on same row (last-write-wins)" {
+    const allocator = std.testing.allocator;
+    var u = BulkUpdateBuilder.init(allocator, Dialect.sqlite, "users");
+    defer u.deinit();
+
+    _ = try u.row(1);
+    _ = try u.set("name", .{ .string = "first" });
+    _ = try u.set("age", .{ .int = 20 });
+    _ = try u.set("name", .{ .string = "second" });
+    _ = try u.row(2);
+    _ = try u.set("name", .{ .string = "bob" });
+
+    const q = try u.query();
+    try std.testing.expectEqualStrings(
+        "UPDATE \"users\" SET \"name\" = CASE \"id\" WHEN ? THEN ? WHEN ? THEN ? ELSE \"name\" END, \"age\" = CASE \"id\" WHEN ? THEN ? ELSE \"age\" END WHERE \"id\" IN (?, ?)",
+        q.sql,
+    );
+    try std.testing.expectEqual(@as(usize, 8), q.args.len);
+    try std.testing.expectEqualStrings("second", q.args[1].string);
+    try std.testing.expectEqualStrings("bob", q.args[3].string);
+    try std.testing.expectEqual(@as(i64, 20), q.args[5].int);
+}
+
+test "Selector lock options reject SKIP LOCKED + NOWAIT and switch cleanly between forUpdate/forShare" {
+    const allocator = std.testing.allocator;
+
+    // SKIP LOCKED + NOWAIT together is a conflict on every dialect.
+    for ([_]Dialect{ Dialect.postgres, Dialect.mysql, Dialect.sqlite }) |d| {
+        var s = try Select(allocator, d, &.{.{ .table = null, .name = "id" }});
+        defer s.deinit();
+        _ = s.from(Table("users")).forUpdateWith(.{ .skip_locked = true, .nowait = true });
+        try std.testing.expectError(error.ConflictingLockOptions, s.query());
+    }
+
+    // forShare() after forUpdateWith(...) clears for_update and all lock modifiers.
+    {
+        var s = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer s.deinit();
+        _ = s.from(Table("users"))
+            .forUpdateWith(.{ .of = "users", .skip_locked = true })
+            .forShare();
+        try std.testing.expectEqualStrings("SELECT \"id\" FROM \"users\" FOR SHARE", (try s.query()).sql);
+    }
+
+    // forUpdate() and forUpdateWith() after forShare() clear for_share.
+    {
+        var s1 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer s1.deinit();
+        _ = s1.from(Table("users")).forShare().forUpdate();
+        try std.testing.expectEqualStrings("SELECT \"id\" FROM \"users\" FOR UPDATE", (try s1.query()).sql);
+        try std.testing.expect(!s1.for_share);
+
+        var s2 = try Select(allocator, Dialect.postgres, &.{.{ .table = null, .name = "id" }});
+        defer s2.deinit();
+        _ = s2.from(Table("users")).forShare().forUpdateWith(.{ .nowait = true });
+        try std.testing.expectEqualStrings("SELECT \"id\" FROM \"users\" FOR UPDATE NOWAIT", (try s2.query()).sql);
+        try std.testing.expect(!s2.for_share);
     }
 }

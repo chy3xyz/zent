@@ -303,6 +303,11 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
             return res.rows_affected;
         }
 
+        const ClaimBatch = struct {
+            entries: []Entry,
+            claimed_at: i64,
+        };
+
         /// Atomically claim up to `limit` pending rows for this dispatcher by
         /// flipping them to `processing` in the same statement (SQLite /
         /// PostgreSQL) or transaction (MySQL) that selects them, stamping
@@ -322,6 +327,14 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
         /// its own. Call `requeueStale` from a periodic sweeper to return such
         /// rows to `pending`.
         pub fn claim(allocator: std.mem.Allocator, client: anytype, limit: usize) ![]Entry {
+            return (try claimWithStamp(allocator, client, limit)).entries;
+        }
+
+        /// Internal claim returning both the claimed entries and the exact
+        /// `claimed_at` timestamp (epoch ms) written into the `claimed_at`
+        /// column for this batch, so `dispatch` can fence subsequent status
+        /// transitions against stale claims reclaimed by `requeueStale`.
+        fn claimWithStamp(allocator: std.mem.Allocator, client: anytype, limit: usize) !ClaimBatch {
             const d = @field(client, "driver");
             const dialect = d.dialect();
             const table = outbox_info.table_name;
@@ -350,7 +363,10 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                         .{ .int = limit_i64 },
                     });
                     defer rows.deinit();
-                    return try collectRows(allocator, rows);
+                    return .{
+                        .entries = try collectRows(allocator, rows),
+                        .claimed_at = now,
+                    };
                 },
                 .sqlite => {
                     const q = comptime std.fmt.comptimePrint(
@@ -368,7 +384,10 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                         .{ .int = limit_i64 },
                     });
                     defer rows.deinit();
-                    return try collectRows(allocator, rows);
+                    return .{
+                        .entries = try collectRows(allocator, rows),
+                        .claimed_at = now,
+                    };
                 },
                 // MySQL is the remaining built-in, and an unrecognised dialect
                 // lands with it exactly as the old `else` did: both take the
@@ -430,7 +449,40 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                 });
             }
             try tx.commit();
-            return claimed;
+            return .{
+                .entries = claimed,
+                .claimed_at = now,
+            };
+        }
+
+        /// Fenced status transition for a claimed outbox row. Updates only when
+        /// the row is still `processing` with the exact `claim_stamp` from this
+        /// worker's claim; returns `false` if another sweeper/dispatcher already
+        /// reclaimed or completed the row. Because `new_status` is always
+        /// `published`, `pending`, or `failed` (distinct from `processing`) and
+        /// `claimed_at` transitions from non-NULL to NULL, `rows_affected > 0`
+        /// is accurate on SQLite, PostgreSQL, and MySQL alike.
+        fn markFenced(
+            client: anytype,
+            id: i64,
+            claim_stamp: i64,
+            new_status: []const u8,
+            attempts: ?i64,
+            published_at: ?i64,
+        ) !bool {
+            const ec = @field(client, "outbox_message");
+            var b = ec.Update();
+            defer b.deinit();
+            _ = try b.setFieldValue("status", new_status);
+            if (attempts) |a| _ = try b.setFieldValue("attempts", a);
+            if (published_at) |p| _ = try b.setFieldValue("published_at", p);
+            _ = try b.setFieldValue("claimed_at", @as(?i64, null));
+            _ = try b.Where(.{
+                ec.predicates.idEQ(.{ .int = id }),
+                ec.predicates.statusEQ(.{ .string = Status.processing }),
+                ec.predicates.claimed_atEQ(.{ .int = claim_stamp }),
+            });
+            return (try b.Save()) > 0;
         }
 
         /// Duplicate every row of `rows` into an owned `[]Entry`. The caller
@@ -504,16 +556,20 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
             batch_size: usize,
             max_attempts: usize,
         ) !usize {
-            const entries = try claim(allocator, client, batch_size);
-            defer freeEntries(allocator, entries);
+            const batch = try claimWithStamp(allocator, client, batch_size);
+            defer freeEntries(allocator, batch.entries);
             var dispatched: usize = 0;
-            for (entries) |e| {
+            for (batch.entries) |e| {
                 publisher.call(publisher.ctx, e) catch |err| {
                     const next = e.attempts +| 1;
-                    if (next >= max_attempts) {
-                        try markFailed(allocator, client, e.id, next);
-                    } else {
-                        try requeue(allocator, client, e.id, next);
+                    const next_status = if (next >= max_attempts) Status.failed else Status.pending;
+                    const fenced = try markFenced(client, e.id, batch.claimed_at, next_status, next, null);
+                    if (!fenced) {
+                        zent_log.warn(
+                            "outbox: skipped {s} for row {d} (claim stamp {d} no longer active after publish error: {s})",
+                            .{ next_status, e.id, batch.claimed_at, @errorName(err) },
+                        );
+                        continue;
                     }
                     // The error is deliberately not propagated — one poison
                     // message must not abort the batch — but it is not
@@ -527,8 +583,15 @@ pub fn Outbox(comptime infos: []const TypeInfo, comptime outbox_info: TypeInfo) 
                     );
                     continue;
                 };
-                try markPublished(allocator, client, e.id, now_ms);
-                dispatched += 1;
+                const published = try markFenced(client, e.id, batch.claimed_at, Status.published, null, now_ms);
+                if (published) {
+                    dispatched += 1;
+                } else {
+                    zent_log.warn(
+                        "outbox: skipped markPublished for row {d} (claim stamp {d} no longer active)",
+                        .{ e.id, batch.claimed_at },
+                    );
+                }
             }
             return dispatched;
         }
@@ -1790,4 +1853,209 @@ test "outbox dispatch saturates attempts at maxInt(i64) without overflow" {
     try testing.expectEqual(@as(usize, 1), rows.items.len);
     try testing.expectEqualStrings(Status.failed, rows.items[0].status);
     try testing.expectEqual(std.math.maxInt(i64), rows.items[0].attempts);
+}
+
+test "outbox dispatch fences stale worker against reverting published or active claim" {
+    const allocator = testing.allocator;
+    const graph = comptime @import("../codegen/graph.zig").buildGraph(&.{ TestSchema.Product, OutboxMessage });
+    const infos = graph.types;
+    const OutboxOps = Outbox(infos, info);
+
+    var drv = try stress_sqlite.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try stress_migrate.migrateSchema(allocator, drv.asDriver(), infos);
+    const root = stress_client.makeClient(infos, allocator, drv.asDriver());
+
+    const OkPub = struct {
+        fn call(_: ?*anyopaque, _: Entry) anyerror!void {}
+    };
+
+    const InterleaveCtx = struct {
+        alloc: std.mem.Allocator,
+        client: *const @TypeOf(root),
+        worker_b_stamp: i64,
+        worker_a_should_fail: bool,
+        worker_b_only_claim: bool = false,
+        worker_b_claimed_at: i64 = 0,
+
+        fn workerACall(ctx: ?*anyopaque, e: Entry) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            // Simulate sweeper reclaiming Worker A's stale claim mid-publish.
+            const reclaimed = try OutboxOps.requeueStale(c.alloc, c.client.*, 0);
+            try testing.expectEqual(@as(usize, 1), reclaimed);
+
+            if (c.worker_b_only_claim) {
+                // Worker B claims the row and holds a newer claimed_at stamp.
+                const b_batch = try OutboxOps.claimWithStamp(c.alloc, c.client.*, 10);
+                defer OutboxOps.freeEntries(c.alloc, b_batch.entries);
+                try testing.expectEqual(@as(usize, 1), b_batch.entries.len);
+                const newer_stamp = b_batch.claimed_at + 1000;
+                _ = try c.client.driver.exec(
+                    "UPDATE \"" ++ info.table_name ++ "\" SET \"claimed_at\" = ? WHERE \"id\" = ?",
+                    &.{ .{ .int = newer_stamp }, .{ .int = e.id } },
+                );
+                c.worker_b_claimed_at = newer_stamp;
+            } else {
+                // Worker B claims and publishes the row before Worker A returns.
+                const b_dispatched = try OutboxOps.dispatch(
+                    c.alloc,
+                    c.client.*,
+                    c.worker_b_stamp,
+                    .{ .ctx = null, .call = OkPub.call },
+                    10,
+                    3,
+                );
+                try testing.expectEqual(@as(usize, 1), b_dispatched);
+            }
+
+            if (c.worker_a_should_fail) return error.PublisherDown;
+        }
+    };
+
+    // 1. Worker A fails (requeue path, max_attempts=3) after Worker B published:
+    //    row must stay `published`, not revert to `pending`.
+    {
+        const id = try OutboxOps.enqueue(root, 1000, .{
+            .aggregate_type = "order",
+            .aggregate_id = 1,
+            .event_type = "order.created",
+            .payload = "{}",
+        });
+        var ctx = InterleaveCtx{
+            .alloc = allocator,
+            .client = &root,
+            .worker_b_stamp = 9001,
+            .worker_a_should_fail = true,
+        };
+        const a_dispatched = try OutboxOps.dispatch(
+            allocator,
+            root,
+            5001,
+            .{ .ctx = &ctx, .call = InterleaveCtx.workerACall },
+            10,
+            3,
+        );
+        try testing.expectEqual(@as(usize, 0), a_dispatched);
+
+        var q = root.outbox_message.Query();
+        defer q.deinit();
+        _ = try q.Where(.{root.outbox_message.predicates.idEQ(.{ .int = id })});
+        var rows = try q.All();
+        defer root.outbox_message.deinitRows(&rows);
+        try testing.expectEqual(@as(usize, 1), rows.items.len);
+        try testing.expectEqualStrings(Status.published, rows.items[0].status);
+        try testing.expectEqual(@as(i64, 0), rows.items[0].attempts);
+        try testing.expectEqual(@as(i64, 9001), rows.items[0].published_at);
+        try testing.expect(rows.items[0].claimed_at == null);
+    }
+
+    // 2. Worker A fails (dead-letter path, max_attempts=1) after Worker B published:
+    //    row must stay `published`, not revert to `failed`.
+    {
+        const id = try OutboxOps.enqueue(root, 1001, .{
+            .aggregate_type = "order",
+            .aggregate_id = 2,
+            .event_type = "order.created",
+            .payload = "{}",
+        });
+        var ctx = InterleaveCtx{
+            .alloc = allocator,
+            .client = &root,
+            .worker_b_stamp = 9002,
+            .worker_a_should_fail = true,
+        };
+        const a_dispatched = try OutboxOps.dispatch(
+            allocator,
+            root,
+            5002,
+            .{ .ctx = &ctx, .call = InterleaveCtx.workerACall },
+            10,
+            1,
+        );
+        try testing.expectEqual(@as(usize, 0), a_dispatched);
+
+        var q = root.outbox_message.Query();
+        defer q.deinit();
+        _ = try q.Where(.{root.outbox_message.predicates.idEQ(.{ .int = id })});
+        var rows = try q.All();
+        defer root.outbox_message.deinitRows(&rows);
+        try testing.expectEqual(@as(usize, 1), rows.items.len);
+        try testing.expectEqualStrings(Status.published, rows.items[0].status);
+        try testing.expectEqual(@as(i64, 0), rows.items[0].attempts);
+        try testing.expectEqual(@as(i64, 9002), rows.items[0].published_at);
+        try testing.expect(rows.items[0].claimed_at == null);
+    }
+
+    // 3. Worker A succeeds after Worker B already published:
+    //    Worker A must not increment `dispatched` or overwrite `published_at`.
+    {
+        const id = try OutboxOps.enqueue(root, 1002, .{
+            .aggregate_type = "order",
+            .aggregate_id = 3,
+            .event_type = "order.created",
+            .payload = "{}",
+        });
+        var ctx = InterleaveCtx{
+            .alloc = allocator,
+            .client = &root,
+            .worker_b_stamp = 9003,
+            .worker_a_should_fail = false,
+        };
+        const a_dispatched = try OutboxOps.dispatch(
+            allocator,
+            root,
+            5003,
+            .{ .ctx = &ctx, .call = InterleaveCtx.workerACall },
+            10,
+            3,
+        );
+        try testing.expectEqual(@as(usize, 0), a_dispatched);
+
+        var q = root.outbox_message.Query();
+        defer q.deinit();
+        _ = try q.Where(.{root.outbox_message.predicates.idEQ(.{ .int = id })});
+        var rows = try q.All();
+        defer root.outbox_message.deinitRows(&rows);
+        try testing.expectEqual(@as(usize, 1), rows.items.len);
+        try testing.expectEqualStrings(Status.published, rows.items[0].status);
+        try testing.expectEqual(@as(i64, 9003), rows.items[0].published_at);
+        try testing.expect(rows.items[0].claimed_at == null);
+    }
+
+    // 4. Worker B holds an active `processing` claim with a newer `claimed_at`:
+    //    stale Worker A failing must not clobber Worker B's active claim.
+    {
+        const id = try OutboxOps.enqueue(root, 1003, .{
+            .aggregate_type = "order",
+            .aggregate_id = 4,
+            .event_type = "order.created",
+            .payload = "{}",
+        });
+        var ctx = InterleaveCtx{
+            .alloc = allocator,
+            .client = &root,
+            .worker_b_stamp = 0,
+            .worker_a_should_fail = true,
+            .worker_b_only_claim = true,
+        };
+        const a_dispatched = try OutboxOps.dispatch(
+            allocator,
+            root,
+            5004,
+            .{ .ctx = &ctx, .call = InterleaveCtx.workerACall },
+            10,
+            3,
+        );
+        try testing.expectEqual(@as(usize, 0), a_dispatched);
+
+        var q = root.outbox_message.Query();
+        defer q.deinit();
+        _ = try q.Where(.{root.outbox_message.predicates.idEQ(.{ .int = id })});
+        var rows = try q.All();
+        defer root.outbox_message.deinitRows(&rows);
+        try testing.expectEqual(@as(usize, 1), rows.items.len);
+        try testing.expectEqualStrings(Status.processing, rows.items[0].status);
+        try testing.expectEqual(@as(i64, 0), rows.items[0].attempts);
+        try testing.expectEqual(@as(?i64, ctx.worker_b_claimed_at), rows.items[0].claimed_at);
+    }
 }

@@ -318,15 +318,15 @@ pub fn ReadWritePool(comptime D: type) type {
             return .lagging;
         }
 
-        fn waitForReplica(self: *Self, index: usize) bool {
-            const budget = self.options.lsn_wait_ms;
-            if (budget == 0) return true;
-            // Monotonic deadline so a backward NTP wall-clock step cannot stall
-            // the polling loop.
-            const deadline_ns = driver.monotonicNs() +| (@as(i64, @intCast(budget)) * std.time.ns_per_ms);
+        fn waitForReplicaUntil(self: *Self, index: usize, deadline_ns: i64) bool {
             while (true) {
                 switch (self.replicaCaughtUpStatus(index)) {
-                    .caught_up => return true,
+                    .caught_up => {
+                        if (self.fail_counts[index].load(.monotonic) != 0) {
+                            self.noteReplicaSuccess(index);
+                        }
+                        return true;
+                    },
                     .failed => {
                         self.noteReplicaFailure(index);
                         return false;
@@ -424,27 +424,31 @@ pub fn ReadWritePool(comptime D: type) type {
                 .fail, .retry_other_replica => error.ReplicaUnavailable,
             };
 
-            if (self.options.lsn_wait_ms > 0 and !self.waitForReplica(idx)) {
-                return switch (self.options.on_replica_error) {
-                    .fallback_primary => null,
-                    .fail => error.ReplicaUnavailable,
-                    .retry_other_replica => blk: {
-                        var step: usize = 1;
-                        while (step < n) : (step += 1) {
-                            const peer = (idx + step) % n;
-                            if (self.isReplicaUnhealthy(peer)) {
-                                _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
-                                continue;
+            const budget = self.options.lsn_wait_ms;
+            if (budget > 0) {
+                // Monotonic deadline so a backward NTP wall-clock step cannot
+                // stall the polling loop, shared with `.retry_other_replica`
+                // peers so remaining budget is preserved when the first choice
+                // fails fast.
+                const deadline_ns = driver.monotonicNs() +| (@as(i64, @intCast(budget)) * std.time.ns_per_ms);
+                if (!self.waitForReplicaUntil(idx, deadline_ns)) {
+                    return switch (self.options.on_replica_error) {
+                        .fallback_primary => null,
+                        .fail => error.ReplicaUnavailable,
+                        .retry_other_replica => blk: {
+                            var step: usize = 1;
+                            while (step < n) : (step += 1) {
+                                const peer = (idx + step) % n;
+                                if (self.isReplicaUnhealthy(peer)) {
+                                    _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
+                                    continue;
+                                }
+                                if (self.waitForReplicaUntil(peer, deadline_ns)) break :blk peer;
                             }
-                            switch (self.replicaCaughtUpStatus(peer)) {
-                                .caught_up => break :blk peer,
-                                .failed => self.noteReplicaFailure(peer),
-                                .lagging => {},
-                            }
-                        }
-                        break :blk error.ReplicaUnavailable;
-                    },
-                };
+                            break :blk error.ReplicaUnavailable;
+                        },
+                    };
+                }
             }
 
             return idx;
@@ -939,4 +943,229 @@ test "ReadWritePool lsn_wait under retry_other_replica walks caught-up peer and 
     // readIndex() applies the same LSN wait and fallback policy as read().
     try testing.expectError(error.ReplicaUnavailable, rw_lag.readIndex());
     try testing.expectEqual(@as(?usize, 1), try rw_mixed.readIndex());
+}
+
+test "ReadWritePool retry_other_replica uses remaining lsn_wait_ms budget and caught_up clears fail_counts" {
+    const Dialect = @import("../base/dialect.zig").Dialect;
+    const Value = @import("../base/value.zig").Value;
+
+    const State = struct {
+        fail_probe: bool = false,
+        lag_probes_remaining: usize = 0,
+        probes_seen: usize = 0,
+    };
+
+    const MockPgDriver = struct {
+        const Self = @This();
+        state: *State,
+        lsn: []const u8 = "0/16B3748",
+
+        const MockRow = struct {
+            text: ?[]const u8 = null,
+            flag: ?bool = null,
+
+            fn getText(ptr: *anyopaque, idx: usize) ?[]const u8 {
+                if (idx != 0) return null;
+                return (@as(*const MockRow, @ptrCast(@alignCast(ptr)))).text;
+            }
+            fn getBool(ptr: *anyopaque, idx: usize) ?bool {
+                if (idx != 0) return null;
+                return (@as(*const MockRow, @ptrCast(@alignCast(ptr)))).flag;
+            }
+            fn getInt(_: *anyopaque, _: usize) ?i64 {
+                return null;
+            }
+            fn getFloat(_: *anyopaque, _: usize) ?f64 {
+                return null;
+            }
+            fn getBlob(_: *anyopaque, _: usize) ?[]const u8 {
+                return null;
+            }
+            fn isNull(_: *anyopaque, _: usize) bool {
+                return false;
+            }
+            fn columnCount(_: *anyopaque) usize {
+                return 1;
+            }
+            fn columnName(_: *anyopaque, _: usize) []const u8 {
+                return "v";
+            }
+            const vtable = driver.Row.VTable{
+                .getInt = getInt,
+                .getFloat = getFloat,
+                .getText = getText,
+                .getBlob = getBlob,
+                .getBool = getBool,
+                .isNull = isNull,
+                .columnCount = columnCount,
+                .columnName = columnName,
+            };
+        };
+
+        const MockRows = struct {
+            row: MockRow,
+            emitted: bool = false,
+            fn next(ptr: *anyopaque) ?driver.Row {
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                if (s.emitted) return null;
+                s.emitted = true;
+                return .{ .ptr = &s.row, .vtable = &MockRow.vtable };
+            }
+            fn deinit(ptr: *anyopaque) void {
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                testing.allocator.destroy(s);
+            }
+            const vtable = driver.Rows.VTable{
+                .next = next,
+                .deinit = deinit,
+            };
+        };
+
+        pub fn close(_: *Self) void {}
+        pub fn ping(_: *Self) !void {}
+        pub fn inTransaction(_: *Self) bool {
+            return false;
+        }
+        pub fn dialect(_: *Self) Dialect {
+            return Dialect.postgres;
+        }
+        pub fn asDriver(self: *Self) driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn execFn(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+            return .{ .rows_affected = 0, .last_insert_id = null };
+        }
+        fn queryFn(ptr: *anyopaque, _: ?*const driver.ExecutionContext, sql: []const u8, _: []const Value) driver.Error!driver.Rows {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (std.mem.indexOf(u8, sql, "pg_current_wal_lsn") != null) {
+                const st = testing.allocator.create(MockRows) catch return error.OutOfMemory;
+                st.* = .{ .row = .{ .text = self.lsn } };
+                return .{ .ptr = st, .vtable = &MockRows.vtable };
+            }
+            self.state.probes_seen += 1;
+            if (self.state.fail_probe) return error.DriverFailed;
+            const caught_up = if (self.state.lag_probes_remaining > 0) blk: {
+                self.state.lag_probes_remaining -= 1;
+                break :blk false;
+            } else true;
+            const st = testing.allocator.create(MockRows) catch return error.OutOfMemory;
+            st.* = .{ .row = .{ .flag = caught_up } };
+            return .{ .ptr = st, .vtable = &MockRows.vtable };
+        }
+        fn beginTxFn(_: *anyopaque) driver.Error!driver.Tx {
+            return error.DriverFailed;
+        }
+        fn beginSavepointFn(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+            return error.DriverFailed;
+        }
+        fn closeFn(_: *anyopaque) void {}
+        fn dialectFn(_: *anyopaque) Dialect {
+            return Dialect.postgres;
+        }
+        fn pingFn(_: *anyopaque) driver.Error!void {}
+        fn inTxFn(_: *anyopaque) bool {
+            return false;
+        }
+        const vtable = driver.Driver.VTable{
+            .exec = execFn,
+            .query = queryFn,
+            .beginTx = beginTxFn,
+            .close = closeFn,
+            .dialect = dialectFn,
+            .ping = pingFn,
+            .inTransaction = inTxFn,
+            .beginSavepoint = beginSavepointFn,
+        };
+    };
+
+    const Holder = struct {
+        var primary_state: State = .{};
+        var r0_state: State = .{};
+        var r1_state: State = .{};
+        fn openPrimary(_: std.mem.Allocator) !MockPgDriver {
+            return .{ .state = &primary_state };
+        }
+        fn openR0(_: std.mem.Allocator) !MockPgDriver {
+            return .{ .state = &r0_state };
+        }
+        fn openR1(_: std.mem.Allocator) !MockPgDriver {
+            return .{ .state = &r1_state };
+        }
+    };
+    Holder.primary_state = .{};
+    Holder.r0_state = .{ .fail_probe = true };
+    Holder.r1_state = .{ .lag_probes_remaining = 2 };
+
+    const Pool = pool_mod.ConnPool(MockPgDriver);
+    var primary = try Pool.init(testing.allocator, .{
+        .connect = Holder.openPrimary,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer primary.deinit();
+    var r0 = try Pool.init(testing.allocator, .{
+        .connect = Holder.openR0,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer r0.deinit();
+    var r1 = try Pool.init(testing.allocator, .{
+        .connect = Holder.openR1,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_retries = 0,
+        .health_check_on_borrow = false,
+    });
+    defer r1.deinit();
+
+    // (a) r0 fails immediately; r1 lags for 2 probes then catches up within
+    // the remaining lsn_wait_ms budget. r1 also starts with a prior transient
+    // failure that must be cleared once caught_up.
+    const reads = [_]*Pool{ &r0, &r1 };
+    var rw = try ReadWritePool(MockPgDriver).init(testing.allocator, &primary, &reads, .{
+        .sticky_ms = 0,
+        .lsn_wait_ms = 200,
+        .on_replica_error = .retry_other_replica,
+        .circuit_failures = 2,
+        .circuit_cooldown_ms = 60_000,
+    });
+    defer rw.deinit();
+    rw.noteWrite();
+    rw.noteReplicaFailure(1);
+    try testing.expectEqual(@as(u32, 1), rw.fail_counts[1].load(.acquire));
+
+    const picked = try rw.readIndex();
+    try testing.expectEqual(@as(?usize, 1), picked);
+    try testing.expectEqual(@as(usize, 3), Holder.r1_state.probes_seen);
+    // Peer caught up -> prior transient failure streak cleared.
+    try testing.expectEqual(@as(u32, 0), rw.fail_counts[1].load(.acquire));
+
+    // (b) Direct first-choice caught_up also clears prior fail_counts so
+    // non-consecutive transient failures do not accumulate into tripping.
+    Holder.r0_state = .{ .fail_probe = false, .lag_probes_remaining = 0 };
+    const single = [_]*Pool{&r0};
+    var rw_single = try ReadWritePool(MockPgDriver).init(testing.allocator, &primary, &single, .{
+        .sticky_ms = 0,
+        .lsn_wait_ms = 50,
+        .on_replica_error = .fail,
+        .circuit_failures = 2,
+        .circuit_cooldown_ms = 60_000,
+    });
+    defer rw_single.deinit();
+    rw_single.noteWrite();
+
+    rw_single.noteReplicaFailure(0);
+    try testing.expectEqual(@as(u32, 1), rw_single.fail_counts[0].load(.acquire));
+    try testing.expectEqual(@as(?usize, 0), try rw_single.readIndex());
+    try testing.expectEqual(@as(u32, 0), rw_single.fail_counts[0].load(.acquire));
+
+    // Another single failure must NOT trip the circuit (count is 1, not 2).
+    rw_single.noteReplicaFailure(0);
+    try testing.expectEqual(@as(u32, 1), rw_single.fail_counts[0].load(.acquire));
+    try testing.expect(!rw_single.isReplicaUnhealthy(0));
 }

@@ -32,9 +32,9 @@ pub const DecisionSet = struct {
     filters: [max_filters]*const anyopaque = undefined,
     filter_count: usize = 0,
 
-    /// Return the accumulated filter pointers as a slice.
-    pub fn getFilters(self: *const DecisionSet) []*const anyopaque {
-        return @constCast(self.filters[0..self.filter_count]);
+    /// Return the accumulated filter pointers as a read-only slice.
+    pub fn getFilters(self: *const DecisionSet) []const *const anyopaque {
+        return self.filters[0..self.filter_count];
     }
 };
 
@@ -329,4 +329,32 @@ test "evalPolicy: on_op allow restricts nothing, in either direction" {
     try std.testing.expectEqual(Decision.allow, evalPolicy(.{ .op = .create }, &rules).decision);
     try std.testing.expectEqual(Decision.allow, evalPolicy(.{ .op = .delete }, &rules).decision);
     try std.testing.expectEqual(@as(usize, 0), evalPolicy(.{ .op = .query }, &rules).filter_count);
+}
+
+test "DecisionSet.getFilters returns a read-only slice without const-cast" {
+    const M = struct {
+        var a: u8 = 1;
+        var b: u8 = 2;
+        fn p1(_: PrivacyContext) ?*const anyopaque {
+            return @ptrCast(&a);
+        }
+        fn p2(_: PrivacyContext) ?*const anyopaque {
+            return @ptrCast(&b);
+        }
+    };
+    const rules = comptime [_]Rule{
+        .allow,
+        .{ .filter = .{ .predicate = M.p1 } },
+        .{ .filter = .{ .predicate = M.p2 } },
+    };
+    const result = evalPolicy(.{ .op = .query }, &rules);
+    const filters = result.getFilters();
+    comptime {
+        if (@TypeOf(filters) != []const *const anyopaque) {
+            @compileError("DecisionSet.getFilters must return []const *const anyopaque");
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), filters.len);
+    try std.testing.expectEqual(@as(*const anyopaque, @ptrCast(&M.a)), filters[0]);
+    try std.testing.expectEqual(@as(*const anyopaque, @ptrCast(&M.b)), filters[1]);
 }

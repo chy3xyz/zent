@@ -527,7 +527,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        if (f.field_type == .json and f.zig_type != []const u8) {
+                        if (f.field_type == .json and f.zig_type != []const u8 and f.zig_type != []u8) {
                             needs_json = true;
                         }
                         if (f.immutable) @compileError("Field is immutable: " ++ field_name);
@@ -599,6 +599,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         pub fn AddEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
             comptime {
                 const edge = findEdgeInfo(info, edge_name);
+                if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
                 if (edge.relation != .m2m) {
                     @compileError("AddEdgeIDs requires an M2M edge (junction/through table): " ++ edge_name ++ " on " ++ info.name ++ ". A m2o/o2o edge is a single column on one of the two rows — use SetEdgeIDs (or ClearEdge) instead.");
                 }
@@ -612,6 +613,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         pub fn RemoveEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
             comptime {
                 const edge = findEdgeInfo(info, edge_name);
+                if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
                 if (edge.relation != .m2m) {
                     @compileError("RemoveEdgeIDs requires an M2M edge (junction/through table): " ++ edge_name ++ " on " ++ info.name ++ ". A m2o/o2o edge is a single column on one of the two rows — use SetEdgeIDs (or ClearEdge) instead.");
                 }
@@ -643,6 +645,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         pub fn SetEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
             const edge = comptime findEdgeInfo(info, edge_name);
             comptime {
+                if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
                 if (edge.kind == .to and (edge.relation == .o2m or edge.relation == .o2o)) {
                     checkDetachableFK(edge);
                 } else if (!(edge.kind == .from and (edge.relation == .m2o or edge.relation == .o2o))) {
@@ -672,6 +675,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         pub fn ClearEdge(self: *Self, comptime edge_name: []const u8) !*Self {
             comptime {
                 const edge = findEdgeInfo(info, edge_name);
+                if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
                 const writable = edge.relation == .m2m or
                     (edge.kind == .to and (edge.relation == .o2m or edge.relation == .o2o)) or
                     (edge.kind == .from and (edge.relation == .m2o or edge.relation == .o2o));
@@ -993,10 +997,10 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
 
             if (version_field) |vf| {
                 if (version_locked) {
-                    const expr = try self.allocator.alloc(u8, vf.column_name.len + 4);
+                    var qbuf: [128]u8 = undefined;
+                    const qcol = self.driver.dialect().quoteIdent(&qbuf, vf.column_name) catch |err| return mapBuildError(err);
+                    const expr = try self.allocator.print("{s} + 1", .{qcol});
                     defer self.allocator.free(expr);
-                    @memcpy(expr[0..vf.column_name.len], vf.column_name);
-                    @memcpy(expr[vf.column_name.len..], " + 1");
                     _ = try builder.setExpr(vf.column_name, expr);
                 }
 
@@ -1082,7 +1086,9 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             if (builder.sets.items.len == 0) {
                 if (self.edge_actions.items.len == 0) return error.NoFieldsToUpdate;
                 const pk = comptime pkColumn(info);
-                _ = try builder.setExpr(pk, pk);
+                var qbuf: [128]u8 = undefined;
+                const qpk = self.driver.dialect().quoteIdent(&qbuf, pk) catch |err| return mapBuildError(err);
+                _ = try builder.setExpr(pk, qpk);
             }
 
             var matched_pks: std.ArrayListUnmanaged(sql.Value) = .empty;
@@ -1094,6 +1100,13 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             }
             if (self.edge_actions.items.len > 0) {
                 matched_pks = try self.fetchMatchedPKs(&builder);
+                if (matched_pks.items.len > 1) {
+                    for (self.edge_actions.items) |action| {
+                        if (action.op == .set_ids and action.ids.len > 0) {
+                            return error.ValidationFailed;
+                        }
+                    }
+                }
             }
 
             const q = builder.query() catch |err| return mapBuildError(err);
@@ -1450,10 +1463,10 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
 
             if (version_field) |vf| {
                 if (version_locked) {
-                    const expr = try self.allocator.alloc(u8, vf.column_name.len + 4);
+                    var qbuf: [128]u8 = undefined;
+                    const qcol = self.driver.dialect().quoteIdent(&qbuf, vf.column_name) catch |err| return mapBuildError(err);
+                    const expr = try self.allocator.print("{s} + 1", .{qcol});
                     defer self.allocator.free(expr);
-                    @memcpy(expr[0..vf.column_name.len], vf.column_name);
-                    @memcpy(expr[vf.column_name.len..], " + 1");
                     _ = try builder.setExpr(vf.column_name, expr);
                 }
 
@@ -1727,7 +1740,7 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        if (f.field_type == .json and f.zig_type != []const u8) {
+                        if (f.field_type == .json and f.zig_type != []const u8 and f.zig_type != []u8) {
                             needs_json = true;
                         }
                         if (f.immutable) @compileError("Field is immutable: " ++ field_name);
@@ -4913,4 +4926,170 @@ test "UpdateBuilder edge actions still apply when main UPDATE mutates a WHERE co
     const tags = got.edges.tags orelse return error.MissingTagEdge;
     try std.testing.expectEqual(@as(usize, 1), tags.len);
     try std.testing.expectEqual(tag_id, tags[0].id);
+}
+
+test "Track1 update_delete: SetEdgeIDs multi-parent guard, Immutable FK, PG quoteIdent on version & no-op" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const index = @import("../core/index.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+
+    // Bug #5: SetEdgeIDs (O2M) with >1 matched parents returns ValidationFailed without mutating
+    const S = struct {
+        const Child = struct {
+            pub const schema_name = "T1GuardChild";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge.Edge = &.{
+                edge.From("parent", Parent).Ref("children").Unique(),
+            };
+            pub const indexes: []const index.Index = &.{};
+        };
+        const Parent = struct {
+            pub const schema_name = "T1GuardParent";
+            pub const fields: []const field.Field = &.{field.String("status")};
+            pub const edges: []const edge.Edge = &.{edge.To("children", Child)};
+            pub const indexes: []const index.Index = &.{};
+        };
+        const ImmChild = struct {
+            pub const schema_name = "T1ImmChild";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge.Edge = &.{
+                edge.From("owner", ImmOwner).Ref("items").Unique().Immutable(),
+            };
+            pub const indexes: []const index.Index = &.{};
+        };
+        const ImmOwner = struct {
+            pub const schema_name = "T1ImmOwner";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge.Edge = &.{edge.To("items", ImmChild)};
+            pub const indexes: []const index.Index = &.{};
+        };
+    };
+    const g = comptime buildGraph(&.{ S.Parent, S.Child, S.ImmOwner, S.ImmChild });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    var p1c = try root.t1_guard_parent.Create();
+    defer p1c.deinit();
+    _ = try p1c.setFieldValue("status", "orig");
+    var p1 = try p1c.Save();
+    defer root.t1_guard_parent.deinitRow(&p1);
+
+    var p2c = try root.t1_guard_parent.Create();
+    defer p2c.deinit();
+    _ = try p2c.setFieldValue("status", "orig");
+    var p2 = try p2c.Save();
+    defer root.t1_guard_parent.deinitRow(&p2);
+
+    var cc = try root.t1_guard_child.Create();
+    defer cc.deinit();
+    _ = try cc.setFieldValue("name", "c1");
+    _ = try cc.setFieldValue("parent_id", p1.id);
+    var ch = try cc.Save();
+    defer root.t1_guard_child.deinitRow(&ch);
+
+    {
+        var u = root.t1_guard_parent.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("status", .{ .string = "orig" }));
+        _ = try u.setFieldValue("status", "mutated");
+        _ = try u.SetEdgeIDs("children", &.{ch.id});
+        try std.testing.expectError(error.ValidationFailed, u.Save());
+    }
+    // Verify neither parent status nor child parent_id was modified
+    {
+        var q = root.t1_guard_parent.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = p1.id }));
+        var got = try q.Only();
+        defer root.t1_guard_parent.deinitRow(&got);
+        try std.testing.expectEqualStrings("orig", got.status);
+    }
+    {
+        var q = root.t1_guard_child.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = ch.id }));
+        var got = try q.Only();
+        defer root.t1_guard_child.deinitRow(&got);
+        try std.testing.expectEqual(@as(?i64, p1.id), got.parent_id);
+    }
+
+    // Bug #13: Immutable edge FK blocks UpdateBuilder.Save() with error.ImmutableField
+    {
+        var u = root.t1_imm_child.Update();
+        defer u.deinit();
+        _ = try u.set("owner_id", .{ .int = 1 });
+        try std.testing.expectError(error.ImmutableField, u.Save());
+    }
+
+    // Bug #15: Optimistic-lock version increment quotes RHS column on PostgreSQL
+    const PgCapture = struct {
+        last_sql: ?[]u8 = null,
+        alloc: std.mem.Allocator,
+
+        fn exec(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, s: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.last_sql) |old| self.alloc.free(old);
+            self.last_sql = self.alloc.dupe(u8, s) catch return error.OutOfMemory;
+            return .{ .rows_affected = 1, .rows_affected_known = true, .last_insert_id = null };
+        }
+        fn query(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            return error.DriverFailed;
+        }
+        fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        fn dialect(_: *anyopaque) Dialect {
+            return Dialect.postgres;
+        }
+        fn close(_: *anyopaque) void {}
+        fn ping(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransaction(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        const vtable: sql_driver.Driver.VTable = .{
+            .exec = exec,
+            .query = query,
+            .beginTx = beginTx,
+            .dialect = dialect,
+            .close = close,
+            .ping = ping,
+            .inTransaction = inTransaction,
+            .beginSavepoint = beginSavepoint,
+        };
+    };
+    var cap = PgCapture{ .alloc = allocator };
+    defer if (cap.last_sql) |s| allocator.free(s);
+    const pg_drv = sql_driver.Driver{ .ptr = &cap, .vtable = &PgCapture.vtable };
+
+    const VerDoc = Schema("T1PgVerDoc", .{
+        .fields = &.{
+            field.String("title"),
+            field.Version("version").StorageKey("Version"),
+        },
+    });
+    const vg = comptime buildGraph(&.{VerDoc});
+    const vcli = client_mod.EntityClient(vg.types, vg.types[0]).init(allocator, pg_drv);
+    {
+        var u = vcli.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .int = 1 }));
+        _ = try u.setFieldValue("title", "new");
+        _ = try u.setFieldValue("version", 1);
+        _ = try u.Save();
+        const emitted = cap.last_sql orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.indexOf(u8, emitted, "\"Version\" = \"Version\" + 1") != null);
+    }
 }

@@ -609,7 +609,7 @@ fn scanColumnNoAlloc(comptime T: type, row: Row, index: usize) !T {
         .float => |float| {
             if (float.bits <= 64) {
                 const v = row.getFloat(index) orelse return error.TypeMismatch;
-                if (T == f32) return @floatCast(v);
+                if (T != f64) return @floatCast(v);
                 return v;
             }
             @compileError("Unsupported float type for scanning: " ++ @typeName(T));
@@ -711,7 +711,7 @@ pub fn scanColumn(comptime T: type, allocator: std.mem.Allocator, row: Row, inde
                     @branchHint(.cold);
                     return error.TypeMismatch;
                 };
-                if (T == f32) return @floatCast(v);
+                if (T != f64) return @floatCast(v);
                 return v;
             }
             @compileError("Unsupported float type for scanning: " ++ @typeName(T));
@@ -2147,4 +2147,46 @@ test "scanRow enum checks text before int and zeroInit handles non-zero-based en
     try std.testing.expectEqual(NonZero.first, z.status);
     try std.testing.expectEqual(std.json.Value.null, z.payload);
     try std.testing.expectEqual(NonZero.first, zeroScalar(NonZero));
+}
+
+test "scanRow and scanRowNoAlloc support f16 columns" {
+    const allocator = std.testing.allocator;
+    const HalfRow = struct {
+        a: f16,
+        b: ?f16,
+        c: f32,
+        d: f64,
+    };
+
+    const data = MockRowData{
+        .ints = &.{ null, null, null, null },
+        .floats = &.{ 1.5, null, -2.25, 3.125 },
+        .texts = &.{ null, null, null, null },
+        .bools = &.{ null, null, null, null },
+        .nulls = &.{ false, true, false, false },
+    };
+    const row = Row{ .ptr = @ptrCast(@constCast(&data)), .vtable = &mock_vtable };
+
+    const r1 = try scanRow(HalfRow, allocator, row);
+    try std.testing.expectEqual(@as(f16, 1.5), r1.a);
+    try std.testing.expectEqual(@as(?f16, null), r1.b);
+    try std.testing.expectEqual(@as(f32, -2.25), r1.c);
+    try std.testing.expectEqual(@as(f64, 3.125), r1.d);
+
+    const r2 = try scanRowNoAlloc(HalfRow, row);
+    try std.testing.expectEqual(@as(f16, 1.5), r2.a);
+    try std.testing.expectEqual(@as(?f16, null), r2.b);
+    try std.testing.expectEqual(@as(f32, -2.25), r2.c);
+    try std.testing.expectEqual(@as(f64, 3.125), r2.d);
+
+    // Scalar f16 scan directly through scanRow.
+    const scalar_data = MockRowData{
+        .ints = &.{null},
+        .floats = &.{4.5},
+        .texts = &.{null},
+        .bools = &.{null},
+        .nulls = &.{false},
+    };
+    const scalar_row = Row{ .ptr = @ptrCast(@constCast(&scalar_data)), .vtable = &mock_vtable };
+    try std.testing.expectEqual(@as(f16, 4.5), try scanRow(f16, allocator, scalar_row));
 }

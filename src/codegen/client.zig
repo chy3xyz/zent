@@ -106,7 +106,7 @@ fn makeEdgeOrderTerms(comptime infos: []const TypeInfo, comptime info: TypeInfo)
                 fn orderFn(desc: bool) sql.Order {
                     return sql.OrderExpr(struct {
                         fn gen(b: *sql.Builder) anyerror!void {
-                            try graph_neighbors.appendEdgeCount(b, step);
+                            try graph_neighbors.appendEdgeCountScoped(b, step, target_info.soft_delete);
                         }
                     }.gen, desc);
                 }
@@ -2463,4 +2463,31 @@ test "UseInterceptor OOM during first registration leaves client clean without l
             try std.testing.expect(c.oom_item.interceptors == c.interceptors);
         }
     }.run, .{drv.asDriver()});
+}
+
+test "Track1 client: orders.by<Edge>Count scopes soft-delete target" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const Dialect = @import("../base/dialect.zig").Dialect;
+
+    const SoftComment = Schema("T1SoftComment", .{
+        .fields = &.{field.String("body")},
+        .soft_delete = true,
+    });
+    const Post = Schema("T1SoftPost", .{
+        .fields = &.{field.String("title")},
+        .edges = &.{edge.To("comments", SoftComment)},
+    });
+    const g = comptime buildGraph(&.{ Post, SoftComment });
+    const orders = comptime makeEdgeOrderTerms(g.types, g.types[0]);
+    const ord = orders.byCommentsCount(true);
+
+    var b = sql.Builder.init(std.testing.allocator, Dialect.sqlite);
+    defer b.deinit();
+    try ord.expr.gen(&b);
+    const s = b.query().sql;
+    try std.testing.expect(std.mem.indexOf(u8, s, "deleted_at") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "IS NULL") != null);
 }

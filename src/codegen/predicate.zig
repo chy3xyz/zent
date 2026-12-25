@@ -283,11 +283,12 @@ pub fn makePredicates(comptime infos: []const TypeInfo, comptime info: TypeInfo)
             const has_name = edgePredName(info.name, "Has", edge.name);
             @field(result, has_name) = struct {
                 fn hasFn() sql.Predicate {
-                    return .{ .exists_fn = &struct {
-                        fn gen(b: *sql.Builder) anyerror!void {
-                            try graph_neighbors.appendHasNeighbors(b, step, target_soft_delete);
-                        }
-                    }.gen };
+                    return .{ .has_neighbors_with = .{
+                        .render = graph_neighbors.appendHasNeighborsWith,
+                        .step = step,
+                        .preds = &.{},
+                        .soft_delete = target_soft_delete,
+                    } };
                 }
             }.hasFn;
 
@@ -332,12 +333,14 @@ pub fn makePredicates(comptime infos: []const TypeInfo, comptime info: TypeInfo)
 
             const not_has_name = edgePredName(info.name, "NotHas", edge.name);
             @field(result, not_has_name) = struct {
+                const inner: sql.Predicate = .{ .has_neighbors_with = .{
+                    .render = graph_neighbors.appendHasNeighborsWith,
+                    .step = step,
+                    .preds = &.{},
+                    .soft_delete = target_soft_delete,
+                } };
                 fn notHasFn() sql.Predicate {
-                    return .{ .not_exists_fn = &struct {
-                        fn gen(b: *sql.Builder) anyerror!void {
-                            try graph_neighbors.appendHasNeighbors(b, step, target_soft_delete);
-                        }
-                    }.gen };
+                    return .{ .not_ = &inner };
                 }
             }.notHasFn;
         }
@@ -550,7 +553,7 @@ test "Predicates" {
 
     // Edge-based predicates compile
     const has_cars = preds.HasCars();
-    try std.testing.expect(has_cars == .exists_fn);
+    try std.testing.expect(has_cars == .has_neighbors_with);
 
     const car_pred = sql.EQ("model", .{ .string = "Tesla" });
     const has_with = preds.HasCarsWith(&.{car_pred});
@@ -630,7 +633,7 @@ test "Predicates: prefix/suffix/fold LIKE variants and edge negation" {
     // NotHas{Edge} negates the same EXISTS subquery as Has{Edge}.
     _ = preds.nameEQFold("ALICE");
     const not_has = preds.NotHasCars();
-    try std.testing.expect(not_has == .not_exists_fn);
+    try std.testing.expect(not_has == .not_);
     var s2 = try sql.Select(allocator, @import("../base/dialect.zig").Dialect.sqlite, &.{.{ .table = null, .name = "id" }});
     defer s2.deinit();
     _ = s2.from(sql.Table("users"));
@@ -975,4 +978,118 @@ test "Pass 26 predicate: HasEdgeWith validates in_select column against target s
     var b = sql.Builder.init(std.testing.allocator, Dialect.sqlite);
     defer b.deinit();
     try std.testing.expectError(error.UnknownField, p.appendTo(&b));
+}
+
+test "Track1 predicate: HasEdge/NotHasEdge enforce target privacy and interceptors, HasEdgeWith maps StorageKey" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const privacy = @import("../privacy/policy.zig");
+    const intercept = @import("../runtime/intercept.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const deny_policy = privacy.AlwaysDeny;
+    const S = struct {
+        const SecretCar = Schema("T1SecretCar", .{
+            .fields = &.{
+                field.String("model").StorageKey("car_model"),
+                field.Int("tenant_id"),
+            },
+            .policy = deny_policy,
+        });
+        const PublicCar = Schema("T1PublicCar", .{
+            .fields = &.{
+                field.String("model").StorageKey("car_model"),
+                field.Int("tenant_id"),
+            },
+        });
+        const Owner = Schema("T1PredOwner", .{
+            .fields = &.{field.String("name")},
+            .edges = &.{
+                edge.To("secrets", SecretCar),
+                edge.To("publics", PublicCar),
+            },
+        });
+    };
+    const g = comptime buildGraph(&.{ S.Owner, S.SecretCar, S.PublicCar });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    // Create owner + public car (tenant 2)
+    var oc = try root.t1_pred_owner.Create();
+    defer oc.deinit();
+    _ = try oc.setFieldValue("name", "alice");
+    var owner = try oc.Save();
+    defer root.t1_pred_owner.deinitRow(&owner);
+
+    var pc = try root.t1_public_car.Create();
+    defer pc.deinit();
+    _ = try pc.setFieldValue("model", "civic");
+    _ = try pc.setFieldValue("tenant_id", 2);
+    _ = try pc.setFieldValue("t1_pred_owner_id", owner.id);
+    var car = try pc.Save();
+    defer root.t1_public_car.deinitRow(&car);
+
+    const owner_preds = comptime makePredicates(g.types, g.types[0]);
+
+    // Bug #2a: HasSecrets() and NotHasSecrets() must fail with PrivacyDenied
+    {
+        var q = root.t1_pred_owner.Query();
+        defer q.deinit();
+        _ = try q.Where(owner_preds.HasSecrets());
+        try std.testing.expectError(error.PrivacyDenied, q.All());
+    }
+    {
+        var q = root.t1_pred_owner.Query();
+        defer q.deinit();
+        _ = try q.Where(owner_preds.NotHasSecrets());
+        try std.testing.expectError(error.PrivacyDenied, q.All());
+    }
+
+    // Bug #2b: Tenant interceptor filters HasPublics() and NotHasPublics()
+    const tenant1 = struct {
+        fn f(_: ?*anyopaque, qv: *intercept.QueryView) anyerror!void {
+            if (std.mem.eql(u8, qv.table_name, "t1_public_car")) {
+                try qv.whereEq("tenant_id", .{ .int = 1 });
+            }
+        }
+    }.f;
+    try client_mod.UseInterceptor(g.types, &root, .{ .intercept = tenant1 });
+    defer client_mod.DeinitClient(g.types, &root);
+
+    {
+        var q = root.t1_pred_owner.Query();
+        defer q.deinit();
+        _ = try q.Where(owner_preds.HasPublics());
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 0), rows.items.len);
+    }
+    {
+        var q = root.t1_pred_owner.Query();
+        defer q.deinit();
+        _ = try q.Where(owner_preds.NotHasPublics());
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    }
+
+    // Bug #12: HasPublicsWith using API field name "model" (StorageKey "car_model")
+    var unscoped = client_mod.makeClient(g.types, allocator, drv.asDriver());
+    {
+        const w = [_]sql.Predicate{sql.EQ("model", .{ .string = "civic" })};
+        var q = unscoped.t1_pred_owner.Query();
+        defer q.deinit();
+        _ = try q.Where(owner_preds.HasPublicsWith(&w));
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    }
 }

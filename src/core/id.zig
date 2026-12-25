@@ -17,21 +17,40 @@ pub const Uuid = [16]u8;
 /// libSystem has shipped it since macOS 10.12.
 extern "c" fn getentropy(buffer: [*]u8, size: usize) c_int;
 
+/// Windows CSPRNG (RtlGenRandom) exported by advapi32.dll.
+extern "advapi32" fn SystemFunction036(buffer: [*]u8, length: u32) callconv(.winapi) u8;
+
 /// libc `getrandom` exists on glibc >= 2.25 and musl; anything older takes
 /// the raw syscall. Not `arc4random_buf`: glibc < 2.36 does not have it.
 const use_libc_getrandom = builtin.link_libc and @TypeOf(std.c.getrandom) != void;
+
+const Pid = if (builtin.target.os.tag == .windows)
+    void
+else if (builtin.target.os.tag == .linux and !builtin.link_libc)
+    std.os.linux.pid_t
+else
+    std.c.pid_t;
+
+fn currentPid() Pid {
+    if (comptime builtin.target.os.tag == .windows) {
+        return {};
+    } else if (comptime builtin.target.os.tag == .linux and !builtin.link_libc) {
+        return std.os.linux.getpid();
+    } else {
+        return std.c.getpid();
+    }
+}
 
 /// Per-thread CSPRNG. Thread-local on purpose: the instance mutates on every
 /// draw, so one shared static would be a data race between threads.
 /// Also tracks the owning PID on POSIX so a `fork()` child re-seeds from OS
 /// entropy instead of duplicating the parent's UUID stream.
 threadlocal var csprng: ?std.Random.DefaultCsprng = null;
-threadlocal var csprng_pid: if (builtin.target.os.tag == .windows) void else std.c.pid_t =
-    if (builtin.target.os.tag == .windows) {} else 0;
+threadlocal var csprng_pid: Pid = if (builtin.target.os.tag == .windows) {} else 0;
 
 fn getRandom() std.Random {
     if (comptime builtin.target.os.tag != .windows) {
-        const pid = std.c.getpid();
+        const pid = currentPid();
         if (csprng != null and csprng_pid != pid) {
             csprng = null;
         }
@@ -52,12 +71,27 @@ fn getRandom() std.Random {
 /// Fills `buf` with OS entropy and panics if every source fails — a UUID
 /// generator must never silently fall back to a predictable seed.
 fn fillEntropy(buf: []u8) void {
-    if (builtin.target.os.tag == .macos) {
-        if (getentropy(buf.ptr, buf.len) == 0) return;
-    } else if (builtin.target.os.tag == .linux and fillWithGetrandom(buf)) {
-        return;
+    if (comptime builtin.target.os.tag == .windows) {
+        fillWithWindows(buf);
+    } else {
+        if (comptime builtin.target.os.tag == .macos) {
+            if (getentropy(buf.ptr, buf.len) == 0) return;
+        } else if (comptime builtin.target.os.tag == .linux) {
+            if (fillWithGetrandom(buf)) return;
+        }
+        fillWithUrandom(buf) catch @panic("OS entropy unavailable");
     }
-    fillWithUrandom(buf) catch @panic("OS entropy unavailable");
+}
+
+fn fillWithWindows(buf: []u8) void {
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const chunk: u32 = @intCast(@min(buf.len - filled, std.math.maxInt(u32)));
+        if (SystemFunction036(buf[filled..].ptr, chunk) == 0) {
+            @panic("OS entropy unavailable");
+        }
+        filled += chunk;
+    }
 }
 
 fn fillWithGetrandom(buf: []u8) bool {
@@ -208,5 +242,14 @@ test "concurrent uuidv4 across threads yields distinct values" {
             seen[seen_len] = out[t][i];
             seen_len += 1;
         }
+    }
+}
+
+test "currentPid returns expected target Pid shape" {
+    if (comptime builtin.target.os.tag == .windows) {
+        try testing.expectEqual(void, Pid);
+        try testing.expectEqual({}, currentPid());
+    } else {
+        try testing.expect(currentPid() > 0);
     }
 }

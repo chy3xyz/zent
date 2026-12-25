@@ -256,33 +256,58 @@ pub fn appendNeighbors(b: *sql.Builder, step: Step, parent_id: sql.Value) !void 
 /// eager-loading path closed in v0.35. It is a `bool` rather than a `TypeInfo`
 /// because it must be known at comptime and the caller already has the target.
 /// The column is qualified in the M2M branch, whose subquery joins two tables.
+fn writeOuterQual(b: *sql.Builder, parent_qual: ?[]const u8, from_table: []const u8) !void {
+    if (parent_qual) |q| {
+        if (std.mem.startsWith(u8, q, "__t")) {
+            try b.writeString(q);
+        } else {
+            try b.ident(q);
+        }
+    } else {
+        try b.ident(from_table);
+    }
+}
+
 pub fn appendHasNeighbors(b: *sql.Builder, step: Step, soft_delete: bool) anyerror!void {
+    const parent_qual = b.parent_qual;
     const self_ref = std.mem.eql(u8, step.from_table, step.to_table);
+    var alias_buf: [16]u8 = undefined;
+    const self_alias: ?[]const u8 = if (self_ref) b.nextSubqueryAlias(&alias_buf) else null;
     if (step.toEdgeOwner()) {
         try b.writeString("SELECT 1 FROM ");
         try b.ident(step.edge_table);
-        if (self_ref) try b.writeString(" __t");
+        if (self_alias) |alias| {
+            try b.writeByte(' ');
+            try b.writeString(alias);
+        }
         try b.writeString(" WHERE ");
-        if (self_ref) try b.writeString("__t.");
+        if (self_alias) |alias| {
+            try b.writeString(alias);
+            try b.writeByte('.');
+        }
         try b.ident(step.edge_columns[0]);
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try writeOuterQual(b, parent_qual, step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
     } else if (step.fromEdgeOwner()) {
         try b.writeString("SELECT 1 FROM ");
         try b.ident(step.to_table);
-        if (self_ref) try b.writeString(" __t");
+        if (self_alias) |alias| {
+            try b.writeByte(' ');
+            try b.writeString(alias);
+        }
         try b.writeString(" WHERE ");
-        if (self_ref) {
-            try b.writeString("__t.");
+        if (self_alias) |alias| {
+            try b.writeString(alias);
+            try b.writeByte('.');
         } else {
             try b.ident(step.to_table);
             try b.writeByte('.');
         }
         try b.ident(step.to_column);
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try writeOuterQual(b, parent_qual, step.from_table);
         try b.writeByte('.');
         try b.ident(step.edge_columns[0]);
     } else {
@@ -294,15 +319,18 @@ pub fn appendHasNeighbors(b: *sql.Builder, step: Step, soft_delete: bool) anyerr
             try b.ident(step.edge_table);
             try b.writeString(" j INNER JOIN ");
             try b.ident(step.to_table);
-            if (self_ref) {
-                try b.writeString(" __t ON j.");
+            if (self_alias) |alias| {
+                try b.writeByte(' ');
+                try b.writeString(alias);
+                try b.writeString(" ON j.");
             } else {
                 try b.writeString(" ON j.");
             }
             try b.ident(step.targetPK());
             try b.writeString(" = ");
-            if (self_ref) {
-                try b.writeString("__t.");
+            if (self_alias) |alias| {
+                try b.writeString(alias);
+                try b.writeByte('.');
             } else {
                 try b.ident(step.to_table);
                 try b.writeByte('.');
@@ -311,7 +339,7 @@ pub fn appendHasNeighbors(b: *sql.Builder, step: Step, soft_delete: bool) anyerr
             try b.writeString(" WHERE j.");
             try b.ident(step.sourcePK());
             try b.writeString(" = ");
-            try b.ident(step.from_table);
+            try writeOuterQual(b, parent_qual, step.from_table);
             try b.writeByte('.');
             try b.ident(step.from_column);
         } else {
@@ -322,20 +350,22 @@ pub fn appendHasNeighbors(b: *sql.Builder, step: Step, soft_delete: bool) anyerr
             try b.writeByte('.');
             try b.ident(step.sourcePK());
             try b.writeString(" = ");
-            try b.ident(step.from_table);
+            try writeOuterQual(b, parent_qual, step.from_table);
             try b.writeByte('.');
             try b.ident(step.from_column);
         }
     }
-    if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
+    if (soft_delete) try writeHasSoftDelete(b, step, self_alias);
 }
 
-/// ` AND <target>."deleted_at" IS NULL`, qualified with `__t` on self-refs or
-/// `<to_table>` on M2M where the subquery joins the junction and target.
-fn writeHasSoftDelete(b: *sql.Builder, step: Step, self_ref: bool) !void {
+/// ` AND <target>."deleted_at" IS NULL`, qualified with `self_alias` on
+/// self-refs or `<to_table>` on M2M where the subquery joins the junction and
+/// target.
+fn writeHasSoftDelete(b: *sql.Builder, step: Step, self_alias: ?[]const u8) !void {
     try b.writeString(" AND ");
-    if (self_ref) {
-        try b.writeString("__t.");
+    if (self_alias) |alias| {
+        try b.writeString(alias);
+        try b.writeByte('.');
     } else if (step.throughEdgeTable()) {
         try b.ident(step.to_table);
         try b.writeByte('.');
@@ -349,46 +379,62 @@ fn writeHasSoftDelete(b: *sql.Builder, step: Step, self_ref: bool) !void {
 /// `EXISTS (...)`.  Prefer using `.has_neighbors_with` on `sql.Predicate`
 /// for new code.
 pub fn appendHasNeighborsWith(b: *sql.Builder, step: Step, preds: []const sql.Predicate, soft_delete: bool) anyerror!void {
+    const parent_qual = b.parent_qual;
     const self_ref = std.mem.eql(u8, step.from_table, step.to_table);
+    var alias_buf: [16]u8 = undefined;
+    const self_alias: ?[]const u8 = if (self_ref) b.nextSubqueryAlias(&alias_buf) else null;
     try b.writeString("SELECT 1 FROM ");
     if (step.toEdgeOwner()) {
         try b.ident(step.edge_table);
-        if (self_ref) try b.writeString(" __t");
+        if (self_alias) |alias| {
+            try b.writeByte(' ');
+            try b.writeString(alias);
+        }
         try b.writeString(" WHERE ");
-        if (self_ref) try b.writeString("__t.");
+        if (self_alias) |alias| {
+            try b.writeString(alias);
+            try b.writeByte('.');
+        }
         try b.ident(step.edge_columns[0]);
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try writeOuterQual(b, parent_qual, step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
     } else if (step.fromEdgeOwner()) {
         try b.ident(step.to_table);
-        if (self_ref) try b.writeString(" __t");
+        if (self_alias) |alias| {
+            try b.writeByte(' ');
+            try b.writeString(alias);
+        }
         try b.writeString(" WHERE ");
-        if (self_ref) {
-            try b.writeString("__t.");
+        if (self_alias) |alias| {
+            try b.writeString(alias);
+            try b.writeByte('.');
         } else {
             try b.ident(step.to_table);
             try b.writeByte('.');
         }
         try b.ident(step.to_column);
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try writeOuterQual(b, parent_qual, step.from_table);
         try b.writeByte('.');
         try b.ident(step.edge_columns[0]);
     } else {
         try b.ident(step.edge_table);
         try b.writeString(" j INNER JOIN ");
         try b.ident(step.to_table);
-        if (self_ref) {
-            try b.writeString(" __t ON j.");
+        if (self_alias) |alias| {
+            try b.writeByte(' ');
+            try b.writeString(alias);
+            try b.writeString(" ON j.");
         } else {
             try b.writeString(" ON j.");
         }
         try b.ident(step.targetPK());
         try b.writeString(" = ");
-        if (self_ref) {
-            try b.writeString("__t.");
+        if (self_alias) |alias| {
+            try b.writeString(alias);
+            try b.writeByte('.');
         } else {
             try b.ident(step.to_table);
             try b.writeByte('.');
@@ -397,21 +443,25 @@ pub fn appendHasNeighborsWith(b: *sql.Builder, step: Step, preds: []const sql.Pr
         try b.writeString(" WHERE j.");
         try b.ident(step.sourcePK());
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try writeOuterQual(b, parent_qual, step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
     }
-    if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
+    if (soft_delete) try writeHasSoftDelete(b, step, self_alias);
     if (preds.len > 0) {
         try b.writeString(" AND (");
-        const pred_qual: ?[]const u8 = if (self_ref) "__t" else if (step.throughEdgeTable()) step.to_table else null;
+        const prev_parent_qual = b.parent_qual;
+        b.parent_qual = self_alias;
+        defer b.parent_qual = prev_parent_qual;
+        const pred_qual: ?[]const u8 = if (self_alias) |alias| alias else if (step.throughEdgeTable()) step.to_table else null;
         for (preds, 0..) |pred, i| {
             if (i > 0) try b.writeString(" AND ");
             // The M2M body joins the junction `j` and the target table, so bare
-            // columns are qualified with the target (or `__t` on self-refs) so
-            // they cannot bind to the junction or outer table. Leaving non-self
-            // M2M targets unaliased lets both table-qualified predicates and
-            // nested multi-hop `has(...)` subqueries reference `<to_table>`.
+            // columns are qualified with the target (or the self-ref alias on
+            // self-refs) so they cannot bind to the junction or outer table.
+            // Leaving non-self M2M targets unaliased lets both table-qualified
+            // predicates and nested multi-hop `has(...)` subqueries reference
+            // `<to_table>`.
             try sql.appendQualifiedPred(b, pred, pred_qual);
         }
         try b.writeByte(')');
@@ -444,7 +494,7 @@ pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !vo
         try b.ident(step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
-        if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
+        if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
     } else if (step.fromEdgeOwner()) {
         // FK lives in source table: COUNT(*) FROM target WHERE target.pk = source.fk
         try b.ident(step.to_table);
@@ -461,7 +511,7 @@ pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !vo
         try b.ident(step.from_table);
         try b.writeByte('.');
         try b.ident(step.edge_columns[0]);
-        if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
+        if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
     } else {
         // Via junction: join target table when soft_delete is enabled so
         // trashed neighbors are excluded from the count.
@@ -491,7 +541,7 @@ pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !vo
         try b.ident(step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
-        if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
+        if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
     }
     try b.writeByte(')');
 }
@@ -1023,5 +1073,136 @@ test "Pass 25 neighbors: inverse O2O dispatches as fromEdgeOwner and self-ref al
             "SELECT 1 FROM \"category\" __t WHERE __t.\"parent_id\" = \"category\".\"id\" AND __t.\"deleted_at\" IS NULL AND (\"__t\".\"active\" = ?)",
             b.query().sql,
         );
+    }
+}
+
+test "nested self-ref has_neighbors_with preserves outer qualifiers and avoids __t collisions" {
+    const children_step = Step{
+        .from_table = "category",
+        .from_column = "id",
+        .to_table = "category",
+        .to_column = "id",
+        .edge_rel = .o2m,
+        .edge_table = "category",
+        .edge_columns = &[_][]const u8{"parent_id"},
+        .inverse = false,
+    };
+    const posts_step = Step{
+        .from_table = "category",
+        .from_column = "id",
+        .to_table = "post",
+        .to_column = "id",
+        .edge_rel = .o2m,
+        .edge_table = "post",
+        .edge_columns = &[_][]const u8{"category_id"},
+        .inverse = false,
+    };
+    const comments_step = Step{
+        .from_table = "post",
+        .from_column = "id",
+        .to_table = "comment",
+        .to_column = "id",
+        .edge_rel = .o2m,
+        .edge_table = "comment",
+        .edge_columns = &[_][]const u8{"post_id"},
+        .inverse = false,
+    };
+    const orders_step = Step{
+        .from_table = "user",
+        .from_column = "id",
+        .to_table = "order",
+        .to_column = "id",
+        .edge_rel = .o2m,
+        .edge_table = "order",
+        .edge_columns = &[_][]const u8{"buyer_id"},
+        .inverse = false,
+    };
+
+    // 1. 2-hop self_ref -> normal: has(children, has(posts)) correlates post.category_id to __t."id".
+    {
+        const has_posts = sql.Predicate{ .has_neighbors_with = .{
+            .render = appendHasNeighborsWith,
+            .step = posts_step,
+            .preds = &.{sql.EQ("published", .{ .bool = true })},
+            .soft_delete = false,
+        } };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendHasNeighborsWith(&b, children_step, &.{has_posts}, false);
+        try testing.expectEqualStrings(
+            "SELECT 1 FROM \"category\" __t WHERE __t.\"parent_id\" = \"category\".\"id\" AND (EXISTS (SELECT 1 FROM \"post\" WHERE \"category_id\" = __t.\"id\" AND (\"published\" = ?)))",
+            b.query().sql,
+        );
+    }
+
+    // 2. 2-hop self_ref -> self_ref: has(children, has(children)) uses __t and __t1 without collision.
+    {
+        const inner_children = sql.Predicate{ .has_neighbors_with = .{
+            .render = appendHasNeighborsWith,
+            .step = children_step,
+            .preds = &.{sql.EQ("active", .{ .bool = true })},
+            .soft_delete = true,
+        } };
+        var sel = try sql.Select(testing.allocator, Dialect.sqlite, &.{.{ .table = null, .name = "id" }});
+        defer sel.deinit();
+        _ = sel.from(sql.Table("category"));
+        _ = try sel.where(.{ .has_neighbors_with = .{
+            .render = appendHasNeighborsWith,
+            .step = children_step,
+            .preds = &.{inner_children},
+            .soft_delete = true,
+        } });
+        const expected =
+            "SELECT \"id\" FROM \"category\" WHERE EXISTS (" ++
+            "SELECT 1 FROM \"category\" __t WHERE __t.\"parent_id\" = \"category\".\"id\" AND __t.\"deleted_at\" IS NULL AND (" ++
+            "EXISTS (SELECT 1 FROM \"category\" __t1 WHERE __t1.\"parent_id\" = __t.\"id\" AND __t1.\"deleted_at\" IS NULL AND (\"__t1\".\"active\" = ?))" ++
+            "))";
+        try testing.expectEqualStrings(expected, (try sel.query()).sql);
+        // Repeated query() resets subquery_alias_seq and stays byte-identical.
+        try testing.expectEqualStrings(expected, (try sel.query()).sql);
+    }
+
+    // 3. 3-hop self_ref -> normal -> normal: comments correlates to "post"."id", NOT __t."id".
+    {
+        const has_comments = sql.Predicate{ .has_neighbors_with = .{
+            .render = appendHasNeighborsWith,
+            .step = comments_step,
+            .preds = &.{},
+            .soft_delete = false,
+        } };
+        const has_posts = sql.Predicate{ .has_neighbors_with = .{
+            .render = appendHasNeighborsWith,
+            .step = posts_step,
+            .preds = &.{has_comments},
+            .soft_delete = false,
+        } };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendHasNeighborsWith(&b, children_step, &.{has_posts}, false);
+        try testing.expectEqualStrings(
+            "SELECT 1 FROM \"category\" __t WHERE __t.\"parent_id\" = \"category\".\"id\" AND (" ++
+                "EXISTS (SELECT 1 FROM \"post\" WHERE \"category_id\" = __t.\"id\" AND (" ++
+                "EXISTS (SELECT 1 FROM \"comment\" WHERE \"post_id\" = \"post\".\"id\")" ++
+                ")))",
+            b.query().sql,
+        );
+    }
+
+    // 4. appendQualifiedPred with qualifier="buyer" around .has_neighbors_with correlates to "buyer"."id".
+    {
+        const has_orders = sql.Predicate{ .has_neighbors_with = .{
+            .render = appendHasNeighborsWith,
+            .step = orders_step,
+            .preds = &.{sql.GT("total", .{ .int = 100 })},
+            .soft_delete = false,
+        } };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try sql.appendQualifiedPred(&b, has_orders, "buyer");
+        try testing.expectEqualStrings(
+            "EXISTS (SELECT 1 FROM \"order\" WHERE \"buyer_id\" = \"buyer\".\"id\" AND (\"total\" > ?))",
+            b.query().sql,
+        );
+        try testing.expect(b.parent_qual == null);
     }
 }

@@ -394,8 +394,8 @@ const ddl_keywords = std.StaticStringMapWithEql(void, std.static_string_map.eqlA
 });
 
 /// Extract the first SQL keyword after skipping leading ASCII whitespace and
-/// SQL comments (`-- ...\n` and nested `/* ... */`). Unterminated comments
-/// yield `""`.
+/// SQL comments (`-- ...\n`, `# ...\n`, and nested `/* ... */`). Unterminated
+/// comments yield `""`.
 pub fn firstKeyword(sql: []const u8) []const u8 {
     var i: usize = 0;
     while (i < sql.len) {
@@ -403,6 +403,11 @@ pub fn firstKeyword(sql: []const u8) []const u8 {
         while (i < sql.len and (sql[i] == ' ' or sql[i] == '\t' or sql[i] == '\n' or sql[i] == '\r' or sql[i] == 0x0b or sql[i] == 0x0c)) : (i += 1) {}
         if (i + 1 < sql.len and sql[i] == '-' and sql[i + 1] == '-') {
             i += 2;
+            while (i < sql.len and sql[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (i < sql.len and sql[i] == '#') {
+            i += 1;
             while (i < sql.len and sql[i] != '\n') : (i += 1) {}
             continue;
         }
@@ -426,7 +431,7 @@ pub fn firstKeyword(sql: []const u8) []const u8 {
         break;
     }
     const rest = sql[i..];
-    const word_end = std.mem.indexOfAny(u8, rest, " \t\n\r\x0b\x0c(;-/") orelse rest.len;
+    const word_end = std.mem.indexOfAny(u8, rest, " \t\n\r\x0b\x0c(;-/#") orelse rest.len;
     return rest[0..word_end];
 }
 
@@ -956,6 +961,10 @@ test "isDDL detection" {
     try std.testing.expectEqualStrings("SELECT", firstKeyword("SELECT/*+ INDEX(t) */1"));
     try std.testing.expect(!isDDL("/* unterminated comment CREATE TABLE foo (id INT)"));
     try std.testing.expect(!isDDL("-- only a comment"));
+    try std.testing.expect(isDDL("# migration 002\nALTER TABLE t ADD COLUMN c INT"));
+    try std.testing.expect(isDDL("  # header\n# second\nCREATE TABLE t (id INT)"));
+    try std.testing.expect(isDDL("DROP#note\nTABLE t"));
+    try std.testing.expect(!isDDL("# only a mysql comment"));
 
     try std.testing.expect(!isDDL("SELECT 1"));
     try std.testing.expect(!isDDL("INSERT INTO foo VALUES (1)"));

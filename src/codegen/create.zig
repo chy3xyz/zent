@@ -53,6 +53,15 @@ fn textPrimaryKeyFrom(values: []const FieldValue, pk_field: []const u8) ?[]const
     return null;
 }
 
+/// Return the caller-supplied non-zero integer primary key from `values`, or
+/// `null` when the key was omitted or zero (auto-increment).
+fn intPrimaryKeyFrom(values: []const FieldValue, pk_field: []const u8) ?i64 {
+    for (values) |fv| {
+        if (std.mem.eql(u8, fv.name, pk_field) and fv.value == .int and fv.value.int != 0) return fv.value.int;
+    }
+    return null;
+}
+
 /// Generate a Create builder for an entity.
 pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, comptime Entity: type) type {
     return struct {
@@ -147,7 +156,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        if (f.field_type == .json and f.zig_type != []const u8) {
+                        if (f.field_type == .json and f.zig_type != []const u8 and f.zig_type != []u8) {
                             needs_json = true;
                         }
                         logical_type = f.field_type;
@@ -578,6 +587,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             row_inserted = false;
                             break :blk 0;
                         }
+                        if (intPrimaryKeyFrom(self.values.items, info.pk_field)) |id| break :blk id;
                         return error.MissingLastInsertId;
                     });
                 } else {
@@ -722,12 +732,12 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
         }
 
         fn valueToType(comptime T: type, comptime ft: @import("../core/field.zig").FieldType, value: sql.Value, allocator: std.mem.Allocator, entity: *Entity) error{ OutOfMemory, TypeMismatch }!T {
-            if (comptime ft == .json and T != []const u8) {
+            if (comptime ft == .json and T != []const u8 and T != []u8) {
                 const json_text = switch (value) {
                     .string => |s| s,
                     else => return error.TypeMismatch,
                 };
-                if (comptime @hasField(Entity, "json_arena")) {
+                if (comptime T != []const f32 and T != []f32 and @hasField(Entity, "json_arena")) {
                     const arena = if (entity.json_arena) |a| a else blk: {
                         const a = try allocator.create(std.heap.ArenaAllocator);
                         a.* = std.heap.ArenaAllocator.init(allocator);
@@ -760,7 +770,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     else => return error.TypeMismatch,
                 },
                 else => {
-                    if (T == []const u8) {
+                    if (T == []const u8 or T == []u8) {
                         // A `[]const u8` field is built from whichever of the
                         // two byte-shaped tags the write carried: `field.Bytes`
                         // produces `Value.bytes` (the column's binary format)
@@ -1096,7 +1106,7 @@ fn buildUpsertSuffix(
         if (pk_is_integer) {
             try buf.print("`{s}`=LAST_INSERT_ID(`{s}`)", .{ pk_field, pk_field });
         } else {
-            try buf.print("`{s}`=VALUES(`{s}`)", .{ pk_field, pk_field });
+            try buf.print("`{s}`=`{s}`", .{ pk_field, pk_field });
         }
         for (columns) |col| {
             if (std.mem.eql(u8, col, pk_field)) continue;
@@ -1278,7 +1288,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         if (!field_value.accepts(Expected, Actual)) {
                             @compileError("Type mismatch for field '" ++ field_name ++ "': expected " ++ @typeName(Expected) ++ ", got " ++ @typeName(Actual));
                         }
-                        if (f.field_type == .json and f.zig_type != []const u8) {
+                        if (f.field_type == .json and f.zig_type != []const u8 and f.zig_type != []u8) {
                             needs_json = true;
                         }
                         logical_type = f.field_type;
@@ -1396,7 +1406,150 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             return self.saveInternal(true, conflict_columns);
         }
 
+        /// Insert every row of the batch without returning generated IDs.
+        /// Works for any primary key type (including UUID/String PKs where
+        /// `Save()` is unavailable because it returns `Managed(i64)`).
+        /// Returns the number of rows inserted.
+        pub fn SaveExec(self: *Self) SaveError!usize {
+            if (info.policy) |p| {
+                var ctx = self.privacy_ctx orelse return error.PrivacyDenied;
+                ctx.op = .create;
+                const result = p.eval(ctx);
+                if (result.decision == .deny) return error.PrivacyDenied;
+            }
+
+            while (self.rows.items.len > 0 and self.rows.items[self.rows.items.len - 1].items.len == 0) {
+                var last = self.rows.pop().?;
+                last.deinit();
+            }
+
+            if (self.rows.items.len == 0) return 0;
+
+            for (self.rows.items) |*row| {
+                fillAuditUser(info, self.privacy_ctx, row, false);
+            }
+            try self.runInterceptors();
+            var hook_ctx = HookContext{
+                .op = .create,
+                .table_name = info.table_name,
+                .privacy = blk: {
+                    var pc = self.privacy_ctx orelse privacy.PrivacyContext{};
+                    pc.op = .create;
+                    break :blk pc;
+                },
+            };
+            try rthook.globalBefore(&hook_ctx);
+            for (self.hooks) |h| {
+                if (h.op == .create) {
+                    if (h.before) |f| try f(&hook_ctx);
+                }
+            }
+            errdefer {
+                rthook.globalAfter(&hook_ctx);
+                for (self.hooks) |h| {
+                    if (h.op == .create) {
+                        if (h.after) |f| f(&hook_ctx) catch |err| {
+                            zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
+                        };
+                    }
+                }
+            }
+
+            const first_row = self.rows.items[0];
+            for (self.rows.items[1..], 1..) |row, row_index| {
+                if (row.items.len != first_row.items.len) {
+                    zent_log.warn("bulk insert into '{s}': row {d} sets {d} field(s) where row 0 sets {d} — the batch was not executed", .{ info.table_name, row_index, row.items.len, first_row.items.len });
+                    return error.InconsistentRowFields;
+                }
+                for (row.items, first_row.items, 0..) |fv, first_fv, field_index| {
+                    if (!std.mem.eql(u8, fv.name, first_fv.name)) {
+                        zent_log.warn("bulk insert into '{s}': row {d} sets '{s}' at position {d} where row 0 sets '{s}' — the batch was not executed", .{ info.table_name, row_index, fv.name, field_index, first_fv.name });
+                        return error.InconsistentRowFields;
+                    }
+                }
+            }
+
+            for (self.rows.items) |row| {
+                for (row.items) |fv| {
+                    inline for (info.fields) |f| {
+                        if (std.mem.eql(u8, f.name, fv.name)) {
+                            for (f.validators) |v| {
+                                if (!v.validate(fv.value)) return error.ValidationFailed;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const cols_per_row = first_row.items.len;
+            var columns = std.array_list.Managed([]const u8).init(self.allocator);
+            defer columns.deinit();
+            for (first_row.items) |fv| {
+                try columns.append(columnName(info, fv.name));
+            }
+
+            const dialect = self.driver.dialect();
+            const chunk_rows = if (self.chunk_rows_override > 0)
+                self.chunk_rows_override
+            else
+                @max(@as(usize, 1), maxBindParams(dialect) / cols_per_row);
+
+            var total_affected: usize = 0;
+            var start_row: usize = 0;
+            while (start_row < self.rows.items.len) {
+                const end_row = @min(start_row + chunk_rows, self.rows.items.len);
+                const rows_in_chunk = end_row - start_row;
+
+                const chunk_values = try self.allocator.alloc(sql.Value, cols_per_row * rows_in_chunk);
+                defer self.allocator.free(chunk_values);
+                {
+                    var vi: usize = 0;
+                    for (self.rows.items[start_row..end_row]) |row| {
+                        for (row.items) |fv| {
+                            chunk_values[vi] = fv.value;
+                            vi += 1;
+                        }
+                    }
+                }
+
+                const query = sql.MultiInsert(self.allocator, dialect, info.table_name, columns.items, rows_in_chunk, chunk_values) catch |err| return mapBuildError(err);
+                defer query.deinit();
+
+                self.ensureDeadline();
+                const start = nowUs();
+                const res = try self.driver.execCtx(&self.execution_context, query.sql, query.args);
+                total_affected += if (res.rows_affected_known) res.rows_affected else rows_in_chunk;
+
+                if (self.logger.onExec) |log| {
+                    log(.{
+                        .sql = query.sql,
+                        .args = query.args,
+                        .duration_us = nowUs() - start,
+                        .rows_affected = res.rows_affected,
+                        .rows_affected_known = res.rows_affected_known,
+                        .table_name = info.table_name,
+                    });
+                }
+
+                start_row = end_row;
+            }
+
+            rthook.globalAfter(&hook_ctx);
+            for (self.hooks) |h| {
+                if (h.op == .create) {
+                    if (h.after) |f| f(&hook_ctx) catch |err| {
+                        zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
+                    };
+                }
+            }
+
+            return total_affected;
+        }
+
         fn saveInternal(self: *Self, comptime or_replace: bool, conflict_columns: ?[]const []const u8) SaveError!std.array_list.Managed(i64) {
+            if (comptime @FieldType(Entity, info.pk_field) != i64) {
+                @compileError("BulkInsert.Save requires an i64 primary key; use SaveExec for non-integer primary keys");
+            }
             if (info.policy) |p| {
                 var ctx = self.privacy_ctx orelse return error.PrivacyDenied;
                 ctx.op = .create;
@@ -3526,4 +3679,108 @@ test "Pass 26 create: SQLite SaveOrUpdateOn preserves id (ON CONFLICT DO UPDATE)
         defer doc_cli.deinitRow(&saved);
         try std.testing.expectEqualStrings("uuid-001", saved.id);
     }
+}
+
+test "Track1 create: MySQL explicit non-zero i64 PK fallback, ODKU text PK preservation, BulkInsert.SaveExec" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+
+    // Bug #7: MySQL mock driver returning last_insert_id = null
+    const MockMysql = struct {
+        fn exec(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            return .{ .rows_affected = 1, .rows_affected_known = true, .last_insert_id = null };
+        }
+        fn query(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            return error.DriverFailed;
+        }
+        fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        fn dialect(_: *anyopaque) Dialect {
+            return Dialect.mysql;
+        }
+        fn close(_: *anyopaque) void {}
+        fn ping(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransaction(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        const vtable: sql_driver.Driver.VTable = .{
+            .exec = exec,
+            .query = query,
+            .beginTx = beginTx,
+            .dialect = dialect,
+            .close = close,
+            .ping = ping,
+            .inTransaction = inTransaction,
+            .beginSavepoint = beginSavepoint,
+        };
+    };
+    var dummy: u8 = 0;
+    const mysql_drv = sql_driver.Driver{ .ptr = &dummy, .vtable = &MockMysql.vtable };
+
+    const IntItem = Schema("T1MysqlIntItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const int_info = comptime fromSchema(IntItem);
+    const int_infos = comptime &[_]TypeInfo{int_info};
+    const int_cli = client_mod.EntityClient(int_infos, int_info).init(allocator, mysql_drv);
+
+    // Explicit non-zero PK succeeds
+    {
+        var cb = try int_cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", 42);
+        _ = try cb.setFieldValue("name", "explicit");
+        var saved = try cb.Save();
+        defer int_cli.deinitRow(&saved);
+        try std.testing.expectEqual(@as(i64, 42), saved.id);
+    }
+    // Omitted PK still returns MissingLastInsertId
+    {
+        var cb = try int_cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("name", "auto");
+        try std.testing.expectError(error.MissingLastInsertId, cb.Save());
+    }
+
+    // Bug #10: MySQL SaveOrUpdateOn on text/UUID PK must NOT emit `id`=VALUES(`id`)
+    const cols = [_][]const u8{ "id", "email", "name" };
+    const conflict_cols = [_][]const u8{"email"};
+    const suffix = try buildUpsertSuffix(allocator, true, false, false, true, &cols, &conflict_cols, "id", false, null, "users");
+    defer allocator.free(suffix);
+    try std.testing.expect(std.mem.indexOf(u8, suffix, "`id`=`id`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, suffix, "`id`=VALUES(`id`)") == null);
+
+    // Bug #14: BulkInsert().SaveExec() on UUID PK entity
+    const UuidItem = Schema("T1BulkUuidItem", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("name"),
+        },
+    });
+    const g = comptime buildGraph(&.{UuidItem});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const uuid_cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+    var bi = try uuid_cli.BulkInsert();
+    defer bi.deinit();
+    _ = try bi.setFieldValue("id", "u-1");
+    _ = try bi.setFieldValue("name", "one");
+    _ = try bi.Next();
+    _ = try bi.setFieldValue("id", "u-2");
+    _ = try bi.setFieldValue("name", "two");
+    const count = try bi.SaveExec();
+    try std.testing.expectEqual(@as(usize, 2), count);
 }

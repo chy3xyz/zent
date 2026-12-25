@@ -98,6 +98,15 @@ pub fn CrudService(
             return if (found.items.len > 0) try ownedCopy(infos, info, allocator, found.items[0]) else null;
         }
 
+        fn isAutoTimeField(comptime f: graph_mod.FieldInfo) bool {
+            return f.field_type == .time and
+                (std.mem.eql(u8, f.name, "created_at") or std.mem.eql(u8, f.name, "updated_at"));
+        }
+
+        fn isSoftDeleteField(comptime f: graph_mod.FieldInfo) bool {
+            return info.soft_delete and std.mem.eql(u8, f.name, "deleted_at");
+        }
+
         /// Create from a scalar-field entity; publishes CrudEvent.created.
         ///
         /// `tenant_id` is a **parameter**, like every other method on this
@@ -115,13 +124,24 @@ pub fn CrudService(
             inline for (info.fields) |f| {
                 // id is auto-generated; the tenant column comes from the
                 // parameter above; audit fields (created_by/updated_by) are owned
-                // by fillAuditUser from the privacy context.
+                // by fillAuditUser from the privacy context; soft-delete's
+                // deleted_at is managed by delete/restore.
                 if (!f.is_id and
                     !std.mem.eql(u8, f.name, "created_by") and
                     !std.mem.eql(u8, f.name, "updated_by") and
-                    !std.mem.eql(u8, f.name, tenant_col))
+                    !std.mem.eql(u8, f.name, tenant_col) and
+                    !isSoftDeleteField(f))
                 {
-                    _ = try b.setFieldValue(f.name, @field(entity, f.name));
+                    const val = @field(entity, f.name);
+                    // Omit optional TimeMixin fields when null so the DB
+                    // DEFAULT populates them instead of writing literal NULL.
+                    if (comptime (isAutoTimeField(f) and f.optional)) {
+                        if (val != null) {
+                            _ = try b.setFieldValue(f.name, val);
+                        }
+                    } else {
+                        _ = try b.setFieldValue(f.name, val);
+                    }
                 }
             }
             var row = try b.Save();
@@ -140,23 +160,48 @@ pub fn CrudService(
             var b = self.client.Update();
             defer b.deinit();
             inline for (info.fields) |f| {
-                if (!f.is_id and !f.immutable and !std.mem.eql(u8, f.name, tenant_col) and !std.mem.eql(u8, f.name, "created_by") and !std.mem.eql(u8, f.name, "updated_by")) {
+                // Skip immutable fields, tenant/audit columns, auto-managed
+                // TimeMixin fields (preserving created_at and letting
+                // UpdateBuilder refresh updated_at), and soft-delete's
+                // deleted_at.
+                if (!f.is_id and
+                    !f.immutable and
+                    !std.mem.eql(u8, f.name, tenant_col) and
+                    !std.mem.eql(u8, f.name, "created_by") and
+                    !std.mem.eql(u8, f.name, "updated_by") and
+                    !isAutoTimeField(f) and
+                    !isSoftDeleteField(f))
+                {
                     _ = try b.setFieldValue(f.name, @field(entity, f.name));
                 }
             }
             const id = @field(entity, info.pk_field);
             _ = try b.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
-            const affected = try b.Save();
-            var found = affected > 0;
-            if (!found and self.client.driver.dialect().kind() == .mysql) {
-                // MySQL reports *changed* rows (CLIENT_FOUND_ROWS is off), so an
-                // idempotent PUT answers 0 although the row exists; SQLite and
-                // PostgreSQL report *matched* rows so 0 unambiguously means no
-                // row matched and skips the extra COUNT round-trip.
-                var q = self.client.Query();
-                defer q.deinit();
-                _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
-                found = (try q.Count()) > 0;
+            var found = false;
+            if (b.Save()) |affected| {
+                found = affected > 0;
+                if (!found and self.client.driver.dialect().kind() == .mysql) {
+                    // MySQL reports *changed* rows (CLIENT_FOUND_ROWS is off), so an
+                    // idempotent PUT answers 0 although the row exists; SQLite and
+                    // PostgreSQL report *matched* rows so 0 unambiguously means no
+                    // row matched and skips the extra COUNT round-trip.
+                    var q = self.client.Query();
+                    defer q.deinit();
+                    _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
+                    found = (try q.Count()) > 0;
+                }
+            } else |err| switch (err) {
+                error.OptimisticLockConflict => {
+                    // On `field.Version` entities, 0 affected rows may mean either
+                    // a stale version (true conflict) or a missing row for this
+                    // tenant (404). Disambiguate with a scoped Count().
+                    var q = self.client.Query();
+                    defer q.deinit();
+                    _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(id) });
+                    if ((try q.Count()) > 0) return error.OptimisticLockConflict;
+                    found = false;
+                },
+                else => return err,
             }
             if (found) {
                 if (self.on_event) |cb| cb(.{ .updated = id });
@@ -186,6 +231,23 @@ pub fn CrudService(
         /// field is skipped rather than copied, so a freshly built entity left
         /// at the zero value does not write tenant `0`.
         pub fn insertMany(self: *Self, entities: []const Entity, tenant_id: i64) !std.array_list.Managed(i64) {
+            var include_created_at = true;
+            var include_updated_at = true;
+            inline for (info.fields) |f| {
+                if (comptime (isAutoTimeField(f) and f.optional)) {
+                    for (entities) |e| {
+                        if (@field(e, f.name) == null) {
+                            if (comptime std.mem.eql(u8, f.name, "created_at")) {
+                                include_created_at = false;
+                            } else if (comptime std.mem.eql(u8, f.name, "updated_at")) {
+                                include_updated_at = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
             var b = try self.client.BulkInsert();
             defer b.deinit();
             for (entities) |e| {
@@ -194,9 +256,20 @@ pub fn CrudService(
                     if (!f.is_id and
                         !std.mem.eql(u8, f.name, "created_by") and
                         !std.mem.eql(u8, f.name, "updated_by") and
-                        !std.mem.eql(u8, f.name, tenant_col))
+                        !std.mem.eql(u8, f.name, tenant_col) and
+                        !isSoftDeleteField(f))
                     {
-                        _ = try b.setFieldValue(f.name, @field(e, f.name));
+                        if (comptime (isAutoTimeField(f) and f.optional)) {
+                            const include = if (comptime std.mem.eql(u8, f.name, "created_at"))
+                                include_created_at
+                            else
+                                include_updated_at;
+                            if (include) {
+                                _ = try b.setFieldValue(f.name, @field(e, f.name));
+                            }
+                        } else {
+                            _ = try b.setFieldValue(f.name, @field(e, f.name));
+                        }
                     }
                 }
                 _ = try b.Next();
@@ -221,7 +294,9 @@ pub fn CrudService(
         ///   another tenant already owns that id (preventing cross-tenant row
         ///   hijacking).
         ///
-        /// Result ids preserve `entities` order. Caller deinits the returned list.
+        /// Result ids preserve `entities` order. Emits `CrudEvent.created` /
+        /// `CrudEvent.updated` for each written row. Caller deinits the
+        /// returned list.
         pub fn upsertMany(self: *Self, entities: []const Entity, tenant_id: i64) !std.array_list.Managed(i64) {
             var out = try std.array_list.Managed(i64).initCapacity(self.allocator, entities.len);
             errdefer out.deinit();
@@ -240,6 +315,23 @@ pub fn CrudService(
                 }
             }
             if (new_count > 0) {
+                var include_created_at = true;
+                var include_updated_at = true;
+                inline for (info.fields) |f| {
+                    if (comptime (isAutoTimeField(f) and f.optional)) {
+                        for (new_indices.items) |idx| {
+                            if (@field(entities[idx], f.name) == null) {
+                                if (comptime std.mem.eql(u8, f.name, "created_at")) {
+                                    include_created_at = false;
+                                } else if (comptime std.mem.eql(u8, f.name, "updated_at")) {
+                                    include_updated_at = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 var bi = try self.client.BulkInsert();
                 defer bi.deinit();
                 for (new_indices.items) |idx| {
@@ -249,9 +341,20 @@ pub fn CrudService(
                         if (!f.is_id and
                             !std.mem.eql(u8, f.name, "created_by") and
                             !std.mem.eql(u8, f.name, "updated_by") and
-                            !std.mem.eql(u8, f.name, tenant_col))
+                            !std.mem.eql(u8, f.name, tenant_col) and
+                            !isSoftDeleteField(f))
                         {
-                            _ = try bi.setFieldValue(f.name, @field(e, f.name));
+                            if (comptime (isAutoTimeField(f) and f.optional)) {
+                                const include = if (comptime std.mem.eql(u8, f.name, "created_at"))
+                                    include_created_at
+                                else
+                                    include_updated_at;
+                                if (include) {
+                                    _ = try bi.setFieldValue(f.name, @field(e, f.name));
+                                }
+                            } else {
+                                _ = try bi.setFieldValue(f.name, @field(e, f.name));
+                            }
                         }
                     }
                     _ = try bi.Next();
@@ -260,6 +363,7 @@ pub fn CrudService(
                 defer inserted.deinit();
                 for (new_indices.items, inserted.items) |idx, new_id| {
                     out.items[idx] = new_id;
+                    if (self.on_event) |cb| cb(.{ .created = new_id });
                 }
             }
 
@@ -275,22 +379,38 @@ pub fn CrudService(
                         !f.immutable and
                         !std.mem.eql(u8, f.name, tenant_col) and
                         !std.mem.eql(u8, f.name, "created_by") and
-                        !std.mem.eql(u8, f.name, "updated_by"))
+                        !std.mem.eql(u8, f.name, "updated_by") and
+                        !isAutoTimeField(f) and
+                        !isSoftDeleteField(f))
                     {
                         _ = try ub.setFieldValue(f.name, @field(e, f.name));
                     }
                 }
                 _ = try ub.Where(.{ self.tenantPred(tenant_id), self.idPred(pk) });
-                const affected = try ub.Save();
-                var matched = affected > 0;
-                if (!matched and self.client.driver.dialect().kind() == .mysql) {
-                    var q = self.client.Query();
-                    defer q.deinit();
-                    _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(pk) });
-                    matched = (try q.Count()) > 0;
+                var matched = false;
+                if (ub.Save()) |affected| {
+                    matched = affected > 0;
+                    if (!matched and self.client.driver.dialect().kind() == .mysql) {
+                        var q = self.client.Query();
+                        defer q.deinit();
+                        _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(pk) });
+                        matched = (try q.Count()) > 0;
+                    }
+                } else |err| switch (err) {
+                    error.OptimisticLockConflict => {
+                        var q = self.client.Query();
+                        defer q.deinit();
+                        _ = try q.Where(.{ self.tenantPred(tenant_id), self.idPred(pk) });
+                        if ((try q.Count()) > 0) return error.OptimisticLockConflict;
+                        // Row does not exist for this tenant: fall through to
+                        // Create() without repeating the MySQL Count() check.
+                        matched = false;
+                    },
+                    else => return err,
                 }
                 if (matched) {
                     out.items[idx] = pk;
+                    if (self.on_event) |cb| cb(.{ .updated = pk });
                     continue;
                 }
 
@@ -302,14 +422,24 @@ pub fn CrudService(
                 inline for (info.fields) |f| {
                     if (!std.mem.eql(u8, f.name, "created_by") and
                         !std.mem.eql(u8, f.name, "updated_by") and
-                        !std.mem.eql(u8, f.name, tenant_col))
+                        !std.mem.eql(u8, f.name, tenant_col) and
+                        !isSoftDeleteField(f))
                     {
-                        _ = try cb.setFieldValue(f.name, @field(e, f.name));
+                        const val = @field(e, f.name);
+                        if (comptime (isAutoTimeField(f) and f.optional)) {
+                            if (val != null) {
+                                _ = try cb.setFieldValue(f.name, val);
+                            }
+                        } else {
+                            _ = try cb.setFieldValue(f.name, val);
+                        }
                     }
                 }
                 var created = try cb.Save();
                 defer zent_deinit(infos, info, &created, self.client.allocator);
-                out.items[idx] = @field(created, info.pk_field);
+                const new_id = @field(created, info.pk_field);
+                out.items[idx] = new_id;
+                if (self.on_event) |cb_evt| cb_evt(.{ .created = new_id });
             }
 
             return out;
@@ -1035,4 +1165,288 @@ test "CrudService.update skips immutable fields and works with custom pk_field" 
     defer root.custom_pk_item.deinitRowWith(allocator, &still_t5);
     try std.testing.expectEqual(@as(i64, 5), still_t5.tenant_id);
     try std.testing.expectEqualStrings("v3", still_t5.name);
+}
+
+test "CrudService update and upsertMany handle field.Version optimistic locking" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+
+    const VersionedItem = Schema("VersionedCrudItem", .{
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.String("name"),
+            field.Version("version"),
+        },
+    });
+    const info = comptime fromSchema(VersionedItem);
+    const infos = &[_]TypeInfo{info};
+    const Service = CrudService(infos, info, "tenant_id");
+
+    const Recorder = struct {
+        var updated_count: usize = 0;
+        fn on(e: CrudEvent(infos, info)) void {
+            switch (e) {
+                .updated => updated_count += 1,
+                else => {},
+            }
+        }
+    };
+    Recorder.updated_count = 0;
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+
+    const root = @import("../codegen/client.zig").makeClient(infos, allocator, driver.asDriver());
+    var svc = Service.init(allocator, root.versioned_crud_item);
+    svc.setEventListener(&Recorder.on);
+
+    // 1. update on missing row must return false (404), NOT OptimisticLockConflict.
+    try std.testing.expect(!(try svc.update(.{ .id = 9999, .tenant_id = 1, .name = "ghost", .version = 0 }, 1)));
+    try std.testing.expectEqual(@as(usize, 0), Recorder.updated_count);
+
+    // Create a row and update it with the matching version.
+    const id = try svc.create(.{ .id = 0, .tenant_id = 1, .name = "v0", .version = 0 }, 1);
+    try std.testing.expect(try svc.update(.{ .id = id, .tenant_id = 1, .name = "v1", .version = 0 }, 1));
+    try std.testing.expectEqual(@as(usize, 1), Recorder.updated_count);
+
+    // Different tenant must also see false (404), not OptimisticLockConflict.
+    try std.testing.expect(!(try svc.update(.{ .id = id, .tenant_id = 2, .name = "wrong-tenant", .version = 0 }, 2)));
+
+    // 2. update with stale version must return error.OptimisticLockConflict.
+    try std.testing.expectError(
+        error.OptimisticLockConflict,
+        svc.update(.{ .id = id, .tenant_id = 1, .name = "stale", .version = 0 }, 1),
+    );
+
+    // 3. upsertMany with explicit non-zero PK for a new row inserts cleanly.
+    const inserted_ids = try svc.upsertMany(&.{
+        .{ .id = 500, .tenant_id = 1, .name = "explicit-pk", .version = 1 },
+    }, 1);
+    defer inserted_ids.deinit();
+    try std.testing.expectEqual(@as(usize, 1), inserted_ids.items.len);
+    try std.testing.expectEqual(@as(i64, 500), inserted_ids.items[0]);
+
+    var fetched_new = (try svc.getOwned(allocator, 1, 500)).?;
+    defer root.versioned_crud_item.deinitRowWith(allocator, &fetched_new);
+    try std.testing.expectEqualStrings("explicit-pk", fetched_new.name);
+    try std.testing.expectEqual(@as(i64, 1), fetched_new.version);
+
+    // 4. upsertMany with stale version on an existing row returns OptimisticLockConflict.
+    try std.testing.expectError(
+        error.OptimisticLockConflict,
+        svc.upsertMany(&.{
+            .{ .id = 500, .tenant_id = 1, .name = "stale-upsert", .version = 0 },
+        }, 1),
+    );
+
+    // And upsertMany with the current version updates and bumps version.
+    const updated_ids = try svc.upsertMany(&.{
+        .{ .id = 500, .tenant_id = 1, .name = "fresh-upsert", .version = 1 },
+    }, 1);
+    defer updated_ids.deinit();
+    try std.testing.expectEqual(@as(i64, 500), updated_ids.items[0]);
+
+    var fetched_updated = (try svc.getOwned(allocator, 1, 500)).?;
+    defer root.versioned_crud_item.deinitRowWith(allocator, &fetched_updated);
+    try std.testing.expectEqualStrings("fresh-upsert", fetched_updated.name);
+    try std.testing.expectEqual(@as(i64, 2), fetched_updated.version);
+}
+
+test "CrudService upsertMany emits created and updated events" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+
+    const EvtItem = Schema("UpsertEventItem", .{
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.String("name"),
+        },
+    });
+    const info = comptime fromSchema(EvtItem);
+    const infos = &[_]TypeInfo{info};
+    const Service = CrudService(infos, info, "tenant_id");
+
+    const EventLog = struct {
+        var created_ids: [8]i64 = undefined;
+        var created_len: usize = 0;
+        var updated_ids: [8]i64 = undefined;
+        var updated_len: usize = 0;
+
+        fn reset() void {
+            created_len = 0;
+            updated_len = 0;
+        }
+
+        fn on(e: CrudEvent(infos, info)) void {
+            switch (e) {
+                .created => |id| {
+                    created_ids[created_len] = id;
+                    created_len += 1;
+                },
+                .updated => |id| {
+                    updated_ids[updated_len] = id;
+                    updated_len += 1;
+                },
+                .deleted => {},
+            }
+        }
+    };
+    EventLog.reset();
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+
+    const client = codegen.EntityClient(infos, info).init(allocator, driver.asDriver());
+    var svc = Service.init(allocator, client);
+
+    const existing_id = try svc.create(.{ .id = 0, .tenant_id = 1, .name = "orig" }, 1);
+    svc.setEventListener(&EventLog.on);
+
+    // Mix all three paths: BulkInsert (id == 0), UPDATE (existing_id), and
+    // fallback Create (explicit absent id = 777).
+    const ids = try svc.upsertMany(&.{
+        .{ .id = existing_id, .tenant_id = 1, .name = "updated" },
+        .{ .id = 0, .tenant_id = 1, .name = "auto-created" },
+        .{ .id = 777, .tenant_id = 1, .name = "explicit-created" },
+    }, 1);
+    defer ids.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), EventLog.created_len);
+    try std.testing.expectEqual(ids.items[1], EventLog.created_ids[0]);
+    try std.testing.expectEqual(@as(i64, 777), EventLog.created_ids[1]);
+
+    try std.testing.expectEqual(@as(usize, 1), EventLog.updated_len);
+    try std.testing.expectEqual(existing_id, EventLog.updated_ids[0]);
+}
+
+test "CrudService preserves TimeMixin defaults, refreshes updated_at, and ignores deleted_at" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const mixin = @import("../core/mixin.zig");
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+
+    const AutoDoc = Schema("AutoFieldsDoc", .{
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.String("title"),
+        },
+        .mixins = &.{ mixin.TimeMixin, mixin.SoftDeleteMixin },
+        .soft_delete = true,
+    });
+    const info = comptime fromSchema(AutoDoc);
+    const infos = &[_]TypeInfo{info};
+    const Service = CrudService(infos, info, "tenant_id");
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+
+    const root = @import("../codegen/client.zig").makeClient(infos, allocator, driver.asDriver());
+    var svc = Service.init(allocator, root.auto_fields_doc);
+
+    // 1. create with null created_at/updated_at preserves DB defaults, and
+    //    non-null deleted_at is ignored so the row is not born soft-deleted.
+    const id = try svc.create(.{
+        .id = 0,
+        .tenant_id = 1,
+        .title = "hello",
+        .created_at = null,
+        .updated_at = null,
+        .deleted_at = 123456,
+    }, 1);
+
+    var after_create = (try svc.getOwned(allocator, 1, id)).?;
+    defer root.auto_fields_doc.deinitRowWith(allocator, &after_create);
+    try std.testing.expect(after_create.created_at != null);
+    try std.testing.expect(after_create.updated_at != null);
+    try std.testing.expect(after_create.deleted_at == null);
+    const orig_created_at = after_create.created_at.?;
+
+    // Rewind updated_at in DB so we can assert auto-refresh deterministically.
+    _ = try driver.asDriver().exec(
+        "UPDATE \"" ++ info.table_name ++ "\" SET \"updated_at\" = 10 WHERE \"id\" = ?",
+        &.{.{ .int = id }},
+    );
+
+    // 2. update must not clobber created_at, must auto-refresh updated_at,
+    //    and passing a non-null deleted_at must NOT soft-delete the row.
+    const ok = try svc.update(.{
+        .id = id,
+        .tenant_id = 1,
+        .title = "hello-v2",
+        .created_at = 1,
+        .updated_at = 2,
+        .deleted_at = 999999,
+    }, 1);
+    try std.testing.expect(ok);
+
+    var after_update = (try svc.getOwned(allocator, 1, id)).?;
+    defer root.auto_fields_doc.deinitRowWith(allocator, &after_update);
+    try std.testing.expectEqualStrings("hello-v2", after_update.title);
+    try std.testing.expectEqual(@as(?i64, orig_created_at), after_update.created_at);
+    try std.testing.expect(after_update.updated_at != null);
+    try std.testing.expect(after_update.updated_at.? > 10);
+    try std.testing.expect(after_update.deleted_at == null);
+
+    // 3. insertMany with null timestamps preserves DB defaults and ignores deleted_at.
+    const batch_ids = try svc.insertMany(&.{
+        .{ .id = 0, .tenant_id = 1, .title = "b1", .created_at = null, .updated_at = null, .deleted_at = 555 },
+        .{ .id = 0, .tenant_id = 1, .title = "b2", .created_at = null, .updated_at = null, .deleted_at = 666 },
+    }, 1);
+    defer batch_ids.deinit();
+    for (batch_ids.items) |bid| {
+        var row = (try svc.getOwned(allocator, 1, bid)).?;
+        defer root.auto_fields_doc.deinitRowWith(allocator, &row);
+        try std.testing.expect(row.created_at != null);
+        try std.testing.expect(row.updated_at != null);
+        try std.testing.expect(row.deleted_at == null);
+    }
+
+    // 4. upsertMany preserves defaults on BulkInsert & fallback Create, and
+    //    never clobbers created_at / soft-deletes on UPDATE.
+    _ = try driver.asDriver().exec(
+        "UPDATE \"" ++ info.table_name ++ "\" SET \"updated_at\" = 10 WHERE \"id\" = ?",
+        &.{.{ .int = id }},
+    );
+    const up_ids = try svc.upsertMany(&.{
+        .{ .id = id, .tenant_id = 1, .title = "hello-v3", .created_at = 7, .updated_at = 8, .deleted_at = 777 },
+        .{ .id = 0, .tenant_id = 1, .title = "up-auto", .created_at = null, .updated_at = null, .deleted_at = 888 },
+        .{ .id = 888, .tenant_id = 1, .title = "up-explicit", .created_at = null, .updated_at = null, .deleted_at = 999 },
+    }, 1);
+    defer up_ids.deinit();
+
+    var up_existing = (try svc.getOwned(allocator, 1, id)).?;
+    defer root.auto_fields_doc.deinitRowWith(allocator, &up_existing);
+    try std.testing.expectEqualStrings("hello-v3", up_existing.title);
+    try std.testing.expectEqual(@as(?i64, orig_created_at), up_existing.created_at);
+    try std.testing.expect(up_existing.updated_at != null and up_existing.updated_at.? > 10);
+    try std.testing.expect(up_existing.deleted_at == null);
+
+    var up_auto = (try svc.getOwned(allocator, 1, up_ids.items[1])).?;
+    defer root.auto_fields_doc.deinitRowWith(allocator, &up_auto);
+    try std.testing.expect(up_auto.created_at != null);
+    try std.testing.expect(up_auto.updated_at != null);
+    try std.testing.expect(up_auto.deleted_at == null);
+
+    var up_explicit = (try svc.getOwned(allocator, 1, 888)).?;
+    defer root.auto_fields_doc.deinitRowWith(allocator, &up_explicit);
+    try std.testing.expect(up_explicit.created_at != null);
+    try std.testing.expect(up_explicit.updated_at != null);
+    try std.testing.expect(up_explicit.deleted_at == null);
 }

@@ -1110,7 +1110,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                     }
                     if (has_from_inverse) continue;
 
-                    if (e.relation == .o2m or e.relation == .o2o) {
+                    if ((e.relation == .o2m or e.relation == .o2o) and e.through == null) {
                         // O2M/O2O: "one User has many Cars / one Profile" → child table gets FK column.
                         // Resolve through `columnName` so an explicit StorageKey on the target's FK field
                         // matches the physical column, and emit the FK constraint even when `addEdgeFields`
@@ -1417,4 +1417,29 @@ test "ddl: From edge with StorageKey on explicit FK field emits no duplicate col
     try std.testing.expectEqual(@as(usize, 1), cross.foreign_keys.len);
     try std.testing.expectEqualStrings("owner_fk_col", cross.foreign_keys[0].columns[0]);
     try std.testing.expectEqualStrings("ddl_sk_owner", cross.foreign_keys[0].ref_table);
+}
+
+test "ddl: one-sided To(...).Through(...) does not inject FK column or constraint onto target table" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("../codegen/graph.zig").buildGraph;
+
+    const Tag = schema("Tag", .{ .fields = &.{field.String("name")} });
+    const Link = schema("Link", .{
+        .fields = &.{ field.Int("member_id"), field.Int("tag_id") },
+    });
+    const Member = schema("Member", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("tags", Tag).Through(Link)},
+    });
+
+    const g = comptime buildGraph(&.{ Member, Tag, Link });
+    const tag_tbl = comptime tableFromTypeInfoCrossRef(g.types[1], g.types);
+
+    const ddl = try createTableSQLAlloc(std.testing.allocator, tag_tbl, Dialect.sqlite);
+    defer std.testing.allocator.free(ddl);
+    try std.testing.expect(std.mem.indexOf(u8, ddl, "\"member_id\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ddl, "FOREIGN KEY (\"member_id\")") == null);
+    try std.testing.expectEqual(@as(usize, 0), tag_tbl.foreign_keys.len);
 }

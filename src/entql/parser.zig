@@ -230,7 +230,9 @@ const Lexer = struct {
             }
             const num_str = self.input[start..self.pos];
             if (is_float) {
-                return Token{ .float = try std.fmt.parseFloat(f64, num_str) };
+                const f = try std.fmt.parseFloat(f64, num_str);
+                if (!std.math.isFinite(f)) return error.Overflow;
+                return Token{ .float = f };
             } else {
                 return Token{ .integer = try std.fmt.parseInt(i64, num_str, 10) };
             }
@@ -1218,4 +1220,17 @@ test "EntQL: excessive nesting depth fails with MaxDepthExceeded without leaking
         }
         try std.testing.expectError(error.MaxDepthExceeded, parse(allocator, buf.items));
     }
+}
+
+test "EntQL: overflowing float literals return error.Overflow" {
+    const allocator = std.testing.allocator;
+    const digits: [310]u8 = @splat('9');
+
+    const pos = try allocator.print("score > {s}.0", .{digits});
+    defer allocator.free(pos);
+    try std.testing.expectError(error.Overflow, parse(allocator, pos));
+
+    const neg = try allocator.print("score < -{s}.0", .{digits});
+    defer allocator.free(neg);
+    try std.testing.expectError(error.Overflow, parse(allocator, neg));
 }

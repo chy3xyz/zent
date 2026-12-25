@@ -2,6 +2,7 @@ const std = @import("std");
 const budget = @import("../base/budget.zig");
 const edgeTargetInfo = @import("graph.zig").edgeTargetInfo;
 const TypeInfo = @import("graph.zig").TypeInfo;
+const FieldInfo = @import("graph.zig").FieldInfo;
 const EdgeInfo = @import("graph.zig").EdgeInfo;
 const Value = @import("../base/value.zig").Value;
 
@@ -397,20 +398,24 @@ pub fn deinitEntity(comptime infos: []const TypeInfo, comptime info: TypeInfo, s
     }
 
     inline for (info.fields) |f| {
-        // `.json` payloads (including slice-typed JSON like `field.JSON("tags", []const []const u8)`)
-        // live in `json_arena` and were already released above — never free them
-        // a second time through the entity allocator. Raw `[]const u8`/`[]u8`
-        // and `[]const f32`/`[]f32` columns are scanned onto the entity
-        // allocator by `scanColumn` instead, so free them here.
-        if (f.field_type == .json and
-            f.zig_type != []const u8 and f.zig_type != []u8 and
-            f.zig_type != []const f32 and f.zig_type != []f32) continue;
+        if (comptime isArenaJsonField(f)) continue;
         if (!comptime isOwningField(f.zig_type)) continue;
         const field_type = if (f.optional) ?f.zig_type else f.zig_type;
         const fp: *field_type = &@field(self, f.name);
         FreeField(field_type, fp, allocator);
     }
     deinitEntityEdges(infos, info, self, allocator);
+}
+
+/// Whether a `.json` field's payload lives in the entity's `json_arena`
+/// rather than on the entity's main allocator. Raw JSON text (`[]const u8`,
+/// `[]u8`) and vector slices (`[]const f32`, `[]f32`) are scanned onto and
+/// freed from the entity allocator directly; structured JSON payloads live in
+/// `json_arena`.
+pub fn isArenaJsonField(comptime f: FieldInfo) bool {
+    return f.field_type == .json and
+        f.zig_type != []const u8 and f.zig_type != []u8 and
+        f.zig_type != []const f32 and f.zig_type != []f32;
 }
 
 /// Recursively free eager-loaded edges (one level of nesting supported).
@@ -454,7 +459,7 @@ pub fn deinitEagerTarget(comptime infos: []const TypeInfo, comptime info: TypeIn
         }
     }
     inline for (info.fields) |tf| {
-        if (tf.field_type == .json and tf.zig_type != []const u8) continue;
+        if (comptime isArenaJsonField(tf)) continue;
         if (!comptime isOwningField(tf.zig_type)) continue;
         const field_type = if (tf.optional) ?tf.zig_type else tf.zig_type;
         const fp: *field_type = &@field(self, tf.name);
@@ -739,9 +744,9 @@ pub fn dupeJsonInto(
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         inline for (info.fields) |f| {
-            // Match `deinitEntity`: raw `[]const u8` JSON columns live on the
-            // entity allocator, not `json_arena`.
-            if (f.field_type != .json or f.zig_type == []const u8) continue;
+            // Match `deinitEntity`: raw JSON text and vector slice columns
+            // live on the entity allocator, not `json_arena`.
+            if (comptime !isArenaJsonField(f)) continue;
             const field_type = if (f.optional) ?f.zig_type else f.zig_type;
             @field(self, f.name) = try dupeDeep(field_type, @field(self, f.name), arena.allocator());
         }
@@ -843,19 +848,15 @@ pub fn ownedCopy(
     // owned twin. Carrying them would need a second dupe pass below.
     if (comptime @hasField(T, "select_values")) out.select_values = .{};
     inline for (info.fields) |f| {
-        // Non-raw `.json` payloads are arena-owned and were re-homed above —
-        // `deinitEntity` releases them through `json_arena`, never here. Raw
-        // `[]const u8` JSON columns live on the entity allocator and MUST be
-        // cleared and duplicated below to match `deinitEntity`.
-        if (f.field_type == .json and f.zig_type != []const u8) continue;
+        if (comptime isArenaJsonField(f)) continue;
         const FieldType = if (f.optional) ?f.zig_type else f.zig_type;
         if (comptime isOwningField(FieldType)) @field(out, f.name) = emptyOwnedValue(FieldType);
     }
 
-    errdefer deinitEntity(infos, info, &out, allocator);
+    errdefer deinitEagerTarget(infos, info, &out, allocator);
 
     inline for (info.fields) |f| {
-        if (f.field_type == .json and f.zig_type != []const u8) continue;
+        if (comptime isArenaJsonField(f)) continue;
         const FieldType = if (f.optional) ?f.zig_type else f.zig_type;
         if (comptime !isOwningField(FieldType)) continue;
         @field(out, f.name) = try dupeOwned(FieldType, @field(src, f.name), allocator);
@@ -1381,4 +1382,76 @@ test "ownedCopy duplicates raw []const u8 JSON field on entity allocator without
     defer deinitEntity(infos, info, &copy, allocator);
     try std.testing.expectEqualStrings("hello", copy.title);
     try std.testing.expectEqualStrings("{\"k\":1}", copy.payload);
+}
+
+test "Track1 entity: JSON []u8 and []const f32 ownership across Save, Query, ownedCopy, WithEdge" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const S = struct {
+        const Item = Schema("T1JsonSliceItem", .{
+            .fields = &.{
+                field.JSON("raw", []u8),
+                field.JSON("vec", []const f32),
+            },
+        });
+        const Box = Schema("T1JsonSliceBox", .{
+            .fields = &.{field.String("label")},
+            .edges = &.{edge.To("items", Item)},
+        });
+    };
+    const g = comptime buildGraph(&.{ S.Box, S.Item });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    var box_c = try root.t1_json_slice_box.Create();
+    defer box_c.deinit();
+    _ = try box_c.setFieldValue("label", "b1");
+    var box = try box_c.Save();
+    defer root.t1_json_slice_box.deinitRow(&box);
+
+    var raw_buf = [_]u8{ '{', '"', 'a', '"', ':', '1', '}' };
+    const vec_vals = [_]f32{ 1.5, 2.5 };
+    var item_c = try root.t1_json_slice_item.Create();
+    defer item_c.deinit();
+    _ = try item_c.setFieldValue("raw", raw_buf[0..]);
+    _ = try item_c.setFieldValue("vec", &vec_vals);
+    _ = try item_c.setFieldValue("t1_json_slice_box_id", box.id);
+    var saved = try item_c.Save();
+    defer root.t1_json_slice_item.deinitRow(&saved);
+    try std.testing.expectEqualStrings("{\"a\":1}", saved.raw);
+    try std.testing.expectEqual(@as(usize, 2), saved.vec.len);
+    try std.testing.expectEqual(@as(f32, 1.5), saved.vec[0]);
+
+    var q = root.t1_json_slice_item.Query();
+    defer q.deinit();
+    var first = (try q.First()).?;
+    defer root.t1_json_slice_item.deinitRow(&first);
+    try std.testing.expectEqualStrings("{\"a\":1}", first.raw);
+    try std.testing.expectEqual(@as(f32, 2.5), first.vec[1]);
+
+    var copy = try ownedCopy(g.types, g.types[1], allocator, first);
+    defer deinitEntity(g.types, g.types[1], &copy, allocator);
+    try std.testing.expectEqualStrings("{\"a\":1}", copy.raw);
+    try std.testing.expectEqual(@as(f32, 1.5), copy.vec[0]);
+
+    var bq = root.t1_json_slice_box.Query();
+    defer bq.deinit();
+    _ = try bq.WithEdge("items");
+    var boxes = try bq.All();
+    defer bq.deinitRows(&boxes);
+    try std.testing.expectEqual(@as(usize, 1), boxes.items.len);
+    const items = boxes.items[0].edges.items orelse return error.MissingItems;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expectEqualStrings("{\"a\":1}", items[0].raw);
+    try std.testing.expectEqual(@as(f32, 2.5), items[0].vec[1]);
 }
