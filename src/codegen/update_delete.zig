@@ -304,6 +304,47 @@ fn buildTargetAttachQuery(
     return ub.takeQuery();
 }
 
+/// Same as `buildTargetDetachQuery` but binds the already-snapshotted
+/// `matched_pks` directly, avoiding `FROM <source>` subqueries (which MySQL
+/// rejects with ERROR 1093 on self-referencing O2M/O2O edges).
+fn buildTargetDetachQueryByPKs(
+    allocator: std.mem.Allocator,
+    dialect: Dialect,
+    step: graph_step.Step,
+    target_preds: []const sql.Predicate,
+    matched_pks: []const sql.Value,
+) !sql.OwnedQuery {
+    var ub = try sql.UpdateBuilder.initCapacity(allocator, dialect, step.to_table);
+    defer ub.deinit();
+    _ = try ub.set(step.edge_columns[0], .null);
+    _ = try ub.where(sql.In(step.edge_columns[0], matched_pks));
+    for (target_preds) |tp| _ = try ub.where(tp);
+    return ub.takeQuery();
+}
+
+/// Same as `buildTargetAttachQuery` but binds the single matched source PK
+/// directly, avoiding `FROM <source>` subqueries (MySQL ERROR 1093 on
+/// self-referencing edges) and rejecting multi-row attaches with `NotSingular`.
+fn buildTargetAttachQueryByPKs(
+    allocator: std.mem.Allocator,
+    dialect: Dialect,
+    step: graph_step.Step,
+    target_preds: []const sql.Predicate,
+    ids: []const i64,
+    matched_pks: []const sql.Value,
+) !sql.OwnedQuery {
+    if (matched_pks.len != 1) return error.NotSingular;
+    var vals = try allocator.alloc(sql.Value, ids.len);
+    defer allocator.free(vals);
+    for (ids, 0..) |id, i| vals[i] = .{ .int = id };
+    var ub = try sql.UpdateBuilder.initCapacity(allocator, dialect, step.to_table);
+    defer ub.deinit();
+    _ = try ub.set(step.edge_columns[0], matched_pks[0]);
+    _ = try ub.where(sql.In(step.to_column, vals));
+    for (target_preds) |tp| _ = try ub.where(tp);
+    return ub.takeQuery();
+}
+
 /// The contract the three *singleton* entry points share — `SaveOne` /
 /// `ExecOne` / `ForceExecOne` — is "the statement moved exactly one row".
 ///
@@ -683,7 +724,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         /// matched rows). Soft-deleted targets are excluded from O2M/O2O FK
         /// writes; M2M junction rows are skipped for trashed targets by the
         /// read paths, not by the write.
-        fn execEdgeActions(self: *Self, source_preds: []const sql.Predicate) SaveError!void {
+        fn execEdgeActions(self: *Self, source_preds: []const sql.Predicate, matched_pks: []const sql.Value) SaveError!void {
             if (self.edge_actions.items.len == 0) return;
             const dialect = self.driver.dialect();
             inline for (info.edges) |edge| {
@@ -738,19 +779,22 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                         switch (action.op) {
                             .set_ids => {
                                 {
-                                    var dq = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, source_preds) catch |err| return mapBuildError(err);
+                                    var dq = buildTargetDetachQueryByPKs(self.allocator, dialect, step, target_preds.items, matched_pks) catch |err| return mapBuildError(err);
                                     defer dq.deinit();
                                     self.ensureDeadline();
                                     _ = try self.driver.execCtx(&self.execution_context, dq.sql, dq.args);
                                 }
                                 if (action.ids.len == 0) continue;
-                                var aq = buildTargetAttachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, action.ids, source_preds) catch |err| return mapBuildError(err);
+                                var aq = buildTargetAttachQueryByPKs(self.allocator, dialect, step, target_preds.items, action.ids, matched_pks) catch |err| switch (err) {
+                                    error.NotSingular => return error.ValidationFailed,
+                                    else => return mapBuildError(err),
+                                };
                                 defer aq.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, aq.sql, aq.args);
                             },
                             .clear => {
-                                var q = buildTargetDetachQuery(self.allocator, dialect, step, info.table_name, target_preds.items, source_preds) catch |err| return mapBuildError(err);
+                                var q = buildTargetDetachQueryByPKs(self.allocator, dialect, step, target_preds.items, matched_pks) catch |err| return mapBuildError(err);
                                 defer q.deinit();
                                 self.ensureDeadline();
                                 _ = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
@@ -1078,7 +1122,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             // UPDATE ran.
             if (self.edge_actions.items.len > 0 and matched_pks.items.len > 0) {
                 const pk_preds = [_]sql.Predicate{sql.In(comptime pkColumn(info), matched_pks.items)};
-                try self.execEdgeActions(&pk_preds);
+                try self.execEdgeActions(&pk_preds, matched_pks.items);
             }
 
             // After hooks on success.

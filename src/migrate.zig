@@ -707,21 +707,13 @@ fn createTables(
     // We handle this by building the table definition with FK columns from both
     // own From edges AND from cross-referenced To edges.
     inline for (infos) |info| {
-        if (info.is_view) {
-            const sql = try createViewSQLAlloc(allocator, info, dialect);
-            defer allocator.free(sql);
-            _ = try driver_drv.exec(
-                sql,
-                &.{},
-            );
-        } else {
-            const table = comptime tableFromTypeInfoCrossRef(info, infos);
-            warnOutOfGraphEdgeRefs(info, infos);
-            warnDegradedColumnTypes(table, dialect);
-            const sql = try createTableSQLAllocWithServer(allocator, table, dialect, server);
-            defer allocator.free(sql);
-            _ = try driver_drv.exec(sql, &.{});
-        }
+        if (info.is_view) continue;
+        const table = comptime tableFromTypeInfoCrossRef(info, infos);
+        warnOutOfGraphEdgeRefs(info, infos);
+        warnDegradedColumnTypes(table, dialect);
+        const sql = try createTableSQLAllocWithServer(allocator, table, dialect, server);
+        defer allocator.free(sql);
+        _ = try driver_drv.exec(sql, &.{});
     }
 
     // Create junction tables for M2M edges (both To and From sides).
@@ -740,6 +732,16 @@ fn createTables(
                 );
             }
         }
+    }
+
+    // Create views after all entity tables and M2M junction tables exist so
+    // PostgreSQL / MySQL eager view validation succeeds regardless of schema
+    // declaration order.
+    inline for (infos) |info| {
+        if (!info.is_view) continue;
+        const sql = try createViewSQLAlloc(allocator, info, dialect);
+        defer allocator.free(sql);
+        _ = try driver_drv.exec(sql, &.{});
     }
 }
 
@@ -1467,79 +1469,8 @@ pub fn planMigrateStatements(
     // table, diff it". Same existence + history gates as the real path.
     var created: [infos.len]bool = @splat(false);
     inline for (infos, 0..) |info, i| {
-        if (info.is_view) {
-            // Non-SQLite dialects use `CREATE OR REPLACE VIEW`, so hashing
-            // `info.view_sql` into the version makes an updated view definition
-            // re-emit and converge automatically. SQLite keeps the empty-detail
-            // version because its `CREATE VIEW IF NOT EXISTS` cannot replace in
-            // place; changes on SQLite go through the `else` branch below
-            // (compare `sqlite_master.sql` -> `DROP VIEW` + `CREATE VIEW`).
-            const version = computeMigrationVersion(
-                info.table_name,
-                "create_view",
-                if (dialect.kind() == .sqlite) "" else (info.view_sql orelse ""),
-            );
-            if (!versionContains(applied, version)) {
-                const rendered = try createViewSQLAlloc(allocator, info, dialect);
-                var rendered_in_plan = false;
-                defer if (!rendered_in_plan) allocator.free(rendered);
-
-                if (dialect.kind() == .sqlite) {
-                    var views = try getExistingViews(allocator, driver, info.table_name);
-                    defer freeExistingViews(allocator, &views);
-                    if (views.items.len > 0 and !viewDefinitionMatches(views.items[0].definition, rendered)) {
-                        var drop_buf = try std.array_list.Managed(u8).initCapacity(allocator, 64);
-                        defer drop_buf.deinit();
-                        try drop_buf.appendSlice("DROP VIEW IF EXISTS ");
-                        try quoteIdentToBuffer(dialect, &drop_buf, info.table_name);
-                        try appendPlanned(allocator, &plan, try drop_buf.toOwnedSlice(), null);
-                    }
-                }
-                rendered_in_plan = true;
-                try appendPlanned(allocator, &plan, rendered, version);
-            } else {
-                // Version is recorded but the view may have been dropped
-                // out-of-band. If the view no longer exists, re-create it.
-                var existing = try getExistingColumns(allocator, driver, info.table_name);
-                if (existing.items.len == 0) {
-                    existing.deinit();
-                    try appendPlanned(allocator, &plan, try createViewSQLAlloc(allocator, info, dialect), version);
-                } else {
-                    freeExistingColumns(allocator, &existing);
-                    // SQLite has no `CREATE OR REPLACE VIEW`, and its
-                    // `IF NOT EXISTS` is a no-op for an *existing* view — so a
-                    // changed `view_sql` used to leave the stale definition
-                    // standing forever while every other dialect converged. Drop
-                    // and re-create, **only when the stored statement differs
-                    // from the one this schema renders**: otherwise every
-                    // migration would drop a view it did not change (a view of
-                    // another view is not something to drop for fun).
-                    if (dialect.kind() == .sqlite) {
-                        // Ownership, spelled out because all three outcomes
-                        // differ: `rendered` is freed here when the definitions
-                        // agree (nothing is planned), it moves into the plan when
-                        // they differ, and `appendPlanned` frees it on its own
-                        // error path. A flag is the only way to say all three
-                        // without leaking it or freeing it twice.
-                        const rendered = try createViewSQLAlloc(allocator, info, dialect);
-                        var rendered_in_plan = false;
-                        defer if (!rendered_in_plan) allocator.free(rendered);
-
-                        var views = try getExistingViews(allocator, driver, info.table_name);
-                        defer freeExistingViews(allocator, &views);
-                        if (views.items.len > 0 and !viewDefinitionMatches(views.items[0].definition, rendered)) {
-                            var drop_buf = try std.array_list.Managed(u8).initCapacity(allocator, 64);
-                            defer drop_buf.deinit();
-                            try drop_buf.appendSlice("DROP VIEW IF EXISTS ");
-                            try quoteIdentToBuffer(dialect, &drop_buf, info.table_name);
-                            try appendPlanned(allocator, &plan, try drop_buf.toOwnedSlice(), null);
-                            rendered_in_plan = true;
-                            try appendPlanned(allocator, &plan, rendered, version);
-                        }
-                    }
-                }
-            }
-        } else {
+        if (info.is_view) continue;
+        {
             const table = comptime tableFromTypeInfoCrossRef(info, infos);
             warnOutOfGraphEdgeRefs(info, infos);
             // Same predicate the warning uses: refuse here when the caller asked
@@ -1796,6 +1727,62 @@ pub fn planMigrateStatements(
         // does — that statement is appended above.
         if (opts.add_missing_foreign_keys and !created[i]) {
             try planMissingForeignKeys(allocator, &plan, driver, table, dialect);
+        }
+    }
+
+    // Step 3: views run after all entity tables, M2M junction tables, and
+    // `ALTER TABLE ... ADD COLUMN` statements so PostgreSQL / MySQL eager
+    // view validation sees every table and newly added column.
+    inline for (infos) |info| {
+        if (!info.is_view) continue;
+        const version = computeMigrationVersion(
+            info.table_name,
+            "create_view",
+            if (dialect.kind() == .sqlite) "" else (info.view_sql orelse ""),
+        );
+        if (!versionContains(applied, version)) {
+            const rendered = try createViewSQLAlloc(allocator, info, dialect);
+            var rendered_in_plan = false;
+            defer if (!rendered_in_plan) allocator.free(rendered);
+
+            if (dialect.kind() == .sqlite) {
+                var views = try getExistingViews(allocator, driver, info.table_name);
+                defer freeExistingViews(allocator, &views);
+                if (views.items.len > 0 and !viewDefinitionMatches(views.items[0].definition, rendered)) {
+                    var drop_buf = try std.array_list.Managed(u8).initCapacity(allocator, 64);
+                    defer drop_buf.deinit();
+                    try drop_buf.appendSlice("DROP VIEW IF EXISTS ");
+                    try quoteIdentToBuffer(dialect, &drop_buf, info.table_name);
+                    try appendPlanned(allocator, &plan, try drop_buf.toOwnedSlice(), null);
+                }
+            }
+            rendered_in_plan = true;
+            try appendPlanned(allocator, &plan, rendered, version);
+        } else {
+            var existing = try getExistingColumns(allocator, driver, info.table_name);
+            if (existing.items.len == 0) {
+                existing.deinit();
+                try appendPlanned(allocator, &plan, try createViewSQLAlloc(allocator, info, dialect), version);
+            } else {
+                freeExistingColumns(allocator, &existing);
+                if (dialect.kind() == .sqlite) {
+                    const rendered = try createViewSQLAlloc(allocator, info, dialect);
+                    var rendered_in_plan = false;
+                    defer if (!rendered_in_plan) allocator.free(rendered);
+
+                    var views = try getExistingViews(allocator, driver, info.table_name);
+                    defer freeExistingViews(allocator, &views);
+                    if (views.items.len > 0 and !viewDefinitionMatches(views.items[0].definition, rendered)) {
+                        var drop_buf = try std.array_list.Managed(u8).initCapacity(allocator, 64);
+                        defer drop_buf.deinit();
+                        try drop_buf.appendSlice("DROP VIEW IF EXISTS ");
+                        try quoteIdentToBuffer(dialect, &drop_buf, info.table_name);
+                        try appendPlanned(allocator, &plan, try drop_buf.toOwnedSlice(), null);
+                        rendered_in_plan = true;
+                        try appendPlanned(allocator, &plan, rendered, version);
+                    }
+                }
+            }
         }
     }
 

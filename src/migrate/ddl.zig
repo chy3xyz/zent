@@ -357,6 +357,40 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
 /// to ask and keeps the historical shape — `toSnakeCase(target_name)`
 /// referencing `"id"` — the same fallback `tableFromTypeInfoCrossRef` keeps,
 /// because the reference dangles either way.
+/// Synthesize a foreign-key `ColumnDef` that inherits the referenced entity's
+/// primary-key SQL type (`logical_type`, `sql_type`, `varchar_sql`,
+/// `sql_type_override`) so UUID/String/BIGINT PKs get type-compatible FK
+/// columns on PostgreSQL and MySQL instead of hardcoded `INTEGER`.
+fn pkColumnDefFor(
+    comptime target_info: ?TypeInfo,
+    comptime col_name: []const u8,
+    comptime not_null: bool,
+    comptime unique: bool,
+) ColumnDef {
+    if (target_info) |ti| {
+        const pk_col = pkColumn(ti);
+        for (ti.fields) |f| {
+            if (f.is_id or std.mem.eql(u8, f.column_name, pk_col)) {
+                return .{
+                    .name = col_name,
+                    .sql_type = f.sql_type,
+                    .logical_type = f.field_type,
+                    .not_null = not_null,
+                    .unique = unique,
+                    .varchar_sql = if (f.max_length) |n| field_mod.varCharSQL(n) else null,
+                    .sql_type_override = f.sql_type_override,
+                };
+            }
+        }
+    }
+    return .{
+        .name = col_name,
+        .sql_type = "INTEGER",
+        .not_null = not_null,
+        .unique = unique,
+    };
+}
+
 pub fn junctionTableForEdge(comptime edge: EdgeInfo, comptime source_info: TypeInfo, comptime all_infos: []const TypeInfo) TableDef {
     comptime {
         // Two ends × per-end name/column concatenations, per junction edge
@@ -367,6 +401,12 @@ pub fn junctionTableForEdge(comptime edge: EdgeInfo, comptime source_info: TypeI
         const ref = edgeRefTarget(edge, all_infos);
         const source_table = source_info.table_name;
         const target_table = ref.table;
+
+        if (std.mem.eql(u8, source_table, target_table)) {
+            @compileError("self-referencing implicit M2M edge on '" ++ source_table ++
+                "' would generate duplicate column '" ++ source_table ++
+                "_id'; declare an explicit edge schema with .Through(...)");
+        }
 
         const a_first = std.mem.lessThan(u8, source_table, target_table);
 
@@ -411,12 +451,12 @@ pub fn junctionTableForEdge(comptime edge: EdgeInfo, comptime source_info: TypeI
         else
             &[_]ForeignKeyDef{ fk_for_col1, fk_for_col2 };
 
+        const col1_def = pkColumnDefFor(if (a_first) source_info else ref.info, col1, true, false);
+        const col2_def = pkColumnDefFor(if (a_first) ref.info else source_info, col2, true, false);
+
         return TableDef{
             .name = table_name,
-            .columns = &.{
-                ColumnDef{ .name = col1, .sql_type = "INTEGER", .not_null = true },
-                ColumnDef{ .name = col2, .sql_type = "INTEGER", .not_null = true },
-            },
+            .columns = &.{ col1_def, col2_def },
             .primary_keys = &.{ col1, col2 },
             .foreign_keys = foreign_keys,
         };
@@ -1013,12 +1053,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                     }
                 }
                 if (!col_exists) {
-                    const col = ColumnDef{
-                        .name = fk_col_name,
-                        .sql_type = "INTEGER",
-                        .not_null = e.required,
-                        .unique = e.relation == .o2o,
-                    };
+                    const col = pkColumnDefFor(edgeRefTarget(e, all_infos).info, fk_col_name, e.required, e.relation == .o2o);
                     columns = columns ++ &[_]ColumnDef{col};
                 }
 
@@ -1089,12 +1124,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                             }
                         }
                         if (!exists) {
-                            const col = ColumnDef{
-                                .name = fk_col_name,
-                                .sql_type = "INTEGER",
-                                .not_null = true,
-                                .unique = e.relation == .o2o,
-                            };
+                            const col = pkColumnDefFor(other_info, fk_col_name, true, e.relation == .o2o);
                             columns = columns ++ &[_]ColumnDef{col};
                         }
 
