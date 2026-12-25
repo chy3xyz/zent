@@ -4,6 +4,52 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Round-4 bug sweep (57 verified fixes), part 1: drivers, CLI, migrate, scripts, CI.**
+  - PostgreSQL: `commit` fails with `TxFailed` on an aborted or inactive
+    transaction and resets `statement_timeout`; `putText` rejects embedded NUL;
+    `PQprepare` evicts stale statements on `0A000`/`26000`; savepoint `rollback`
+    releases the savepoint; `usize -> c_int` bounds checks.
+  - MySQL / SQLite / `ReadWritePool`: SSL options use `c.my_bool`; dead
+    statements are closed and their cache slot evicted (errno `1615`/`1243`);
+    integer text overflow guard; `BIGINT UNSIGNED` `insert_id` guard; savepoint
+    `RELEASE` and inactive-`commit()` checks; SQLite expired execution context
+    rejected before step; nested `progress_handler`/`busy_timeout` restored;
+    `last_insert_id` only for INSERT/REPLACE; MariaDB single-domain GTID monotonicity.
+  - `check_sql` CLI: RFC 3986 two-pass `redactDsn`, so DSN credentials never leak.
+  - Migrate: per-view SHA-256 checksum so a view rollback re-applies
+    `CREATE OR REPLACE VIEW` on PostgreSQL and MySQL.
+  - Examples `start`/`advanced` return an error on unexpected success.
+  - Scripts and CI: `bump-version.sh` commits before tagging and uses a portable
+    `sed`; `snap-tag.yml` and `ci.yml` (`fetch-tags`) fixes; `check-pg-wire.sh`,
+    `bench-compare.sh`, `check-release-tag.sh`, `release.sh` fixes;
+    `dialect_matrix`, `postgres`, `mysql` and `read_write_pool` integration test
+    fixes, including `SKIP_PG`/`SKIP_MYSQL` guards and `defer` ordering.
+- **Round-4 bug sweep, part 2: graph, DDL, query, mutation, CRUD services.**
+  - Graph and DDL: a one-sided `To(...).Through(...)` resolves to M2M; Through
+    junction columns honour custom `From` FK columns, `StorageKey` and self-referencing
+    M2M; multiple self-referencing O2M edges are no longer misclassified; keyless
+    views (`.pk = ""`) are supported and no bogus FK or `REFERENCES` DDL is emitted
+    for views; soft-delete column names are honoured in neighbour and edge-count queries.
+  - Query: Modify JOIN root-table qualification is shared by SELECT and aggregate
+    queries; `QueryIterator` owns `join_edges` (fixes a use-after-free);
+    `AggregateBy` keeps typed SQLite group keys; `First`/`Exist` honour `Limit(0)`;
+    `CursorKeyset` supports UUID and String primary keys; `loadEdgePath` separates
+    scratch and arena allocators.
+  - Create, update, delete and client: `SaveOrUpdateOn` maps `StorageKey`;
+    `AddEdge`, `AddEdgeIDs`, `RemoveEdgeIDs`, `SetEdgeIDs` and `QueryEdge` support
+    UUID and String primary keys; MySQL UUID upsert skips the NULL re-query; the
+    MySQL `Update.Modify` JOIN qualifies SET columns and counts distinct matches;
+    audit and bulk-update fields require `int` and `!immutable`; `Restore` restores
+    the predicate list; all `deleted_at` literals use the configured soft-delete column.
+  - Services: `cursorPage` compiles on read-only view entities; `CursorOptions`
+    defaults to the primary key; `get` and `findByIds` support any primary-key type;
+    `CrudService` guards `i64` primary keys at compile time; `insertMany` and
+    `upsertMany` keep explicit `TimeMixin` timestamps in mixed batches.
+- **Test stability.** The wall-clock unit-consistency test brackets its readings
+  instead of using a fixed 2µs window, which flaked on virtualised CI runners.
+
 ## [0.99.7] - 2026-12-25
 
 ### Security
