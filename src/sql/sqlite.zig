@@ -1086,6 +1086,7 @@ const SQLiteRows = struct {
         .getText = getText,
         .getBlob = getBlob,
         .isNull = isNull,
+        .columnType = columnType,
     };
 
     fn columnCount(ptr: *anyopaque) usize {
@@ -1098,6 +1099,20 @@ const SQLiteRows = struct {
         const name = c.sqlite3_column_name(self.stmt, @intCast(index));
         if (name == null) return "";
         return std.mem.span(name);
+    }
+
+    fn columnType(ptr: *anyopaque, index: usize) driver.ColumnType {
+        const self: *SQLiteRows = @ptrCast(@alignCast(ptr));
+        const count = c.sqlite3_column_count(self.stmt);
+        if (count <= 0 or index >= @as(usize, @intCast(count))) return .unknown;
+        return switch (c.sqlite3_column_type(self.stmt, @intCast(index))) {
+            c.SQLITE_NULL => .null,
+            c.SQLITE_INTEGER => .int,
+            c.SQLITE_FLOAT => .float,
+            c.SQLITE_TEXT => .text,
+            c.SQLITE_BLOB => .blob,
+            else => .unknown,
+        };
     }
 
     fn getBool(ptr: *anyopaque, index: usize) ?bool {
@@ -2327,4 +2342,22 @@ test "Pass 27 sqlite: resetSession drops temp triggers and FK-linked temp tables
 
     // If the temp trigger had survived, this insert would fail with "no such table: t_parent".
     _ = try drv.exec("INSERT INTO items (id, val) VALUES (1, 'ok')", &.{});
+}
+
+test "SQLite: Row.columnType reports SQLite storage classes and .unknown out of range" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    var rows = try drv.query("SELECT NULL, 42, 3.14, 'hello', X'deadbeef'", &.{});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+
+    try std.testing.expectEqual(driver.ColumnType.null, row.columnType(0));
+    try std.testing.expectEqual(driver.ColumnType.int, row.columnType(1));
+    try std.testing.expectEqual(driver.ColumnType.float, row.columnType(2));
+    try std.testing.expectEqual(driver.ColumnType.text, row.columnType(3));
+    try std.testing.expectEqual(driver.ColumnType.blob, row.columnType(4));
+    try std.testing.expectEqual(driver.ColumnType.unknown, row.columnType(5));
+    try std.testing.expectEqual(driver.ColumnType.unknown, row.columnType(999));
 }

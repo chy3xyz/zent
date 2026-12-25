@@ -6539,3 +6539,25 @@ test "SQLite: Update.Modify as+join multi-table SET" {
     defer client.itg_upd_order.deinitRow(&row);
     try testing.expectEqualStrings("paid", row.status);
 }
+
+test "SQLite: Row.columnType reports cell storage classes across a mixed table" {
+    const allocator = testing.allocator;
+    var drv = try zent.sql_sqlite.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE itg_coltype (id INTEGER, f REAL, t TEXT, b BLOB, n INTEGER)", &.{});
+    _ = try drv.exec(
+        "INSERT INTO itg_coltype VALUES (?, ?, ?, ?, ?)",
+        &.{ .{ .int = 7 }, .{ .float = 1.25 }, .{ .string = "abc" }, .{ .bytes = "\x00\xff" }, .null },
+    );
+
+    var rows = try drv.query("SELECT id, f, t, b, n FROM itg_coltype", &.{});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(zent.sql_driver.ColumnType.int, row.columnType(0));
+    try testing.expectEqual(zent.sql_driver.ColumnType.float, row.columnType(1));
+    try testing.expectEqual(zent.sql_driver.ColumnType.text, row.columnType(2));
+    try testing.expectEqual(zent.sql_driver.ColumnType.blob, row.columnType(3));
+    try testing.expectEqual(zent.sql_driver.ColumnType.null, row.columnType(4));
+    try testing.expectEqual(zent.sql_driver.ColumnType.unknown, row.columnType(5));
+}

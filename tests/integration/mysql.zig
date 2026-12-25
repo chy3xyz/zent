@@ -5199,3 +5199,33 @@ test "MySQL: Tx.savepoint / savepointRollback / savepointRelease round-trip" {
     try testing.expect(rows.next() == null);
     try testing.expect(rows.nextError() == null);
 }
+
+test "MySQL: Row.columnType distinguishes int, float, text, blob, null, and out-of-range" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    _ = try drv.exec("DROP TABLE IF EXISTS zent_mysql_coltype", &.{});
+    _ = try drv.exec(
+        "CREATE TABLE zent_mysql_coltype (id BIGINT PRIMARY KEY, f DOUBLE, t TEXT, b BLOB, n INT NULL) ENGINE=InnoDB",
+        &.{},
+    );
+    defer _ = drv.exec("DROP TABLE IF EXISTS zent_mysql_coltype", &.{}) catch {};
+
+    _ = try drv.exec(
+        "INSERT INTO zent_mysql_coltype (id, f, t, b, n) VALUES (?, ?, ?, ?, ?)",
+        &.{ .{ .int = 42 }, .{ .float = 2.5 }, .{ .string = "hello" }, .{ .bytes = "\xde\xad\xbe\xef" }, .null },
+    );
+
+    var rows = try drv.query("SELECT id, f, t, b, n FROM zent_mysql_coltype WHERE id = ?", &.{.{ .int = 42 }});
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(zent.sql_driver.ColumnType.int, row.columnType(0));
+    try testing.expectEqual(zent.sql_driver.ColumnType.float, row.columnType(1));
+    try testing.expectEqual(zent.sql_driver.ColumnType.text, row.columnType(2));
+    try testing.expectEqual(zent.sql_driver.ColumnType.blob, row.columnType(3));
+    try testing.expectEqual(zent.sql_driver.ColumnType.null, row.columnType(4));
+    try testing.expectEqual(zent.sql_driver.ColumnType.unknown, row.columnType(5));
+    try testing.expect(rows.next() == null);
+    try testing.expect(rows.nextError() == null);
+}

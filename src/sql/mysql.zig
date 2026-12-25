@@ -1360,6 +1360,7 @@ pub const MySQLRows = struct {
         .getText = getText,
         .getBlob = getBlob,
         .isNull = isNull,
+        .columnType = columnType,
     };
 
     fn columnCount(ptr: *anyopaque) usize {
@@ -1373,6 +1374,13 @@ pub const MySQLRows = struct {
         const name = self.fields[index].name;
         if (name == null) return "";
         return std.mem.span(name);
+    }
+
+    fn columnType(ptr: *anyopaque, index: usize) driver.ColumnType {
+        const self: *MySQLRows = @ptrCast(@alignCast(ptr));
+        if (index >= self.num_fields) return .unknown;
+        if (isNull(ptr, index)) return .null;
+        return mysqlFieldColumnType(self.fields[index].type, self.fields[index].charsetnr);
     }
 
     /// The column's text as bound by the last fetch, or null when the cell is
@@ -1726,4 +1734,71 @@ fn disconnectedDriver() !MySQLDriver {
         .conn = c.mysql_init(null) orelse return error.MySQLInitFailed,
         .allocator = std.testing.allocator,
     };
+}
+
+/// Binary charset number in MySQL/MariaDB (`BINARY_CHARSET_NR = 63`).
+/// `TEXT`/`VARCHAR`/`CHAR` and `BLOB`/`VARBINARY`/`BINARY` share
+/// `enum_field_types` values; only true binary columns carry `charsetnr == 63`.
+const MYSQL_BINARY_CHARSET_NR: c_uint = 63;
+
+const MySQLFieldType = @FieldType(c.MYSQL_FIELD, "type");
+
+/// `MYSQL_TYPE_JSON` wire code (245 in MySQL 5.7+ and MariaDB 10.2+).
+/// Defined explicitly so older Connector/C headers without the enum still build.
+const MYSQL_TYPE_JSON_CODE: MySQLFieldType = 245;
+
+fn mysqlFieldColumnType(field_type: MySQLFieldType, charsetnr: c_uint) driver.ColumnType {
+    return switch (field_type) {
+        c.MYSQL_TYPE_NULL => .null,
+        c.MYSQL_TYPE_TINY,
+        c.MYSQL_TYPE_SHORT,
+        c.MYSQL_TYPE_INT24,
+        c.MYSQL_TYPE_LONG,
+        c.MYSQL_TYPE_LONGLONG,
+        c.MYSQL_TYPE_YEAR,
+        => .int,
+        c.MYSQL_TYPE_FLOAT,
+        c.MYSQL_TYPE_DOUBLE,
+        => .float,
+        c.MYSQL_TYPE_BIT => .blob,
+        c.MYSQL_TYPE_TINY_BLOB,
+        c.MYSQL_TYPE_MEDIUM_BLOB,
+        c.MYSQL_TYPE_LONG_BLOB,
+        c.MYSQL_TYPE_BLOB,
+        c.MYSQL_TYPE_VARCHAR,
+        c.MYSQL_TYPE_VAR_STRING,
+        c.MYSQL_TYPE_STRING,
+        => if (charsetnr == MYSQL_BINARY_CHARSET_NR) .blob else .text,
+        c.MYSQL_TYPE_DECIMAL,
+        c.MYSQL_TYPE_NEWDECIMAL,
+        c.MYSQL_TYPE_DATE,
+        c.MYSQL_TYPE_TIME,
+        c.MYSQL_TYPE_DATETIME,
+        c.MYSQL_TYPE_TIMESTAMP,
+        c.MYSQL_TYPE_NEWDATE,
+        c.MYSQL_TYPE_ENUM,
+        c.MYSQL_TYPE_SET,
+        MYSQL_TYPE_JSON_CODE,
+        => .text,
+        else => .unknown,
+    };
+}
+
+test "MySQL: mysqlFieldColumnType distinguishes text vs blob via charsetnr and maps scalar types" {
+    try std.testing.expectEqual(driver.ColumnType.null, mysqlFieldColumnType(c.MYSQL_TYPE_NULL, 63));
+    try std.testing.expectEqual(driver.ColumnType.int, mysqlFieldColumnType(c.MYSQL_TYPE_TINY, 63));
+    try std.testing.expectEqual(driver.ColumnType.int, mysqlFieldColumnType(c.MYSQL_TYPE_LONG, 63));
+    try std.testing.expectEqual(driver.ColumnType.int, mysqlFieldColumnType(c.MYSQL_TYPE_LONGLONG, 63));
+    try std.testing.expectEqual(driver.ColumnType.float, mysqlFieldColumnType(c.MYSQL_TYPE_FLOAT, 63));
+    try std.testing.expectEqual(driver.ColumnType.float, mysqlFieldColumnType(c.MYSQL_TYPE_DOUBLE, 63));
+    try std.testing.expectEqual(driver.ColumnType.blob, mysqlFieldColumnType(c.MYSQL_TYPE_BIT, 63));
+    // TEXT and BLOB share MYSQL_TYPE_BLOB; charsetnr == 63 separates them.
+    try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(c.MYSQL_TYPE_BLOB, 45));
+    try std.testing.expectEqual(driver.ColumnType.blob, mysqlFieldColumnType(c.MYSQL_TYPE_BLOB, 63));
+    try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(c.MYSQL_TYPE_VAR_STRING, 45));
+    try std.testing.expectEqual(driver.ColumnType.blob, mysqlFieldColumnType(c.MYSQL_TYPE_VAR_STRING, 63));
+    try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(c.MYSQL_TYPE_NEWDECIMAL, 63));
+    try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(c.MYSQL_TYPE_DATETIME, 63));
+    try std.testing.expectEqual(driver.ColumnType.text, mysqlFieldColumnType(MYSQL_TYPE_JSON_CODE, 45));
+    try std.testing.expectEqual(driver.ColumnType.unknown, mysqlFieldColumnType(255, 63));
 }

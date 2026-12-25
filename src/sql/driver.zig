@@ -327,6 +327,23 @@ pub const RetryOpts = struct {
 /// narrower: a later `sqlite3_column_name` for the *same* column may invalidate an
 /// earlier pointer, so a SQLite name is reliably valid only until the next such
 /// call (fetching rows does not invalidate it).
+/// Storage/wire type category of a column in the current row, returned by
+/// `Row.columnType`.
+///
+/// Mirrors the scalar getters on `Row` (`getBool`, `getInt`, `getFloat`,
+/// `getText`, `getBlob`, `isNull`) plus `.unknown` for custom drivers/mocks
+/// that leave `Row.VTable.columnType` unset (`null`), for out-of-range column
+/// indices, or for vendor-specific wire types outside these categories.
+pub const ColumnType = enum {
+    unknown,
+    null,
+    bool,
+    int,
+    float,
+    text,
+    blob,
+};
+
 pub const Row = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -346,6 +363,11 @@ pub const Row = struct {
         /// Column `index` as bytes; same borrow and lifetime as `getText`.
         getBlob: *const fn (ptr: *anyopaque, index: usize) ?[]const u8,
         isNull: *const fn (ptr: *anyopaque, index: usize) bool,
+        /// Optional hook reporting the storage/wire type category of column
+        /// `index` in the current row. Left `null` by mocks and custom drivers
+        /// that do not need dynamic column typing; `Row.columnType` returns
+        /// `.unknown` when unset.
+        columnType: ?*const fn (ptr: *anyopaque, index: usize) ColumnType = null,
     };
 
     pub fn columnCount(self: Row) usize {
@@ -357,6 +379,17 @@ pub const Row = struct {
     /// overwrite a name, so it stays valid for as long as the `Rows` object.
     pub fn columnName(self: Row, index: usize) []const u8 {
         return self.vtable.columnName(self.ptr, index);
+    }
+
+    /// Storage/wire type category of column `index` in the current row.
+    ///
+    /// Built-in drivers return `.null` when the cell is SQL `NULL`, and
+    /// `.unknown` when `index` is out of bounds or the wire type is not one of
+    /// the scalar categories. Drivers or mocks that omit `VTable.columnType`
+    /// always answer `.unknown`.
+    pub fn columnType(self: Row, index: usize) ColumnType {
+        if (self.vtable.columnType) |f| return f(self.ptr, index);
+        return .unknown;
     }
 
     pub fn getBool(self: Row, index: usize) ?bool {
@@ -1194,4 +1227,65 @@ test "backoffDelay caps attempt 1 to max_backoff_ms when base exceeds max" {
         try std.testing.expect(d <= 100);
     }
     try std.testing.expectEqual(@as(u64, 0), backoffDelay(1, .{ .base_backoff_ms = 500, .max_backoff_ms = 0 }));
+}
+
+test "Row.columnType defaults to .unknown when VTable hook is omitted and forwards when provided" {
+    // MockRow leaves `.columnType` unset (default null): backwards-compatible.
+    var mock = MockRow{ .text = "hi", .blob = null };
+    try std.testing.expectEqual(ColumnType.unknown, mock.row().columnType(0));
+
+    const TypedMock = struct {
+        types: []const ColumnType,
+        fn columnCount(ptr: *anyopaque) usize {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.types.len;
+        }
+        fn columnName(_: *anyopaque, _: usize) []const u8 {
+            return "c";
+        }
+        fn getBool(_: *anyopaque, _: usize) ?bool {
+            return null;
+        }
+        fn getInt(_: *anyopaque, _: usize) ?i64 {
+            return null;
+        }
+        fn getFloat(_: *anyopaque, _: usize) ?f64 {
+            return null;
+        }
+        fn getText(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn getBlob(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn isNull(_: *anyopaque, _: usize) bool {
+            return true;
+        }
+        fn columnType(ptr: *anyopaque, idx: usize) ColumnType {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (idx >= self.types.len) return .unknown;
+            return self.types[idx];
+        }
+        const vt = Row.VTable{
+            .columnCount = columnCount,
+            .columnName = columnName,
+            .getBool = getBool,
+            .getInt = getInt,
+            .getFloat = getFloat,
+            .getText = getText,
+            .getBlob = getBlob,
+            .isNull = isNull,
+            .columnType = columnType,
+        };
+    };
+
+    var typed = TypedMock{ .types = &.{ .null, .bool, .int, .float, .text, .blob } };
+    const r = Row{ .ptr = &typed, .vtable = &TypedMock.vt };
+    try std.testing.expectEqual(ColumnType.null, r.columnType(0));
+    try std.testing.expectEqual(ColumnType.bool, r.columnType(1));
+    try std.testing.expectEqual(ColumnType.int, r.columnType(2));
+    try std.testing.expectEqual(ColumnType.float, r.columnType(3));
+    try std.testing.expectEqual(ColumnType.text, r.columnType(4));
+    try std.testing.expectEqual(ColumnType.blob, r.columnType(5));
+    try std.testing.expectEqual(ColumnType.unknown, r.columnType(6));
 }

@@ -1482,6 +1482,7 @@ const PostgresRows = struct {
         .getBlob = getBlob,
         .getBool = getBool,
         .isNull = isNull,
+        .columnType = columnType,
     };
 
     inline fn currentRow(self: *PostgresRows) c_int {
@@ -1516,6 +1517,16 @@ const PostgresRows = struct {
         const name = c.PQfname(self.result, @intCast(index));
         if (name == null) return "";
         return std.mem.span(name);
+    }
+
+    fn columnType(ptr: *anyopaque, index: usize) driver.ColumnType {
+        const self: *PostgresRows = @ptrCast(@alignCast(ptr));
+        if (self.num_fields <= 0 or index >= @as(usize, @intCast(self.num_fields))) return .unknown;
+        const row = self.currentRow();
+        if (row < 0 or row >= self.num_rows) return .unknown;
+        const col: c_int = @intCast(index);
+        if (c.PQgetisnull(self.result, row, col) != 0) return .null;
+        return pgOidColumnType(c.PQftype(self.result, col));
     }
 
     fn getInt(ptr: *anyopaque, index: usize) ?i64 {
@@ -2124,4 +2135,52 @@ test "Postgres: a bytea's text form decodes to the bytes it stands for" {
     // the empty value.
     try std.testing.expectEqual(@as(?usize, 0), byteaHexLen("\\x"));
     try std.testing.expectEqual(@as(?usize, 4), byteaHexLen("\\xdeadbeef"));
+}
+
+fn pgOidColumnType(oid: c.Oid) driver.ColumnType {
+    return switch (oid) {
+        16 => .bool, // BOOLOID
+        20, 21, 23, 26 => .int, // INT8, INT2, INT4, OID
+        700, 701 => .float, // FLOAT4, FLOAT8
+        BYTEA_OID => .blob, // 17: BYTEAOID
+        18, // CHAROID
+        19, // NAMEOID
+        25, // TEXTOID
+        114, // JSONOID
+        142, // XMLOID
+        650, // CIDROID
+        869, // INETOID
+        1042, // BPCHAROID
+        1043, // VARCHAROID
+        1082, // DATEOID
+        1083, // TIMEOID
+        1114, // TIMESTAMPOID
+        1184, // TIMESTAMPTZOID
+        1186, // INTERVALOID
+        1266, // TIMETZOID
+        1700, // NUMERICOID (decimal kept as text to preserve precision)
+        2950, // UUIDOID
+        3802, // JSONBOID
+        => .text,
+        else => .unknown,
+    };
+}
+
+test "Postgres: pgOidColumnType maps standard pg_type OIDs to ColumnType" {
+    try std.testing.expectEqual(driver.ColumnType.bool, pgOidColumnType(16));
+    try std.testing.expectEqual(driver.ColumnType.int, pgOidColumnType(21));
+    try std.testing.expectEqual(driver.ColumnType.int, pgOidColumnType(23));
+    try std.testing.expectEqual(driver.ColumnType.int, pgOidColumnType(20));
+    try std.testing.expectEqual(driver.ColumnType.int, pgOidColumnType(26));
+    try std.testing.expectEqual(driver.ColumnType.float, pgOidColumnType(700));
+    try std.testing.expectEqual(driver.ColumnType.float, pgOidColumnType(701));
+    try std.testing.expectEqual(driver.ColumnType.blob, pgOidColumnType(BYTEA_OID));
+    try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(25));
+    try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(1043));
+    try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(1700));
+    try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(2950));
+    try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(3802));
+    try std.testing.expectEqual(driver.ColumnType.text, pgOidColumnType(1184));
+    try std.testing.expectEqual(driver.ColumnType.unknown, pgOidColumnType(705)); // UNKNOWNOID
+    try std.testing.expectEqual(driver.ColumnType.unknown, pgOidColumnType(999999));
 }

@@ -352,6 +352,24 @@ test "Postgres: PG-specific types (TIMESTAMPTZ, JSONB, UUID, BYTEA)" {
     try testing.expectEqualStrings(uuid_str, row.getText(3).?);
     try testing.expectEqualStrings("hello world", row.getText(4).?);
 
+    // Verify Row.columnType across bool, int, float, text/jsonb/uuid, bytea, null, and out-of-range.
+    {
+        var ct_rows = try drv.query(
+            \\SELECT true, id, 2.5::DOUBLE PRECISION, data, uid, payload, NULL::INT
+            \\FROM pg_type_test WHERE id = $1
+        , &.{.{ .int = res.last_insert_id.? }});
+        defer ct_rows.deinit();
+        const ct_row = ct_rows.next() orelse return error.NoRow;
+        try testing.expectEqual(zent.sql_driver.ColumnType.bool, ct_row.columnType(0));
+        try testing.expectEqual(zent.sql_driver.ColumnType.int, ct_row.columnType(1));
+        try testing.expectEqual(zent.sql_driver.ColumnType.float, ct_row.columnType(2));
+        try testing.expectEqual(zent.sql_driver.ColumnType.text, ct_row.columnType(3));
+        try testing.expectEqual(zent.sql_driver.ColumnType.text, ct_row.columnType(4));
+        try testing.expectEqual(zent.sql_driver.ColumnType.blob, ct_row.columnType(5));
+        try testing.expectEqual(zent.sql_driver.ColumnType.null, ct_row.columnType(6));
+        try testing.expectEqual(zent.sql_driver.ColumnType.unknown, ct_row.columnType(7));
+    }
+
     // Verify PG type names in information_schema.
     var type_rows = try drv.query(
         \\SELECT column_name, data_type FROM information_schema.columns
