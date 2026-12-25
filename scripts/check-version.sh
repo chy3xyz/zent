@@ -54,7 +54,7 @@ fi
 # release section and then let the release script promote [Unreleased] as well
 # — the resulting empty duplicate silently absorbs the real entries for any
 # reader that stops at the first heading.
-DUPES="$(grep '^## \[' CHANGELOG.md | sort | uniq -d || true)"
+DUPES="$(sed -n 's/^\(## \[[^]]*\]\).*/\1/p' CHANGELOG.md | sort | uniq -d || true)"
 if [[ -n "$DUPES" ]]; then
   echo "check-version: CHANGELOG.md declares a version section twice:" >&2
   echo "$DUPES" >&2
@@ -62,22 +62,22 @@ if [[ -n "$DUPES" ]]; then
   fail=1
 fi
 
-FIRST_VERSION_SECTION="$(grep '^## \[[0-9]' CHANGELOG.md | head -1 || true)"
+FIRST_VERSION_SECTION="$(grep -m 1 '^## \[[0-9]' CHANGELOG.md || true)"
 if [[ "$FIRST_VERSION_SECTION" != "## [$VERSION]"* ]]; then
   echo "check-version: CHANGELOG.md's first version section is '${FIRST_VERSION_SECTION:-none}', expected ## [$VERSION]" >&2
   fail=1
 fi
 
 # Drift guard: latest tag (e.g. v0.18.0) must not be newer than the package.
-# `git tag --sort=-v:refname` uses git's built-in version sort, so this works
-# on macOS (BSD sort has no -V) as well as Linux.
-LATEST_TAG="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1 || true)"
+# Filter to strict 3-part semver tags so pre-release tags like `v0.99.7-rc1`
+# never break bash arithmetic.
+LATEST_TAG="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
 if [[ -n "$LATEST_TAG" ]]; then
   TAG_VER="${LATEST_TAG#v}"
   older() { # $1 < $2 as semver
     IFS=. read -r a b c <<<"$1"
     IFS=. read -r x y z <<<"$2"
-    (( a < x )) || { (( a == x && b < y )) || { (( a == x && b == y && c < z )); }; }
+    (( 10#$a < 10#$x )) || { (( 10#$a == 10#$x && 10#$b < 10#$y )) || { (( 10#$a == 10#$x && 10#$b == 10#$y && 10#$c < 10#$z )); }; }
   }
   if older "$VERSION" "$TAG_VER"; then
     echo "check-version: package version $VERSION is older than latest tag $LATEST_TAG" >&2

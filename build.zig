@@ -51,11 +51,10 @@ pub fn build(b: *std.Build) void {
         // step quietly takes the host's header for a foreign target.
         if (root) |r| tc.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{r}) });
         const mod = tc.createModule();
-        // The link belongs on the module, not on the `TranslateC` step: the
-        // step has no `addLibraryPath`, so a cross build that needed the
-        // target's `-L` for sqlite3 died inside the translate-c node, before
-        // the link that could have said so.
-        link.sqlite(mod);
+        // Do not link `-lsqlite3` onto the translated C module itself (matches
+        // `pg_c_mod` / `my_c_mod`): every zent artifact and `linkDrivers`
+        // links sqlite explicitly, so consumers choosing `.sqlite = false` are
+        // never forced to link libsqlite3 transitively.
         break :blk mod;
     } else null;
 
@@ -367,11 +366,16 @@ pub fn build(b: *std.Build) void {
     if (my) |info| link.mysql(integ_mod, info);
 
     const integ_tests = b.addTest(.{
+        .name = "test-integration",
         .root_module = integ_mod,
     });
     const run_integ_tests = b.addRunArtifact(integ_tests);
     const integ_step = b.step("test-integration", "Run integration tests (SQLite/Postgres/MySQL when servers are available)");
     integ_step.dependOn(&run_integ_tests.step);
+
+    const install_integ = b.addInstallArtifact(integ_tests, .{});
+    const build_integ_step = b.step("build-test-integration", "Compile and install the integration test binary without running it");
+    build_integ_step.dependOn(&install_integ.step);
 }
 
 // -----------------------------------------------------------------
@@ -585,9 +589,14 @@ fn discoverPgHomebrew(b: *std.Build) ?PgInfo {
             const header = if (pathExists(b, versioned)) versioned else if (pathExists(b, plain)) plain else continue;
             const include_dir = std.fs.path.dirname(header).?;
             const lib_home = if (std.mem.eql(u8, home, "/opt/homebrew/opt")) "/opt/homebrew/lib" else "/usr/local/lib";
-            // keg-only packages keep their libraries under the opt prefix.
-            const lib_dir = if (std.mem.eql(u8, pkg, "libpq"))
-                b.fmt("{s}/libpq/lib", .{home})
+            // Versioned postgresql@N formulae are keg-only on Homebrew and keep
+            // libpq under `{home}/{pkg}/lib/{pkg}` or `{home}/{pkg}/lib`.
+            const opt_pkg_lib = b.fmt("{s}/{s}/lib/{s}", .{ home, pkg, pkg });
+            const opt_lib = b.fmt("{s}/{s}/lib", .{ home, pkg });
+            const lib_dir = if (pathExists(b, opt_pkg_lib))
+                opt_pkg_lib
+            else if (pathExists(b, opt_lib))
+                opt_lib
             else
                 b.fmt("{s}/{s}", .{ lib_home, pkg });
             return .{ .include_dir = include_dir, .lib_dir = lib_dir };
@@ -899,6 +908,6 @@ fn firstLibDirFromLibs(libs: ?[]const u8) ?[]const u8 {
 /// Returns true if `path` points to an existing file system object.
 /// Uses Zig Io (no `extern "c"`) so the build runner need not link libc.
 fn pathExists(b: *std.Build, path: []const u8) bool {
-    std.Io.Dir.accessAbsolute(b.graph.io, path, .{}) catch return false;
+    std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch return false;
     return true;
 }

@@ -33,11 +33,11 @@ UPDATE=0
 if [ "${1:-}" = "--update" ]; then UPDATE=1; fi
 
 echo "-- building the integration binary --"
-zig build test-integration >/dev/null
+zig build build-test-integration >/dev/null
 
-BIN="$(ls -t .zig-cache/o/*/test 2>/dev/null | head -1 || true)"
-if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "FAIL: no integration test binary under .zig-cache/o/*/test" >&2
+BIN="zig-out/bin/test-integration"
+if [ ! -x "$BIN" ]; then
+    echo "FAIL: integration test binary not found at $BIN" >&2
     exit 2
 fi
 
@@ -47,7 +47,7 @@ trap 'rm -f "$OUT"' EXIT
 echo "-- running against $DSN --"
 PG_DSN="$DSN" "$BIN" >"$OUT" 2>&1 || true
 
-SUMMARY="$(grep -a -oE '[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed' "$OUT" | tail -1 || true)"
+SUMMARY="$(grep -a -oE '([0-9]+ passed; [0-9]+ skipped; [0-9]+ failed|All [0-9]+ tests passed\.)' "$OUT" | tail -1 || true)"
 if [ -z "$SUMMARY" ]; then
     echo "FAIL: the run produced no summary line — the server is probably not reachable at:" >&2
     echo "      $DSN" >&2
@@ -55,6 +55,12 @@ if [ -z "$SUMMARY" ]; then
     exit 2
 fi
 echo "summary: $SUMMARY"
+
+if grep -a -qE '[1-9][0-9]* tests leaked memory\.|[1-9][0-9]* errors were logged\.' "$OUT"; then
+    echo "FAIL: integration run reported memory leaks or logged errors:" >&2
+    grep -a -E '[1-9][0-9]* tests leaked memory\.|[1-9][0-9]* errors were logged\.' "$OUT" >&2
+    exit 1
+fi
 
 python3 - "$OUT" "$BASELINE" "$UPDATE" <<'PY'
 import re

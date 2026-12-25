@@ -20,13 +20,15 @@ VERSION="${1:-}"
 PUSH=0
 if [ "${2:-}" = "--push" ]; then PUSH=1; fi
 
-case "$VERSION" in
-    [0-9]*.[0-9]*.[0-9]*) ;;
-    *)
-        echo "usage: scripts/release.sh <x.y.z> [--push]"
-        exit 2
-        ;;
-esac
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "usage: scripts/release.sh <x.y.z> [--push]"
+    exit 2
+fi
+
+if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+    echo "FAIL: tag v$VERSION already exists"
+    exit 1
+fi
 
 if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "FAIL: working tree has uncommitted changes:"
@@ -67,25 +69,36 @@ else
     echo "last release: none"
 fi
 
+sed_inplace() {
+    local expr="$1"
+    local file="$2"
+    local tmp
+    tmp="$(mktemp)"
+    sed "$expr" "$file" > "$tmp"
+    mv "$tmp" "$file"
+}
+
+OLD_RE="${OLD//./\\.}"
+
 # 1. Bump version in every reference.
-sed -i '' "s/\.version = \"$OLD\"/.version = \"$VERSION\"/" build.zig.zon
+sed_inplace "s/\.version = \"$OLD_RE\"/.version = \"$VERSION\"/" build.zig.zon
 # Also the comptime mirror consumers read (`zent.version`), so
 # scripts/check-version.sh finds them equal.
-sed -i '' "s/^pub const version = \"$OLD\";$/pub const version = \"$VERSION\";/" src/version.zig
+sed_inplace "s/^pub const version = \"$OLD_RE\";$/pub const version = \"$VERSION\";/" src/version.zig
 for f in README.md README_CN.md; do
-    if [[ -f "$f" ]]; then sed -i '' "s/$OLD/$VERSION/g" "$f"; fi
+    if [[ -f "$f" ]]; then sed_inplace "s/$OLD_RE/$VERSION/g" "$f"; fi
 done
 # AGENTS.md carries the version too, and scripts/check-version.sh checks it —
 # it drifted for four releases (v0.74.0 → v0.75.0) while nothing looked at it.
-sed -i '' "s/^- Version: \*\*v$OLD\*\*/- Version: **v$VERSION**/" AGENTS.md
+sed_inplace "s/^- Version: \*\*v$OLD_RE\*\*/- Version: **v$VERSION**/" AGENTS.md
 
 # 2. CHANGELOG: promote Unreleased to the new version.
-if ! grep -q "^## \[Unreleased\]" CHANGELOG.md; then
+if ! grep -q '^## \[Unreleased\][[:space:]]*$' CHANGELOG.md; then
     echo "FAIL: CHANGELOG.md has no [Unreleased] section"
     exit 1
 fi
-sed -i '' "s/^## \[Unreleased\]$/## [$VERSION] - $(date +%F)/" CHANGELOG.md
-first_section="$(grep -n '^## \[' CHANGELOG.md | head -1 | cut -d: -f1)"
+sed_inplace "s/^## \[Unreleased\][[:space:]]*$/## [$VERSION] - $(date +%F)/" CHANGELOG.md
+first_section="$(grep -m 1 -n '^## \[' CHANGELOG.md | cut -d: -f1)"
 tmp="$(mktemp)"
 head -n "$((first_section - 1))" CHANGELOG.md > "$tmp"
 {

@@ -39,6 +39,10 @@ done
 # commit that already carries today's snapshot tag is left alone — re-tagging it
 # under a new suffix would add a second name for the same tree (the automated
 # daily job applies the same rule).
+# Sync remote tags before choosing/checking the snapshot name so daily CI
+# `snap-YYYY-MM-DD` tags are visible locally before we create a colliding one.
+git fetch --quiet --tags origin main || true
+
 if [ -z "$NAME" ]; then
     DATE="$(date +%F)"
     for t in $(git tag -l "snap-$DATE*"); do
@@ -150,7 +154,7 @@ zig build test --summary all
 # having been written for it.
 PREV="$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)"
 if [ -n "$PREV" ]; then
-    BODY="$(git log --oneline "$PREV..HEAD" | head -40)"
+    BODY="$(git log --oneline -40 "$PREV..HEAD")"
     [ -z "$BODY" ] && BODY="(no commits since $PREV)"
 else
     BODY="$(git log --oneline -40)"

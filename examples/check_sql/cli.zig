@@ -590,21 +590,24 @@ pub fn redactDsn(allocator: std.mem.Allocator, dsn: []const u8) ![]u8 {
         var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
 
-        // Find the `@` separating userinfo from host. Normally it precedes any
-        // `/` or `?`, but an unencoded password can itself contain `/` or `?`
-        // (e.g. `postgres://u:p/a?s@host/db`): fall back to the last `@` before
-        // any `=` query assignment when the userinfo starts with `user:`.
-        const authority_end = std.mem.indexOfAnyPos(u8, dsn, after_scheme, "/?") orelse dsn.len;
+        // Find the `@` separating userinfo from host. An unencoded password can
+        // itself contain `@`, `/`, `?`, or `=` (e.g. base64 passwords), so scan
+        // backwards from the end for the last `@` whose left side contains `:`
+        // and whose right side up to `/` or `?` looks like a host[:port] (non-
+        // empty, no whitespace or `=`).
         const at_opt: ?usize = blk: {
-            if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..authority_end], '@')) |rel| {
-                break :blk after_scheme + rel;
-            }
-            const eq_pos = std.mem.indexOfScalarPos(u8, dsn, after_scheme, '=') orelse dsn.len;
-            if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..eq_pos], '@')) |rel| {
+            var pos: usize = dsn.len;
+            while (pos > after_scheme) {
+                const rel = std.mem.lastIndexOfScalar(u8, dsn[after_scheme..pos], '@') orelse break;
                 const cand = after_scheme + rel;
-                if (std.mem.indexOfScalar(u8, dsn[after_scheme..cand], ':') != null) {
+                const host_end = std.mem.indexOfAnyPos(u8, dsn, cand + 1, "/?") orelse dsn.len;
+                const host_part = dsn[cand + 1 .. host_end];
+                const host_ok = host_part.len > 0 and
+                    std.mem.indexOfAny(u8, host_part, " \t\r\n=") == null;
+                if (host_ok and std.mem.indexOfScalar(u8, dsn[after_scheme..cand], ':') != null) {
                     break :blk cand;
                 }
+                pos = cand;
             }
             break :blk null;
         };
