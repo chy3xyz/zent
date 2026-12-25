@@ -232,6 +232,8 @@ fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
     const started_ns = driver.monotonicNs();
     var workers: [concurrent_workers]Worker = undefined;
     var threads: [concurrent_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |*t| t.join();
     for (&workers, &threads) |*w, *t| {
         w.* = .{
             .pool = &pool,
@@ -239,8 +241,9 @@ fn benchConcurrentWait30x12(allocator: std.mem.Allocator, io: std.Io) !Result {
             .hold_ms = concurrent_hold_ms,
         };
         t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+        spawned += 1;
     }
-    for (&threads) |*t| t.join();
+    for (threads[0..spawned]) |*t| t.join();
     const elapsed_ns_raw = @max(driver.monotonicNs() - started_ns, 1);
     const elapsed_ms = @divTrunc(elapsed_ns_raw, std.time.ns_per_ms);
 
@@ -295,8 +298,11 @@ fn benchConcurrentNoblockCliff(allocator: std.mem.Allocator, io: std.Io) !Result
     // Borrow without metrics noise: temporarily clear hooks for the setup.
     pool.options.metrics = .{};
     var held: [concurrent_slots]*StubDriver = undefined;
+    var held_count: usize = 0;
+    defer for (held[0..held_count]) |c| pool.release(c);
     for (&held) |*slot| {
         slot.* = try pool.borrow();
+        held_count += 1;
     }
     pool.options.metrics = .{
         .context = &stats,
@@ -307,16 +313,20 @@ fn benchConcurrentNoblockCliff(allocator: std.mem.Allocator, io: std.Io) !Result
     const started_ns = driver.monotonicNs();
     var workers: [concurrent_workers]Worker = undefined;
     var threads: [concurrent_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |*t| t.join();
     for (&workers, &threads) |*w, *t| {
         // One attempt each while slots are held → expect PoolExhausted.
         w.* = .{ .pool = &pool, .rounds = 1, .hold_ms = 0 };
         t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+        spawned += 1;
     }
-    for (&threads) |*t| t.join();
+    for (threads[0..spawned]) |*t| t.join();
     const elapsed_ns_raw = @max(driver.monotonicNs() - started_ns, 1);
     const elapsed_ms = @divTrunc(elapsed_ns_raw, std.time.ns_per_ms);
 
-    for (held) |c| pool.release(c);
+    for (held[0..held_count]) |c| pool.release(c);
+    held_count = 0;
 
     const exhausted = stats.exhausted.load(.monotonic);
     const ok = stats.ok.load(.monotonic);
