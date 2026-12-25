@@ -2021,3 +2021,117 @@ scope guard for it, so two rules keep a pool healthy:
   "no connection could be handed out" warning carries the same number — an age
   that keeps growing with `in_use == total` is a leaked borrow, not a pool that
   is too small.
+
+## 11. Production & Cross-Dialect Pitfalls (Lessons from Hardening)
+
+Concrete rules distilled from real defects fixed across the driver, codegen,
+migration, and service layers. Following them avoids subtle cross-dialect
+failures, memory leaks, and multi-tenant leaks in application code.
+
+### 11a. Schema relations & primary keys
+
+- **O2M vs O2O `.Unique()` placement:**
+  - Standard **O2M/M2O** (`User` has many `Car`s): `edge.To("cars", Car)` on
+    `User` + `edge.From("owner", User).Ref("cars").Unique()` on `Car`. The
+    `.Unique()` on `From` means "each car has at most one owner" — the
+    synthesized `car.owner_id` FK column is **not** `UNIQUE`.
+  - **O2O** (`User` has one `Card`): `edge.To("card", Card).Unique()` on `User`
+    + `edge.From("owner", User).Ref("card")` on `Card`. The FK column `owner_id`
+    gets `UNIQUE` even if the `From` side omits `.Unique()`.
+- **Self-referencing M2M requires `.Through(EdgeSchema)`:** An implicit
+  self-referencing M2M edge (e.g. `User.friends -> User`) would generate two
+  identical `user_id` columns in `user_user` and is rejected at compile time.
+  Always declare an explicit edge schema with distinct FK columns and
+  `.Through(...)`.
+- **Non-integer primary keys (UUID / String / BIGINT):**
+  - Auto-generated FK columns (both M2M junction tables and O2M/M2O/O2O FKs)
+    inherit the target primary key's SQL type automatically — you do not need
+    manual `.SqlType(...)` workarounds for UUID or string PKs on PostgreSQL or
+    MySQL.
+  - `SetEdgeIDs` on an O2M/O2O edge attaches children to a **single** matched
+    source row; matching multiple source rows returns `error.ValidationFailed`.
+  - On SQLite, `SaveOrUpdateOn` uses `ON CONFLICT (...) DO UPDATE` (preserving
+    the existing row's `id` and FK references) rather than `INSERT OR REPLACE`
+    (which deletes and re-inserts).
+
+### 11b. Soft delete, privacy & multi-tenant safety
+
+- **Soft delete applies uniformly across reads and writes:** `Query`, `Update`,
+  `BulkUpdate`, `Delete`, `BulkDelete`, `OrderByEdgeCount` (including M2M
+  junction counts), and `Has<Edge>With` (including `Delete().Restore()`) all
+  filter `deleted_at IS NULL` automatically. Do not expect `Update()` or
+  `BulkUpdate()` to modify a soft-deleted row; restore it first.
+- **`DataScopePolicy` is fail-closed on reads and creates:** A `.create`
+  without `PrivacyContext.extra`, with an empty `dept_ids` slice, or with
+  `dept_ids.len > max_dept_ids` is denied. Use `.all` when an operation is
+  intentionally unrestricted.
+- **Composing raw SQL with `zent.scope.withClause`:** Prefer `withClause` over
+  manual string concatenation — it automatically parenthesizes a caller's
+  `WHERE` clause containing a top-level `OR` (`(a = 1 OR b = 2) AND tenant_id = ?`)
+  and inserts a newline after a trailing `--` line comment.
+- **User-supplied filters (`WhereEntQL`):** `CONTAINS` automatically escapes
+  `%`, `_`, and `\` wildcards, and string literals unescape `\"`, `\'`, `\\`,
+  `\n`, `\r`, `\t`. Always pass untrusted sort columns through `entql.parseOrder`
+  or `crud_helpers.paginatedWithOptions` (which accepts string literals like
+  `"created_at"` directly and validates against schema fields).
+
+### 11c. Connection pools, read/write split & session hygiene
+
+- **Always bound borrows with `ExecutionContext`:** Use `beginTxCtx` /
+  `borrowCtx` / `withTimeout` on request paths. An already-expired deadline
+  (`0ms` remaining) performs a single non-blocking attempt and returns
+  `error.PoolWaitTimeout` immediately without sleeping through retry backoff.
+- **Hold a `Lease` or `Tx` when you want prepared-statement reuse on PostgreSQL:**
+  `PostgresDriver.resetSession` evicts the per-connection statement cache on
+  pool release so a previous borrower's `search_path` or `TEMP TABLE` cannot
+  leak relation OIDs across tenants or trigger SQLSTATE `0A000`.
+- **Do not leave raw `BEGIN` open on pooled connections:** All three drivers
+  (including MySQL via `SERVER_STATUS_IN_TRANS`) detect ambient transactions on
+  `release()` and roll them back, and PostgreSQL skips `SET statement_timeout`
+  when `PQTRANS_INERROR` so `ROLLBACK` never fails with `25P02`. Still, prefer
+  `client.beginTx()` + `defer tx.deinit()` so transactions are explicit.
+- **`ReadWritePool` read-after-write:** Call `noteWrite()` after committing a
+  write so subsequent reads honor `sticky_write_ms` / `lsn_wait_ms` (monotonic
+  on both PostgreSQL LSN and single-UUID MySQL GTID). Failed replica LSN probes
+  trip the replica circuit breaker immediately rather than burning the full
+  `lsn_wait_ms` budget.
+
+### 11d. Migrations, views & cross-dialect SQL
+
+- **Views can reference any table, M2M junction, or newly added column:**
+  `migrateSchema` and `createAllTables` always create/update views *after* all
+  entity tables, M2M junction tables, and `ALTER TABLE ... ADD COLUMN` steps,
+  satisfying PostgreSQL and MySQL eager view validation regardless of schema
+  declaration order.
+- **Dialect-specific PK DDL:**
+  - PostgreSQL `INT8`/`BIGINT` auto-increment PKs emit `BIGSERIAL`; `SMALLINT`/`INT2`
+    emit `SMALLSERIAL`.
+  - SQLite `AUTOINCREMENT` is only emitted for `INTEGER PRIMARY KEY` (never
+    `INT`), and non-`INTEGER` PKs (UUID/String) emit explicit `NOT NULL`.
+- **Portable pagination without `LIMIT`:** Calling `.Offset(n)` without
+  `.Limit(...)` is safe across all three dialects — zent emits `LIMIT -1` on
+  SQLite and `LIMIT 18446744073709551615` on MySQL/MariaDB.
+- **PostgreSQL `E'...'` and `$` in identifiers:** Placeholder translation, CTE
+  rebasing, and migration SQL splitting all recognize PostgreSQL `E'...'`
+  backslash escapes and ignore `$` inside identifiers (e.g. `col$1`), so you do
+  not need to avoid them in raw SQL or migration files.
+
+### 11e. Scanning, JSON ownership, vectors & UUIDs
+
+- **Lenient scans on optional fields with defaults:** `scanRowLenient` returns
+  `null` when the database column is SQL `NULL`, even if the Zig struct field
+  has a non-null default (e.g. `nickname: ?[]const u8 = "anon"`). The default is
+  only used when the column is absent or fails a lenient type conversion.
+- **Entity copying (`ownedCopy` / `dupeEntityTo`):** `ownedCopy` deep-copies
+  all typed JSON fields (including tagged unions with slice payloads) into a
+  fresh `json_arena` even when the source entity came from an arena copy
+  (`json_arena == null`). Free every owned entity with `deinitEntity` /
+  `deinitRows` (never manually free `field.JSON` slices, including `[]const f32`).
+- **pgvector inputs must be finite:** `field.encodeVector` and entity writes
+  reject `NaN` and `+/-Inf` (`error.InvalidVector` / `error.ValidationFailed`).
+  Sanitize embeddings from external ML models before writing or querying.
+- **UUIDv7 timestamps & `fork()`:** Always pass Unix **milliseconds** (not
+  microseconds or nanoseconds) to `zent.id.uuidv7(now_ms)` — values above 48
+  bits are clamped to `maxInt(u48)` rather than wrapping. On POSIX, the
+  thread-local CSPRNG automatically re-seeds after `fork()`, so prefork worker
+  processes never emit duplicate UUIDs.
