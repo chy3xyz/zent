@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/chy3xyz/zent/actions/workflows/ci.yml"><img src="https://github.com/chy3xyz/zent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/chy3xyz/zent/releases/tag/v0.99.7"><img src="https://img.shields.io/badge/release-v0.99.7-f7a41d?style=flat" alt="Release v0.99.7" /></a>
+  <a href="https://github.com/chy3xyz/zent/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-f7a41d?style=flat" alt="Release v1.0.0" /></a>
   <a href="https://ziglang.org/"><img src="https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat&logo=zig&logoColor=white" alt="Zig 0.17.1" /></a>
   <img src="https://img.shields.io/badge/databases-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL%20%7C%20MariaDB-38bdf8?style=flat" alt="Databases" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34d399?style=flat" alt="MIT License" /></a>
@@ -241,7 +241,7 @@ Add `zent` as a dependency and link only the driver **you** use — the library 
 .zent = .{
     // Prefer the git dependency: GitHub tarball archives can hash-churn across
     // fetches, while a pinned tag/commit ref always resolves identically.
-    .url = "git+https://github.com/chy3xyz/zent.git#v0.99.7",
+    .url = "git+https://github.com/chy3xyz/zent.git#v1.0.0",
     .hash = "…", // run `zig fetch --save <url>` to fill this in
 },
 
@@ -264,7 +264,7 @@ zent_build.linkDrivers(b, mod, target, .{}); // e.g. `.{ .pg = false }` to narro
 Refresh your locked hash after upgrading:
 
 ```bash
-zig fetch --save git+https://github.com/chy3xyz/zent.git#v0.99.7
+zig fetch --save git+https://github.com/chy3xyz/zent.git#v1.0.0
 ```
 
 ---
@@ -341,7 +341,7 @@ Most of a consumer's **first** build is `translate-c` over C driver headers (one
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layer DAG map and memory ownership contract |
 | [docs/UPGRADING.md](docs/UPGRADING.md) | Version-by-version migration guide |
 | [docs/RELEASING.md](docs/RELEASING.md) | Release vs. snapshot tag workflow |
-| [CHANGELOG.md](CHANGELOG.md) | Full release history (current: **v0.99.7**) |
+| [CHANGELOG.md](CHANGELOG.md) | Full release history (current: **v1.0.0**) |
 
 ---
 

@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/chy3xyz/zent/actions/workflows/ci.yml"><img src="https://github.com/chy3xyz/zent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/chy3xyz/zent/releases/tag/v0.99.7"><img src="https://img.shields.io/badge/release-v0.99.7-f7a41d?style=flat" alt="Release v0.99.7" /></a>
+  <a href="https://github.com/chy3xyz/zent/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-f7a41d?style=flat" alt="Release v1.0.0" /></a>
   <a href="https://ziglang.org/"><img src="https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat&logo=zig&logoColor=white" alt="Zig 0.17.1" /></a>
   <img src="https://img.shields.io/badge/databases-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL%20%7C%20MariaDB-38bdf8?style=flat" alt="Databases" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34d399?style=flat" alt="MIT License" /></a>
@@ -241,7 +241,7 @@ flowchart TB
 .zent = .{
     // 优先使用 git 依赖：GitHub tarball 归档可能跨 fetch 发生 hash 漂移，
     // 而锁定到 tag/commit ref 始终解析到完全一致的内容。
-    .url = "git+https://github.com/chy3xyz/zent.git#v0.99.7",
+    .url = "git+https://github.com/chy3xyz/zent.git#v1.0.0",
     .hash = "…", // 运行 `zig fetch --save <url>` 自动填充
 },
 
@@ -264,7 +264,7 @@ zent_build.linkDrivers(b, mod, target, .{}); // 例如只链 SQLite：.{ .pg = f
 每次升级后刷新锁定 hash：
 
 ```bash
-zig fetch --save git+https://github.com/chy3xyz/zent.git#v0.99.7
+zig fetch --save git+https://github.com/chy3xyz/zent.git#v1.0.0
 ```
 
 ---
@@ -318,7 +318,7 @@ XCOMPILE_ROOT=/path/to/sysroot zig build -Dtarget=aarch64-linux-gnu
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层 DAG 架构图与内存所有权契约 |
 | [docs/UPGRADING.md](docs/UPGRADING.md) | 跨版本升级指南 |
 | [docs/RELEASING.md](docs/RELEASING.md) | 正式版与快照 tag 发版规范 |
-| [CHANGELOG.md](CHANGELOG.md) | 完整变更历史（当前版本：**v0.99.7**） |
+| [CHANGELOG.md](CHANGELOG.md) | 完整变更历史（当前版本：**v1.0.0**） |
 
 ---
 

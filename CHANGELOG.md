@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-25
+
 ### Fixed
 
 - **Round-4 bug sweep (57 verified fixes), part 1: drivers, CLI, migrate, scripts, CI.**
