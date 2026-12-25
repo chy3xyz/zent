@@ -5909,7 +5909,10 @@ test "PostgreSQL: binary wire protocol (resultFormat=1) round-trips all scalar, 
         \\  '2025-01-15'::DATE,
         \\  '2025-01-15 10:30:05.25'::TIMESTAMP,
         \\  '\x00deadbeef'::BYTEA,
-        \\  NULL::INT4
+        \\  NULL::INT4,
+        \\  '10:30:05.25+08'::TIMETZ,
+        \\  'infinity'::DATE,
+        \\  '-infinity'::TIMESTAMPTZ
     , &.{});
     defer rows.deinit();
 
@@ -5930,6 +5933,9 @@ test "PostgreSQL: binary wire protocol (resultFormat=1) round-trips all scalar, 
     try testing.expect(row.isNull(13));
     try testing.expectEqual(zent.sql_driver.ColumnType.null, row.columnType(13));
     try testing.expectEqual(zent.sql_driver.ColumnType.blob, row.columnType(12));
+    try testing.expectEqualStrings("10:30:05.25+08", row.getText(14).?);
+    try testing.expectEqualStrings("infinity", row.getText(15).?);
+    try testing.expectEqualStrings("-infinity", row.getText(16).?);
     try testing.expect(rows.next() == null);
     try testing.expect(rows.nextError() == null);
 }

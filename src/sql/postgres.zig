@@ -999,8 +999,12 @@ pub const PostgresDriver = struct {
                 );
                 if (rc != 1) {
                     logPgError(self.driver.conn, "copy-put-data");
+                    const err: driver.Error = if (c.PQstatus(self.driver.conn) != c.CONNECTION_OK)
+                        error.ConnectionFailed
+                    else
+                        error.ExecFailed;
                     self.abort();
-                    return self.driver.noteError(error.ExecFailed);
+                    return self.driver.noteError(err);
                 }
                 offset += chunk_len;
             }
@@ -1016,8 +1020,12 @@ pub const PostgresDriver = struct {
             const end_rc = c.PQputCopyEnd(self.driver.conn, null);
             if (end_rc != 1) {
                 logPgError(self.driver.conn, "copy-put-end");
+                const err: driver.Error = if (c.PQstatus(self.driver.conn) != c.CONNECTION_OK)
+                    error.ConnectionFailed
+                else
+                    error.ExecFailed;
                 drainCopyResults(self.driver.conn);
-                return self.driver.noteError(error.ExecFailed);
+                return self.driver.noteError(err);
             }
             const res = c.PQgetResult(self.driver.conn);
             if (res == null) {
@@ -1796,6 +1804,11 @@ const PostgresRows = struct {
                 const s = formatBinaryTime(raw, &tmp) orelse return null;
                 return self.copyToScratch(index, s);
             },
+            1266 => { // TIMETZOID: 8-byte us + 4-byte tz offset seconds west of UTC
+                var tmp: [36]u8 = undefined;
+                const s = formatBinaryTimeTz(raw, &tmp) orelse return null;
+                return self.copyToScratch(index, s);
+            },
             1114, 1184 => { // TIMESTAMP / TIMESTAMPTZ
                 var tmp: [40]u8 = undefined;
                 const s = formatBinaryTimestamp(raw, oid == 1184, &tmp) orelse return null;
@@ -2556,6 +2569,28 @@ fn formatBinaryTime(raw: []const u8, buf: *[24]u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}.{s}", .{ hh, mm, ss, trimmed }) catch null;
 }
 
+fn formatBinaryTimeTz(raw: []const u8, buf: *[36]u8) ?[]const u8 {
+    if (raw.len != 12) return null;
+    var time_buf: [24]u8 = undefined;
+    const time_part = formatBinaryTime(raw[0..8], &time_buf) orelse return null;
+    // PostgreSQL stores tz_offset as seconds WEST of UTC (positive west, negative east);
+    // ISO-8601 displays sign EAST of UTC, so negate it.
+    const tz_west: i64 = std.mem.readInt(i32, raw[8..12], .big);
+    const tz_east: i64 = -tz_west;
+    const sign: u8 = if (tz_east >= 0) '+' else '-';
+    const abs_sec: u64 = @intCast(@abs(tz_east));
+    const tz_hh = abs_sec / 3600;
+    const tz_mm = (abs_sec % 3600) / 60;
+    const tz_ss = abs_sec % 60;
+    if (tz_ss != 0) {
+        return std.fmt.bufPrint(buf, "{s}{c}{d:0>2}:{d:0>2}:{d:0>2}", .{ time_part, sign, tz_hh, tz_mm, tz_ss }) catch null;
+    }
+    if (tz_mm != 0) {
+        return std.fmt.bufPrint(buf, "{s}{c}{d:0>2}:{d:0>2}", .{ time_part, sign, tz_hh, tz_mm }) catch null;
+    }
+    return std.fmt.bufPrint(buf, "{s}{c}{d:0>2}", .{ time_part, sign, tz_hh }) catch null;
+}
+
 fn formatBinaryTimestamp(raw: []const u8, is_tz: bool, buf: *[40]u8) ?[]const u8 {
     if (raw.len != 8) return null;
     const us = std.mem.readInt(i64, raw[0..8], .big);
@@ -2819,11 +2854,20 @@ test "Postgres binary decoders: bool, int2/4/8/oid, float4/8, uuid, date, time, 
     std.mem.writeInt(i32, &d0, std.math.minInt(i32), .big);
     try std.testing.expectEqualStrings("-infinity", formatBinaryDate(&d0, &d_buf).?);
 
-    // time: 10:30:05.25
+    // time & timetz: 10:30:05.25 and 10:30:05.25+08 / 10:30:05-05:30
     var t_buf: [24]u8 = undefined;
     var t0: [8]u8 = undefined;
     std.mem.writeInt(i64, &t0, ((10 * 3600 + 30 * 60 + 5) * 1_000_000) + 250_000, .big);
     try std.testing.expectEqualStrings("10:30:05.25", formatBinaryTime(&t0, &t_buf).?);
+
+    var tz_buf: [36]u8 = undefined;
+    var tz_wire: [12]u8 = undefined;
+    @memcpy(tz_wire[0..8], &t0);
+    std.mem.writeInt(i32, tz_wire[8..12], -8 * 3600, .big); // UTC+8 -> -28800s west
+    try std.testing.expectEqualStrings("10:30:05.25+08", formatBinaryTimeTz(&tz_wire, &tz_buf).?);
+    std.mem.writeInt(i64, tz_wire[0..8], (10 * 3600 + 30 * 60 + 5) * 1_000_000, .big);
+    std.mem.writeInt(i32, tz_wire[8..12], 5 * 3600 + 30 * 60, .big); // UTC-05:30 -> +19800s west
+    try std.testing.expectEqualStrings("10:30:05-05:30", formatBinaryTimeTz(&tz_wire, &tz_buf).?);
 
     // timestamp & timestamptz (including pre-2000 negative us and +/-infinity sentinels)
     var ts_buf: [40]u8 = undefined;
