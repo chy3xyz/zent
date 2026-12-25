@@ -711,7 +711,7 @@ pub fn scopedFirst(
 
 /// Options for cursor-based keyset pagination.
 pub const CursorOptions = struct {
-    cursor_col: []const u8 = "id",
+    cursor_col: ?[]const u8 = null,
     after: ?i64 = null,
     before: ?i64 = null,
     desc: bool = false,
@@ -835,14 +835,15 @@ pub fn cursorPage(
     limit: usize,
 ) CursorPageResult(@TypeOf(accessor)) {
     const opts = try parseCursorOptions(options);
-    const Entity = @typeInfo(CreateResult(@TypeOf(accessor))).error_union.payload;
+    const Entity = @TypeOf(accessor).EntityType;
+    const col = opts.cursor_col orelse @TypeOf(accessor).meta.FieldID;
     // Checked before the integer/field check so a nullable column reports its
     // own name rather than collapsing into the generic one.
-    if (isNullableIntegerCursorField(Entity, opts.cursor_col)) {
+    if (isNullableIntegerCursorField(Entity, col)) {
         return error.NullableCursorColumn;
     }
-    if (!isValidField(@TypeOf(accessor).entity_info, opts.cursor_col) or
-        !isIntegerCursorField(Entity, opts.cursor_col))
+    if (!isValidField(@TypeOf(accessor).entity_info, col) or
+        !isIntegerCursorField(Entity, col))
     {
         return error.InvalidCursorColumn;
     }
@@ -853,7 +854,7 @@ pub fn cursorPage(
     defer q.deinit();
     _ = try q.Where(predicates);
 
-    const cursor_sql = graph_mod.columnName(@TypeOf(accessor).entity_info, opts.cursor_col);
+    const cursor_sql = graph_mod.columnName(@TypeOf(accessor).entity_info, col);
     if (opts.after) |after_val| {
         const p = if (opts.desc)
             sql_builder.LT(cursor_sql, .{ .int = after_val })
@@ -871,9 +872,9 @@ pub fn cursorPage(
     }
 
     if (opts.desc) {
-        _ = try q.OrderBy(&.{sql_builder.OrderDesc(opts.cursor_col)});
+        _ = try q.OrderBy(&.{sql_builder.OrderDesc(col)});
     } else {
-        _ = try q.OrderBy(&.{sql_builder.OrderAsc(opts.cursor_col)});
+        _ = try q.OrderBy(&.{sql_builder.OrderAsc(col)});
     }
 
     _ = q.Limit(safe_limit + 1);
@@ -891,7 +892,7 @@ pub fn cursorPage(
     }
 
     if (items.items.len > 0) {
-        next_cursor = getEntityCursorVal(Entity, &items.items[items.items.len - 1], opts.cursor_col);
+        next_cursor = getEntityCursorVal(Entity, &items.items[items.items.len - 1], col);
     }
 
     return .{
@@ -933,27 +934,37 @@ pub fn batchCreate(
     return list;
 }
 
-/// Query a single entity by its primary key integer ID.
+fn PkType(comptime Accessor: type) type {
+    return @FieldType(Accessor.EntityType, Accessor.meta.FieldID);
+}
+
+fn pkToValue(comptime PkT: type, id_val: PkT) Value {
+    return if (PkT == i64) .{ .int = id_val } else .{ .string = id_val };
+}
+
+/// Query a single entity by its primary key.
 /// Returns owned Entity or null — free non-null result with `deinitEntity`.
-pub fn get(accessor: anytype, id_val: i64) !@typeInfo(FirstResult(@TypeOf(accessor))).error_union.payload {
+pub fn get(accessor: anytype, id_val: PkType(@TypeOf(accessor))) !@typeInfo(FirstResult(@TypeOf(accessor))).error_union.payload {
+    const PkT = PkType(@TypeOf(accessor));
     var q = accessor.Query();
     defer q.deinit();
     const val_buf = try q.allocator.alloc(Value, 1);
     defer q.allocator.free(val_buf);
-    val_buf[0] = .{ .int = id_val };
+    val_buf[0] = pkToValue(PkT, id_val);
     _ = try q.WhereIn(@TypeOf(accessor).meta.FieldID, val_buf);
     return try q.First();
 }
 
-/// Query entities matching a list of integer IDs.
+/// Query entities matching a list of primary key IDs.
 /// Returns owned Managed list of entities — caller frees with `deinitRows`.
-pub fn findByIds(accessor: anytype, allocator: std.mem.Allocator, ids: []const i64) !@typeInfo(AllResult(@TypeOf(accessor))).error_union.payload {
+pub fn findByIds(accessor: anytype, allocator: std.mem.Allocator, ids: []const PkType(@TypeOf(accessor))) !@typeInfo(AllResult(@TypeOf(accessor))).error_union.payload {
+    const PkT = PkType(@TypeOf(accessor));
     const ResultList = @typeInfo(AllResult(@TypeOf(accessor))).error_union.payload;
     if (ids.len == 0) return ResultList.init(accessor.allocator);
     const val_buf = try allocator.alloc(Value, ids.len);
     defer allocator.free(val_buf);
     for (ids, 0..) |id, i| {
-        val_buf[i] = .{ .int = id };
+        val_buf[i] = pkToValue(PkT, id);
     }
     var q = accessor.Query();
     defer q.deinit();
@@ -2794,4 +2805,161 @@ test "crud_helpers: paginatedWithOptions, latest, and cursorPage do not double-m
         try std.testing.expectEqual(@as(i64, 30), cp.items.items[1].a);
         try std.testing.expectEqual(@as(?i64, 30), cp.next_cursor);
     }
+}
+
+test "crud_helpers: cursorPage compiles and paginates read-only view entities" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const ViewSource = Schema("ViewSource", .{
+        .fields = &.{
+            field.String("label"),
+        },
+    });
+    const ViewSummary = Schema("ViewSummary", .{
+        .view = true,
+        .view_sql = "SELECT id, label FROM view_source",
+        .fields = &.{
+            field.String("label"),
+        },
+    });
+    const infos = &[_]graph_mod.TypeInfo{
+        comptime fromSchema(ViewSource),
+        comptime fromSchema(ViewSummary),
+    };
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+    const client = client_mod.makeClient(infos, allocator, driver);
+
+    inline for (.{ "first", "second", "third" }) |lbl| {
+        var row = try create(client.view_source, .{ .label = lbl });
+        deinitEntity(infos, infos[0], &row, allocator);
+    }
+
+    // Page 1 over the read-only view entity.
+    var p1 = try cursorPage(client.view_summary, .{}, .{}, 2);
+    defer p1.deinit(infos, infos[1], allocator);
+    try std.testing.expectEqual(@as(usize, 2), p1.items.items.len);
+    try std.testing.expect(p1.has_more);
+    try std.testing.expectEqual(@as(?i64, 2), p1.next_cursor);
+    try std.testing.expectEqualStrings("first", p1.items.items[0].label);
+    try std.testing.expectEqualStrings("second", p1.items.items[1].label);
+
+    // Page 2 resumes from p1.next_cursor.
+    var p2 = try cursorPage(client.view_summary, .{}, .{ .after = p1.next_cursor }, 2);
+    defer p2.deinit(infos, infos[1], allocator);
+    try std.testing.expectEqual(@as(usize, 1), p2.items.items.len);
+    try std.testing.expect(!p2.has_more);
+    try std.testing.expectEqual(@as(?i64, 3), p2.next_cursor);
+    try std.testing.expectEqualStrings("third", p2.items.items[0].label);
+}
+
+test "crud_helpers: cursorPage defaults cursor_col to custom pk field" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const PushEvent = Schema("PushEvent", .{
+        .pk = "push_id",
+        .fields = &.{
+            field.Int("push_id"),
+            field.String("payload"),
+        },
+    });
+    const info = comptime fromSchema(PushEvent);
+    const infos = &[_]graph_mod.TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+    const client = client_mod.makeClient(infos, allocator, driver);
+
+    inline for (1..4) |idx| {
+        var row = try create(client.push_event, .{ .push_id = @as(i64, @intCast(idx * 10)), .payload = "evt" });
+        deinitEntity(infos, info, &row, allocator);
+    }
+
+    // Default CursorOptions{} resolves cursor_col to `push_id` automatically.
+    var p1 = try cursorPage(client.push_event, .{}, CursorOptions{}, 2);
+    defer p1.deinit(infos, info, allocator);
+    try std.testing.expectEqual(@as(usize, 2), p1.items.items.len);
+    try std.testing.expect(p1.has_more);
+    try std.testing.expectEqual(@as(?i64, 20), p1.next_cursor);
+    try std.testing.expectEqual(@as(i64, 10), p1.items.items[0].push_id);
+    try std.testing.expectEqual(@as(i64, 20), p1.items.items[1].push_id);
+
+    var p2 = try cursorPage(client.push_event, .{}, CursorOptions{ .after = p1.next_cursor }, 2);
+    defer p2.deinit(infos, info, allocator);
+    try std.testing.expectEqual(@as(usize, 1), p2.items.items.len);
+    try std.testing.expect(!p2.has_more);
+    try std.testing.expectEqual(@as(?i64, 30), p2.next_cursor);
+    try std.testing.expectEqual(@as(i64, 30), p2.items.items[0].push_id);
+}
+
+test "crud_helpers: get and findByIds support UUID/String primary keys" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+
+    const UuidEntity = Schema("UuidEntity", .{
+        .pk = "uuid_id",
+        .fields = &.{
+            field.UUID("uuid_id"),
+            field.String("name"),
+        },
+    });
+    const info = comptime fromSchema(UuidEntity);
+    const infos = &[_]graph_mod.TypeInfo{info};
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const driver = drv.asDriver();
+    try migrate.migrateSchema(allocator, driver, infos);
+    const client = client_mod.makeClient(infos, allocator, driver);
+
+    {
+        var r1 = try create(client.uuid_entity, .{ .uuid_id = "550e8400-e29b-41d4-a716-446655440001", .name = "alpha" });
+        defer deinitEntity(infos, info, &r1, allocator);
+        var r2 = try create(client.uuid_entity, .{ .uuid_id = "550e8400-e29b-41d4-a716-446655440002", .name = "beta" });
+        defer deinitEntity(infos, info, &r2, allocator);
+        var r3 = try create(client.uuid_entity, .{ .uuid_id = "550e8400-e29b-41d4-a716-446655440003", .name = "gamma" });
+        defer deinitEntity(infos, info, &r3, allocator);
+    }
+
+    // get by UUID PK
+    var got = try get(client.uuid_entity, "550e8400-e29b-41d4-a716-446655440002");
+    defer if (got) |*e| deinitEntity(infos, info, e, allocator);
+    try std.testing.expect(got != null);
+    try std.testing.expectEqualStrings("beta", got.?.name);
+
+    var missing = try get(client.uuid_entity, "550e8400-e29b-41d4-a716-446655449999");
+    defer if (missing) |*e| deinitEntity(infos, info, e, allocator);
+    try std.testing.expect(missing == null);
+
+    // findByIds by UUID PK slice
+    const found = try findByIds(client.uuid_entity, allocator, &.{
+        "550e8400-e29b-41d4-a716-446655440001",
+        "550e8400-e29b-41d4-a716-446655440003",
+    });
+    defer deinitRows(infos, info, found, allocator);
+    try std.testing.expectEqual(@as(usize, 2), found.items.len);
+
+    // Empty slice short-circuits cleanly
+    var empty = try findByIds(client.uuid_entity, allocator, &.{});
+    defer client.uuid_entity.deinitRows(&empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.items.len);
 }

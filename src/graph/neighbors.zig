@@ -358,7 +358,7 @@ pub fn appendHasNeighbors(b: *sql.Builder, step: Step, soft_delete: bool) anyerr
     if (soft_delete) try writeHasSoftDelete(b, step, self_alias);
 }
 
-/// ` AND <target>."deleted_at" IS NULL`, qualified with `self_alias` on
+/// ` AND <target>.<soft_delete_column> IS NULL`, qualified with `self_alias` on
 /// self-refs or `<to_table>` on M2M where the subquery joins the junction and
 /// target.
 fn writeHasSoftDelete(b: *sql.Builder, step: Step, self_alias: ?[]const u8) !void {
@@ -370,7 +370,7 @@ fn writeHasSoftDelete(b: *sql.Builder, step: Step, self_alias: ?[]const u8) !voi
         try b.ident(step.to_table);
         try b.writeByte('.');
     }
-    try b.ident("deleted_at");
+    try b.ident(step.soft_delete_column);
     try b.writeString(" IS NULL");
 }
 
@@ -495,23 +495,37 @@ pub fn appendEdgeCountFiltered(
     soft_delete: bool,
     extra_preds: []const sql.Predicate,
 ) !void {
-    const self_ref = std.mem.eql(u8, step.from_table, step.to_table);
+    return appendEdgeCountFilteredOuter(b, step, soft_delete, extra_preds, null);
+}
+
+/// Like `appendEdgeCountFiltered`, allowing the caller to supply an explicit
+/// outer-table qualifier (`outer_qual`, e.g. a JOIN alias) to correlate the
+/// scalar COUNT subquery against instead of `step.from_table`.
+pub fn appendEdgeCountFilteredOuter(
+    b: *sql.Builder,
+    step: Step,
+    soft_delete: bool,
+    extra_preds: []const sql.Predicate,
+    outer_qual: ?[]const u8,
+) !void {
+    const outer_ref = outer_qual orelse step.from_table;
+    const self_ref = std.mem.eql(u8, step.from_table, step.to_table) or std.mem.eql(u8, outer_ref, step.to_table);
     const pred_qual: []const u8 = if (self_ref) "__t" else step.to_table;
     try b.writeString("(SELECT COUNT(*) FROM ");
     if (step.toEdgeOwner()) {
-        // FK lives in target table: COUNT(*) FROM target WHERE fk = source.pk
+        // FK lives in target table: COUNT(*) FROM target WHERE fk = outer.pk
         try b.ident(step.edge_table);
         if (self_ref) try b.writeString(" __t");
         try b.writeString(" WHERE ");
         if (self_ref) try b.writeString("__t.");
         try b.ident(step.edge_columns[0]);
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try b.ident(outer_ref);
         try b.writeByte('.');
         try b.ident(step.from_column);
         if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
     } else if (step.fromEdgeOwner()) {
-        // FK lives in source table: COUNT(*) FROM target WHERE target.pk = source.fk
+        // FK lives in source table: COUNT(*) FROM target WHERE target.pk = outer.fk
         try b.ident(step.to_table);
         if (self_ref) try b.writeString(" __t");
         try b.writeString(" WHERE ");
@@ -523,7 +537,7 @@ pub fn appendEdgeCountFiltered(
         }
         try b.ident(step.to_column);
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try b.ident(outer_ref);
         try b.writeByte('.');
         try b.ident(step.edge_columns[0]);
         if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
@@ -553,7 +567,7 @@ pub fn appendEdgeCountFiltered(
         try b.writeByte('.');
         try b.ident(step.sourcePK());
         try b.writeString(" = ");
-        try b.ident(step.from_table);
+        try b.ident(outer_ref);
         try b.writeByte('.');
         try b.ident(step.from_column);
         if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
@@ -1311,6 +1325,92 @@ test "appendEdgeCountFiltered qualifies extra_preds on O2M, M2O, M2M, and self-r
         try testing.expectEqualStrings(
             "(SELECT COUNT(*) FROM \"user_friend\" INNER JOIN \"user\" __t ON __t.\"id\" = \"user_friend\".\"friend_id\" WHERE \"user_friend\".\"user_id\" = \"user\".\"id\" AND \"__t\".\"tenant_id\" = ?)",
             b.query().sql,
+        );
+    }
+}
+
+test "Wave2a BUG-13: custom soft_delete_column and appendEdgeCountFilteredOuter correlate cleanly" {
+    const extra = [_]sql.Predicate{sql.EQ("tenant_id", .{ .int = 42 })};
+
+    // O2M with custom soft_delete_column + outer_qual
+    {
+        const step = Step{
+            .from_table = "user",
+            .from_column = "id",
+            .to_table = "car",
+            .to_column = "id",
+            .edge_rel = .o2m,
+            .edge_table = "car",
+            .edge_columns = &[_][]const u8{"owner_id"},
+            .inverse = false,
+            .soft_delete_column = "removed_at",
+        };
+        var b1 = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b1.deinit();
+        try appendHasNeighbors(&b1, step, true);
+        try testing.expectEqualStrings(
+            "SELECT 1 FROM \"car\" WHERE \"owner_id\" = \"user\".\"id\" AND \"removed_at\" IS NULL",
+            b1.query().sql,
+        );
+
+        var b2 = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b2.deinit();
+        try appendEdgeCountFilteredOuter(&b2, step, true, &extra, "u_alias");
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"car\" WHERE \"owner_id\" = \"u_alias\".\"id\" AND \"removed_at\" IS NULL AND \"car\".\"tenant_id\" = ?)",
+            b2.query().sql,
+        );
+    }
+
+    // M2O with outer_qual
+    {
+        const step = Step{
+            .from_table = "car",
+            .from_column = "id",
+            .to_table = "user",
+            .to_column = "id",
+            .edge_rel = .m2o,
+            .edge_table = "car",
+            .edge_columns = &[_][]const u8{"owner_id"},
+            .inverse = false,
+            .soft_delete_column = "archived_at",
+        };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendEdgeCountFilteredOuter(&b, step, true, &.{}, "c_alias");
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"user\" WHERE \"user\".\"id\" = \"c_alias\".\"owner_id\" AND \"archived_at\" IS NULL)",
+            b.query().sql,
+        );
+    }
+
+    // M2M with custom soft_delete_column + outer_qual
+    {
+        const step = Step{
+            .from_table = "user",
+            .from_column = "id",
+            .to_table = "group",
+            .to_column = "id",
+            .edge_rel = .m2m,
+            .edge_table = "user_group",
+            .edge_columns = &[_][]const u8{ "group_id", "user_id" },
+            .inverse = false,
+            .soft_delete_column = "removed_at",
+        };
+        var b1 = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b1.deinit();
+        try appendHasNeighbors(&b1, step, true);
+        try testing.expectEqualStrings(
+            "SELECT 1 FROM \"user_group\" j INNER JOIN \"group\" ON j.\"group_id\" = \"group\".\"id\" WHERE j.\"user_id\" = \"user\".\"id\" AND \"group\".\"removed_at\" IS NULL",
+            b1.query().sql,
+        );
+
+        var b2 = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b2.deinit();
+        try appendEdgeCountFilteredOuter(&b2, step, true, &extra, "u0");
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"user_group\" INNER JOIN \"group\" ON \"group\".\"id\" = \"user_group\".\"group_id\" WHERE \"user_group\".\"user_id\" = \"u0\".\"id\" AND \"group\".\"removed_at\" IS NULL AND \"group\".\"tenant_id\" = ?)",
+            b2.query().sql,
         );
     }
 }

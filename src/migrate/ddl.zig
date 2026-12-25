@@ -446,10 +446,16 @@ pub fn junctionTableForEdge(comptime edge: EdgeInfo, comptime source_info: TypeI
         };
         const fk_for_col1 = if (a_first) source_fk else target_fk;
         const fk_for_col2 = if (a_first) target_fk else source_fk;
-        const foreign_keys: []const ForeignKeyDef = if (ref.info == null)
-            (if (a_first) &[_]ForeignKeyDef{fk_for_col1} else &[_]ForeignKeyDef{fk_for_col2})
-        else
-            &[_]ForeignKeyDef{ fk_for_col1, fk_for_col2 };
+        const include_source_fk = !source_info.is_view;
+        const include_target_fk = if (ref.info) |target| !target.is_view else false;
+        var foreign_keys: []const ForeignKeyDef = &.{};
+        if (a_first) {
+            if (include_source_fk) foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk_for_col1};
+            if (include_target_fk) foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk_for_col2};
+        } else {
+            if (include_target_fk) foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk_for_col1};
+            if (include_source_fk) foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk_for_col2};
+        }
 
         const col1_def = pkColumnDefFor(if (a_first) source_info else ref.info, col1, true, false);
         const col2_def = pkColumnDefFor(if (a_first) ref.info else source_info, col2, true, false);
@@ -970,8 +976,8 @@ pub fn warnOutOfGraphEdgeRefs(comptime info: TypeInfo, comptime all_infos: []con
         // this graph: migrate does not auto-create that junction (only the
         // `through == null` M2M shape does), and previously said nothing — so a
         // chunked / multi-database migration silently omitted the join table.
-        // Key off `through_name`, not `relation == .m2m`: a one-sided To+Through
-        // is still `.o2m` until `buildGraph` sees the mutual pair and rewrites it.
+        // Key off `through_name` directly so both mutual and one-sided Through
+        // edges are checked consistently.
         if (comptime e.through_name) |tn| {
             const through_missing = comptime !throughEntityInGraph(tn, all_infos);
             const target_missing = comptime edgeRefTarget(e, all_infos).info == null;
@@ -1075,13 +1081,18 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                 // shape has to match what the query side reads. The constraint
                 // is left out, and `warnOutOfGraphEdgeRefs` names the edge.
                 const ref = edgeRefTarget(e, all_infos);
-                if (ref.info) |target| {
-                    const fk = ForeignKeyDef{
-                        .columns = &[_][]const u8{fk_col_name},
-                        .ref_table = ref.table,
-                        .ref_columns = &[_][]const u8{pkColumn(target)},
-                    };
-                    foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk};
+                if (!info.is_view) {
+                    if (ref.info) |target| {
+                        // Views cannot be the target of a SQL FOREIGN KEY constraint.
+                        if (!target.is_view) {
+                            const fk = ForeignKeyDef{
+                                .columns = &[_][]const u8{fk_col_name},
+                                .ref_table = ref.table,
+                                .ref_columns = &[_][]const u8{pkColumn(target)},
+                            };
+                            foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk};
+                        }
+                    }
                 }
             }
         }
@@ -1092,62 +1103,69 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
         // If this entity already has a corresponding From edge, the FK is handled
         // by that From edge (e.g., Car.From("owner", User).Ref("cars")) and we
         // skip adding a duplicate column.
-        for (all_infos) |other_info| {
-            for (other_info.edges) |e| {
-                // Find To edges from other entities pointing to this entity
-                if (e.kind == .to and std.mem.eql(u8, e.target_name, info.name)) {
-                    // Check if this entity already has a corresponding From edge.
-                    var has_from_inverse = false;
-                    for (info.edges) |my_edge| {
-                        if (my_edge.kind == .from and
-                            std.mem.eql(u8, my_edge.target_name, other_info.name) and
-                            my_edge.ref != null and
-                            std.mem.eql(u8, my_edge.ref.?, e.name))
-                        {
-                            has_from_inverse = true;
-                            break;
-                        }
-                    }
-                    if (has_from_inverse) continue;
-
-                    if ((e.relation == .o2m or e.relation == .o2o) and e.through == null) {
-                        // O2M/O2O: "one User has many Cars / one Profile" → child table gets FK column.
-                        // Resolve through `columnName` so an explicit StorageKey on the target's FK field
-                        // matches the physical column, and emit the FK constraint even when `addEdgeFields`
-                        // has already injected the column into `info.fields`.
-                        const fk_col_name = columnName(info, e.field_name orelse (toSnakeCase(other_info.name) ++ "_id"));
-                        var exists = false;
-                        for (columns) |c| {
-                            if (std.mem.eql(u8, c.name, fk_col_name)) {
-                                exists = true;
-                                break;
-                            }
-                        }
-                        if (!exists) {
-                            const col = pkColumnDefFor(other_info, fk_col_name, true, e.relation == .o2o);
-                            columns = columns ++ &[_]ColumnDef{col};
-                        }
-
-                        var fk_exists = false;
-                        for (foreign_keys) |existing_fk| {
-                            if (existing_fk.columns.len == 1 and
-                                std.mem.eql(u8, existing_fk.columns[0], fk_col_name) and
-                                std.mem.eql(u8, existing_fk.ref_table, other_info.table_name))
+        if (!info.is_view) {
+            for (all_infos) |other_info| {
+                // A view cannot own a referenced table for a SQL FOREIGN KEY.
+                if (other_info.is_view) continue;
+                for (other_info.edges) |e| {
+                    // Find To edges from other entities pointing to this entity
+                    if (e.kind == .to and std.mem.eql(u8, e.target_name, info.name)) {
+                        // Check if this entity already has a corresponding From edge.
+                        var has_from_inverse = false;
+                        for (info.edges) |my_edge| {
+                            if (my_edge.kind == .from and
+                                std.mem.eql(u8, my_edge.target_name, other_info.name) and
+                                my_edge.ref != null and
+                                std.mem.eql(u8, my_edge.ref.?, e.name))
                             {
-                                fk_exists = true;
+                                has_from_inverse = true;
                                 break;
                             }
                         }
-                        if (!fk_exists) {
-                            const fk = ForeignKeyDef{
-                                .columns = &[_][]const u8{fk_col_name},
-                                .ref_table = other_info.table_name,
-                                // Same rule as the From-edge half: reference
-                                // the target's primary-key column
-                                // (`graph.pkColumn`), not a literal "id".
-                                .ref_columns = &[_][]const u8{pkColumn(other_info)},
-                            };
-                            foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk};
+                        if (has_from_inverse) continue;
+
+                        if ((e.relation == .o2m or e.relation == .o2o) and e.through == null) {
+                            // O2M/O2O: "one User has many Cars / one Profile" → child table gets FK column.
+                            // Resolve through `columnName` so an explicit StorageKey on the target's FK field
+                            // matches the physical column, and emit the FK constraint even when `addEdgeFields`
+                            // has already injected the column into `info.fields`.
+                            const fk_col_name = columnName(info, e.field_name orelse (toSnakeCase(other_info.name) ++ "_id"));
+                            var exists = false;
+                            for (columns) |c| {
+                                if (std.mem.eql(u8, c.name, fk_col_name)) {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) {
+                                // Self-referencing O2M/O2O without an explicit From edge must keep the
+                                // synthesized FK nullable so root rows can be inserted and ClearEdge works.
+                                const is_self_ref = std.mem.eql(u8, other_info.name, info.name);
+                                const col = pkColumnDefFor(other_info, fk_col_name, !is_self_ref, e.relation == .o2o);
+                                columns = columns ++ &[_]ColumnDef{col};
+                            }
+
+                            var fk_exists = false;
+                            for (foreign_keys) |existing_fk| {
+                                if (existing_fk.columns.len == 1 and
+                                    std.mem.eql(u8, existing_fk.columns[0], fk_col_name) and
+                                    std.mem.eql(u8, existing_fk.ref_table, other_info.table_name))
+                                {
+                                    fk_exists = true;
+                                    break;
+                                }
+                            }
+                            if (!fk_exists) {
+                                const fk = ForeignKeyDef{
+                                    .columns = &[_][]const u8{fk_col_name},
+                                    .ref_table = other_info.table_name,
+                                    // Same rule as the From-edge half: reference
+                                    // the target's primary-key column
+                                    // (`graph.pkColumn`), not a literal "id".
+                                    .ref_columns = &[_][]const u8{pkColumn(other_info)},
+                                };
+                                foreign_keys = foreign_keys ++ &[_]ForeignKeyDef{fk};
+                            }
                         }
                     }
                 }
@@ -1442,4 +1460,90 @@ test "ddl: one-sided To(...).Through(...) does not inject FK column or constrain
     try std.testing.expect(std.mem.indexOf(u8, ddl, "\"member_id\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, ddl, "FOREIGN KEY (\"member_id\")") == null);
     try std.testing.expectEqual(@as(usize, 0), tag_tbl.foreign_keys.len);
+}
+
+test "Wave2a BUG-4 ddl: self-ref O2M without From emits nullable FK while non-self-ref stays NOT NULL" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const buildGraph = @import("../codegen/graph.zig").buildGraph;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const S = struct {
+        const Node = struct {
+            pub const schema_name = "DdlSelfNode";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge.Edge = &.{edge.To("children", @This())};
+            pub const indexes: []const @import("../core/index.zig").Index = &.{};
+        };
+        const Parent = struct {
+            pub const schema_name = "DdlParent";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge.Edge = &.{edge.To("items", Child)};
+            pub const indexes: []const @import("../core/index.zig").Index = &.{};
+        };
+        const Child = struct {
+            pub const schema_name = "DdlChild";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge.Edge = &.{};
+            pub const indexes: []const @import("../core/index.zig").Index = &.{};
+        };
+    };
+
+    // Via buildGraph (with addEdgeFields).
+    const g = comptime buildGraph(&.{ S.Node, S.Parent, S.Child });
+    const node_tbl = comptime tableFromTypeInfoCrossRef(g.types[0], g.types);
+    const child_tbl = comptime tableFromTypeInfoCrossRef(g.types[2], g.types);
+
+    const node_ddl = try createTableSQLAlloc(std.testing.allocator, node_tbl, Dialect.sqlite);
+    defer std.testing.allocator.free(node_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, node_ddl, "\"ddl_self_node_id\" INTEGER,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, node_ddl, "\"ddl_self_node_id\" INTEGER NOT NULL") == null);
+
+    const child_ddl = try createTableSQLAlloc(std.testing.allocator, child_tbl, Dialect.sqlite);
+    defer std.testing.allocator.free(child_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, child_ddl, "\"ddl_parent_id\" INTEGER NOT NULL") != null);
+
+    // Via raw fromSchema (without addEdgeFields) — exercises the !exists branch directly.
+    const raw_infos = comptime [_]TypeInfo{ fromSchema(S.Node), fromSchema(S.Parent), fromSchema(S.Child) };
+    const raw_node_tbl = comptime tableFromTypeInfoCrossRef(raw_infos[0], &raw_infos);
+    const raw_child_tbl = comptime tableFromTypeInfoCrossRef(raw_infos[2], &raw_infos);
+    try std.testing.expect(!raw_node_tbl.columns[2].not_null);
+    try std.testing.expect(raw_child_tbl.columns[2].not_null);
+}
+
+test "Wave2a BUG-7 ddl: view entities never produce REFERENCES <view> foreign key constraints" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("../codegen/graph.zig").buildGraph;
+
+    const Base = schema("DdlViewBase", .{ .fields = &.{field.String("name")} });
+    const StatsView = schema("DdlStatsView", .{
+        .view = true,
+        .view_sql = "SELECT id, name FROM ddl_view_base",
+        .fields = &.{field.String("name")},
+        .edges = &.{edge.To("rows", Base)},
+    });
+    const Holder = schema("DdlViewHolder", .{
+        .fields = &.{
+            field.String("label"),
+            field.Int("stats_id"),
+        },
+        .edges = &.{
+            edge.From("stats", StatsView).Field("stats_id"),
+        },
+    });
+
+    const g = comptime buildGraph(&.{ Base, StatsView, Holder });
+    const base_tbl = comptime tableFromTypeInfoCrossRef(g.types[0], g.types);
+    const holder_tbl = comptime tableFromTypeInfoCrossRef(g.types[2], g.types);
+
+    // Neither Base (target of view's To edge) nor Holder (From edge targeting view) gets a FK to the view.
+    try std.testing.expectEqual(@as(usize, 0), base_tbl.foreign_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), holder_tbl.foreign_keys.len);
+
+    const holder_ddl = try createTableSQLAlloc(std.testing.allocator, holder_tbl, Dialect.sqlite);
+    defer std.testing.allocator.free(holder_ddl);
+    try std.testing.expect(std.mem.indexOf(u8, holder_ddl, "REFERENCES") == null);
+    try std.testing.expect(std.mem.indexOf(u8, holder_ddl, "ddl_stats_view") == null);
 }

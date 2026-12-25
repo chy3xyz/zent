@@ -6,6 +6,7 @@ const EdgeInfo = @import("graph.zig").EdgeInfo;
 const buildEdgeStep = @import("graph.zig").buildEdgeStep;
 const columnName = @import("graph.zig").columnName;
 const pkColumn = @import("graph.zig").pkColumn;
+const softDeleteColumn = @import("graph.zig").softDeleteColumn;
 const graph_step = @import("../base/step.zig");
 const sql = @import("../sql/builder.zig");
 const field_value = @import("field_value.zig");
@@ -182,13 +183,32 @@ fn findField(comptime info: TypeInfo, comptime name: []const u8) ?FieldInfo {
     return null;
 }
 
-/// A deferred edge write registered on an Update builder. The ids slice is
-/// borrowed from the caller (matching `CreateBuilder.AddEdge`) and must stay
-/// valid until `Save()`.
+fn pkZigType(comptime ti: TypeInfo) type {
+    for (ti.fields) |f| {
+        if (std.mem.eql(u8, f.name, ti.pk_field)) {
+            return if (f.optional) ?f.zig_type else f.zig_type;
+        }
+    }
+    @compileError("Primary key field not found: " ++ ti.pk_field ++ " on " ++ ti.name);
+}
+
+fn edgeTargetPkType(comptime infos: []const TypeInfo, comptime source_info: TypeInfo, comptime edge_name: []const u8) type {
+    const edge = findEdgeInfo(source_info, edge_name);
+    const target_info = edgeTargetInfo(infos, source_info, edge);
+    return pkZigType(target_info);
+}
+
+fn pkToSqlValue(comptime PkT: type, v: PkT) sql.Value {
+    return if (PkT == i64) .{ .int = v } else .{ .string = v };
+}
+
+/// A deferred edge write registered on an Update builder. `ids` is owned by
+/// the builder (allocated in `UpdateBuilder` and freed in `deinit`; any string
+/// payloads live in `owned_strings`).
 const EdgeAction = struct {
     op: EdgeOp,
     edge_name: []const u8,
-    ids: []const i64,
+    ids: []const sql.Value,
 };
 
 const EdgeOp = enum {
@@ -217,7 +237,7 @@ fn buildM2MAddQuery(
     dialect: Dialect,
     step: graph_step.Step,
     source_table: []const u8,
-    target_id: i64,
+    target_id: sql.Value,
     preds: []const sql.Predicate,
 ) !sql.OwnedQuery {
     var ib = try sql.InsertBuilder.initCapacity(allocator, dialect, step.edge_table);
@@ -226,7 +246,7 @@ fn buildM2MAddQuery(
     _ = try ib.columns(&.{ step.sourcePK(), step.targetPK() });
     var items = [_]sql.SelectItem{
         .{ .column = step.from_column },
-        .{ .value = .{ .int = target_id } },
+        .{ .value = target_id },
     };
     _ = try ib.fromSelect(source_table, &items, preds);
     var q = try ib.takeQuery();
@@ -245,15 +265,12 @@ fn buildM2MRemoveQuery(
     dialect: Dialect,
     step: graph_step.Step,
     source_table: []const u8,
-    ids: []const i64,
+    ids: []const sql.Value,
     preds: []const sql.Predicate,
 ) !sql.OwnedQuery {
-    var vals = try allocator.alloc(sql.Value, ids.len);
-    defer allocator.free(vals);
-    for (ids, 0..) |id, i| vals[i] = .{ .int = id };
     var db = try sql.DeleteBuilder.initCapacity(allocator, dialect, step.edge_table);
     defer db.deinit();
-    _ = try db.where(sql.In(step.targetPK(), vals));
+    _ = try db.where(sql.In(step.targetPK(), ids));
     _ = try db.where(sql.InSelect(step.sourcePK(), source_table, step.from_column, preds));
     return db.takeQuery();
 }
@@ -305,16 +322,13 @@ fn buildTargetAttachQuery(
     step: graph_step.Step,
     source_table: []const u8,
     target_preds: []const sql.Predicate,
-    ids: []const i64,
+    ids: []const sql.Value,
     preds: []const sql.Predicate,
 ) !sql.OwnedQuery {
-    var vals = try allocator.alloc(sql.Value, ids.len);
-    defer allocator.free(vals);
-    for (ids, 0..) |id, i| vals[i] = .{ .int = id };
     var ub = try sql.UpdateBuilder.initCapacity(allocator, dialect, step.to_table);
     defer ub.deinit();
     _ = try ub.setSubquery(step.edge_columns[0], source_table, step.from_column, preds);
-    _ = try ub.where(sql.In(step.to_column, vals));
+    _ = try ub.where(sql.In(step.to_column, ids));
     for (target_preds) |tp| _ = try ub.where(tp);
     return ub.takeQuery();
 }
@@ -345,17 +359,14 @@ fn buildTargetAttachQueryByPKs(
     dialect: Dialect,
     step: graph_step.Step,
     target_preds: []const sql.Predicate,
-    ids: []const i64,
+    ids: []const sql.Value,
     matched_pks: []const sql.Value,
 ) !sql.OwnedQuery {
     if (matched_pks.len != 1) return error.NotSingular;
-    var vals = try allocator.alloc(sql.Value, ids.len);
-    defer allocator.free(vals);
-    for (ids, 0..) |id, i| vals[i] = .{ .int = id };
     var ub = try sql.UpdateBuilder.initCapacity(allocator, dialect, step.to_table);
     defer ub.deinit();
     _ = try ub.set(step.edge_columns[0], matched_pks[0]);
-    _ = try ub.where(sql.In(step.to_column, vals));
+    _ = try ub.where(sql.In(step.to_column, ids));
     for (target_preds) |tp| _ = try ub.where(tp);
     return ub.takeQuery();
 }
@@ -435,6 +446,9 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             }
             self.expr_values.deinit();
             self.predicates.deinit();
+            for (self.edge_actions.items) |ea| {
+                if (ea.ids.len > 0) self.allocator.free(ea.ids);
+            }
             self.edge_actions.deinit();
         }
 
@@ -608,10 +622,29 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         // the FK column directly with `setFieldValue` — an UPDATE on the row
         // already expresses detach/attach for it.
 
+        fn dupeEdgeIds(self: *Self, comptime PkT: type, ids: []const PkT) ![]const sql.Value {
+            if (ids.len == 0) return &.{};
+            const vals = try self.allocator.alloc(sql.Value, ids.len);
+            errdefer self.allocator.free(vals);
+            for (ids, 0..) |id, i| {
+                if (comptime PkT == i64) {
+                    vals[i] = pkToSqlValue(PkT, id);
+                } else {
+                    const duped = try self.allocator.dupe(u8, id);
+                    {
+                        errdefer self.allocator.free(duped);
+                        try self.owned_strings.append(duped);
+                    }
+                    vals[i] = pkToSqlValue(PkT, duped);
+                }
+            }
+            return vals;
+        }
+
         /// M2M: add junction rows linking every matched source to each target
         /// id. Idempotent — a repeat add is a no-op (INSERT OR IGNORE /
         /// INSERT IGNORE / ON CONFLICT DO NOTHING). Empty `ids` is a no-op.
-        pub fn AddEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
+        pub fn AddEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const edgeTargetPkType(infos, info, edge_name)) !*Self {
             comptime {
                 const edge = findEdgeInfo(info, edge_name);
                 if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
@@ -619,13 +652,18 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                     @compileError("AddEdgeIDs requires an M2M edge (junction/through table): " ++ edge_name ++ " on " ++ info.name ++ ". A m2o/o2o edge is a single column on one of the two rows — use SetEdgeIDs (or ClearEdge) instead.");
                 }
             }
-            try self.edge_actions.append(.{ .op = .add_ids, .edge_name = edge_name, .ids = ids });
+            const TargetPkT = comptime edgeTargetPkType(infos, info, edge_name);
+            const vals = try self.dupeEdgeIds(TargetPkT, ids);
+            {
+                errdefer if (vals.len > 0) self.allocator.free(vals);
+                try self.edge_actions.append(.{ .op = .add_ids, .edge_name = edge_name, .ids = vals });
+            }
             return self;
         }
 
         /// M2M: delete junction rows linking every matched source to the
         /// given target ids. Empty `ids` is a no-op.
-        pub fn RemoveEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
+        pub fn RemoveEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const edgeTargetPkType(infos, info, edge_name)) !*Self {
             comptime {
                 const edge = findEdgeInfo(info, edge_name);
                 if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
@@ -633,7 +671,12 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                     @compileError("RemoveEdgeIDs requires an M2M edge (junction/through table): " ++ edge_name ++ " on " ++ info.name ++ ". A m2o/o2o edge is a single column on one of the two rows — use SetEdgeIDs (or ClearEdge) instead.");
                 }
             }
-            try self.edge_actions.append(.{ .op = .remove_ids, .edge_name = edge_name, .ids = ids });
+            const TargetPkT = comptime edgeTargetPkType(infos, info, edge_name);
+            const vals = try self.dupeEdgeIds(TargetPkT, ids);
+            {
+                errdefer if (vals.len > 0) self.allocator.free(vals);
+                try self.edge_actions.append(.{ .op = .remove_ids, .edge_name = edge_name, .ids = vals });
+            }
             return self;
         }
 
@@ -657,8 +700,9 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         /// More than one id is `error.TooManyEdgeTargets`, **from this call**
         /// rather than from `Save` — a `From` edge points at a single row, so
         /// the argument itself is wrong.
-        pub fn SetEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
+        pub fn SetEdgeIDs(self: *Self, comptime edge_name: []const u8, ids: []const edgeTargetPkType(infos, info, edge_name)) !*Self {
             const edge = comptime findEdgeInfo(info, edge_name);
+            const TargetPkT = comptime edgeTargetPkType(infos, info, edge_name);
             comptime {
                 if (edge.immutable) @compileError("Edge is immutable: " ++ edge_name);
                 if (edge.kind == .to and (edge.relation == .o2m or edge.relation == .o2o)) {
@@ -674,11 +718,24 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                     if (comptime !selfOwningFKIsNullable(edge)) return error.EdgeNotDetachable;
                     _ = try self.set(fk_field, .null);
                 } else {
-                    _ = try self.set(fk_field, .{ .int = ids[0] });
+                    if (comptime TargetPkT == i64) {
+                        _ = try self.set(fk_field, pkToSqlValue(TargetPkT, ids[0]));
+                    } else {
+                        const duped = try self.allocator.dupe(u8, ids[0]);
+                        {
+                            errdefer self.allocator.free(duped);
+                            try self.owned_strings.append(duped);
+                        }
+                        _ = try self.set(fk_field, pkToSqlValue(TargetPkT, duped));
+                    }
                 }
                 return self;
             }
-            try self.edge_actions.append(.{ .op = .set_ids, .edge_name = edge_name, .ids = ids });
+            const vals = try self.dupeEdgeIds(TargetPkT, ids);
+            {
+                errdefer if (vals.len > 0) self.allocator.free(vals);
+                try self.edge_actions.append(.{ .op = .set_ids, .edge_name = edge_name, .ids = vals });
+            }
             return self;
         }
 
@@ -715,20 +772,33 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             const step = comptime buildEdgeStep(edge, info, target_info);
             const fk_col = step.edge_columns[0];
             const owner_info = if (edge.kind == .from) info else target_info;
-            if (comptime findField(owner_info, fk_col)) |f| {
+            const field_opt: ?FieldInfo = comptime blk: {
+                for (owner_info.fields) |f| {
+                    if (std.mem.eql(u8, f.column_name, fk_col)) break :blk f;
+                }
+                break :blk findField(owner_info, fk_col);
+            };
+            if (field_opt) |f| {
                 if (!f.optional and !f.nillable) {
                     @compileError("Edge FK column '" ++ fk_col ++ "' on " ++ owner_info.name ++ " is NOT NULL; detaching requires a nullable FK");
                 }
             }
         }
 
-        /// The FK field name on **this** entity for a `From` edge. It is a field
-        /// name (what `set` and `checkDetachableFK` take); the SET clause maps
-        /// it to its physical column, exactly as `setFieldValue` does.
+        /// The logical FK field name on **this** entity for a `From` edge.
+        /// `step.edge_columns[0]` carries the physical `StorageKey` column
+        /// name, so resolving back to `f.name` (matching `column_name` first)
+        /// prevents double `columnName` mapping when `self.set` writes it.
         fn selfOwningFKField(comptime edge: EdgeInfo) []const u8 {
-            const target_info = comptime edgeTargetInfo(infos, info, edge);
-            const step = comptime buildEdgeStep(edge, info, target_info);
-            return step.edge_columns[0];
+            return comptime blk: {
+                const target_info = edgeTargetInfo(infos, info, edge);
+                const step = buildEdgeStep(edge, info, target_info);
+                for (info.fields) |f| {
+                    if (std.mem.eql(u8, f.column_name, step.edge_columns[0])) break :blk f.name;
+                }
+                if (findField(info, step.edge_columns[0])) |f| break :blk f.name;
+                break :blk step.edge_columns[0];
+            };
         }
 
         /// Whether the FK column a `From` edge writes can hold NULL.
@@ -840,6 +910,9 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 .name = pk_col,
             }});
             defer sel.deinit();
+            if (builder.joins.items.len > 0) {
+                _ = sel.setDistinct(true);
+            }
 
             var tbl = sql.Table(info.table_name);
             tbl.alias = builder.alias;
@@ -882,9 +955,21 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         /// Count rows matching `builder`'s final WHERE/JOIN scope. Used on
         /// MySQL when `SaveOne` sees `rows_affected == 0` (MySQL reports
         /// *changed* rather than *matched* rows, so idempotent updates return 0
-        /// even when the row exists).
+        /// even when the row exists). Uses `COUNT(DISTINCT root.pk)` when
+        /// JOINs are present so a 1:N join does not inflate the root-row count.
         fn fetchMatchedCount(self: *Self, builder: *const sql.UpdateBuilder) SaveError!usize {
-            var sel = try sql.Select(self.allocator, self.driver.dialect(), &.{sql.SelectExpr("COUNT(*)", null)});
+            const dialect = self.driver.dialect();
+            const count_expr_owned: ?[]u8 = if (builder.joins.items.len > 0) blk: {
+                const root_qual = builder.alias orelse info.table_name;
+                var qroot_buf: [128]u8 = undefined;
+                var qpk_buf: [128]u8 = undefined;
+                const qroot = dialect.quoteIdent(&qroot_buf, root_qual) catch |err| return mapBuildError(err);
+                const qpk = dialect.quoteIdent(&qpk_buf, comptime pkColumn(info)) catch |err| return mapBuildError(err);
+                break :blk try self.allocator.print("COUNT(DISTINCT {s}.{s})", .{ qroot, qpk });
+            } else null;
+            defer if (count_expr_owned) |e| self.allocator.free(e);
+
+            var sel = try sql.Select(self.allocator, dialect, &.{sql.SelectExpr(count_expr_owned orelse "COUNT(*)", null)});
             defer sel.deinit();
 
             var tbl = sql.Table(info.table_name);
@@ -1044,15 +1129,17 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             defer builder.deinit();
 
             if (comptime info.soft_delete) {
-                _ = try builder.where(sql.IsNull("deleted_at"));
+                _ = try builder.where(sql.IsNull(comptime softDeleteColumn(info)));
             }
 
+            var version_set_idx: ?usize = null;
             if (version_field) |vf| {
                 if (version_locked) {
                     var qbuf: [128]u8 = undefined;
                     const qcol = self.driver.dialect().quoteIdent(&qbuf, vf.column_name) catch |err| return mapBuildError(err);
                     const expr = try self.allocator.print("{s} + 1", .{qcol});
                     defer self.allocator.free(expr);
+                    version_set_idx = builder.sets.items.len;
                     _ = try builder.setExpr(vf.column_name, expr);
                 }
 
@@ -1117,27 +1204,65 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             // Modify so a callback-only `setExpr` is not rejected as
             // `NoFieldsToUpdate`.
             //
-            // Record `pre_len` before Modify: if Modify turns the statement
-            // into a multi-table JOIN, bare pre-injected root predicates
-            // (`deleted_at`, `tenant_id`, `version`, caller `Where`) would be
-            // ambiguous with joined tables unless qualified with the root
-            // alias / table name.
+            // Record `pre_len` and `pre_sets_len` before Modify: if Modify
+            // turns the statement into a multi-table JOIN, bare pre-injected
+            // root predicates (`deleted_at`, `tenant_id`, `version`, caller
+            // `Where`) — and on MySQL, bare pre-injected `SET` targets and the
+            // optimistic-lock `version + 1` RHS — would be ambiguous with
+            // joined tables unless qualified with the root alias / table name.
+            var qual_set_cols: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (qual_set_cols.items) |s| self.allocator.free(s);
+                qual_set_cols.deinit(self.allocator);
+            }
             const pre_len = builder.wheres.items.len;
+            const pre_sets_len = builder.sets.items.len;
             try self.applyModify(&builder);
-            if (builder.joins.items.len > 0 and pre_len > 0) {
-                const qual = builder.alias orelse info.table_name;
-                try builder.qualified_wheres.ensureUnusedCapacity(pre_len);
-                for (builder.wheres.items[0..pre_len]) |p| {
-                    builder.qualified_wheres.appendAssumeCapacity(.{
-                        .pred = p,
-                        .qualifier = qual,
-                    });
+            if (builder.joins.items.len > 0) {
+                const root_qual = builder.alias orelse info.table_name;
+                if (pre_len > 0) {
+                    try builder.qualified_wheres.ensureUnusedCapacity(pre_len);
+                    for (builder.wheres.items[0..pre_len]) |p| {
+                        builder.qualified_wheres.appendAssumeCapacity(.{
+                            .pred = p,
+                            .qualifier = root_qual,
+                        });
+                    }
+                    const rem = builder.wheres.items.len - pre_len;
+                    if (rem > 0) {
+                        std.mem.copyForwards(sql.Predicate, builder.wheres.items[0..rem], builder.wheres.items[pre_len..]);
+                    }
+                    builder.wheres.items.len = rem;
                 }
-                const rem = builder.wheres.items.len - pre_len;
-                if (rem > 0) {
-                    std.mem.copyForwards(sql.Predicate, builder.wheres.items[0..rem], builder.wheres.items[pre_len..]);
+                if (self.driver.dialect().kind() == .mysql) {
+                    const set_limit = @min(pre_sets_len, builder.sets.items.len);
+                    for (builder.sets.items[0..set_limit], 0..) |*s, idx| {
+                        if (std.mem.indexOfScalar(u8, s.column, '.') == null) {
+                            const qname = try self.allocator.print("{s}.{s}", .{ root_qual, s.column });
+                            {
+                                errdefer self.allocator.free(qname);
+                                try qual_set_cols.append(self.allocator, qname);
+                            }
+                            s.column = qname;
+                        }
+                        if (version_set_idx != null and idx == version_set_idx.?) {
+                            if (version_field) |vf| {
+                                var qroot_buf: [128]u8 = undefined;
+                                var qcol_buf: [128]u8 = undefined;
+                                const qroot = self.driver.dialect().quoteIdent(&qroot_buf, root_qual) catch |err| return mapBuildError(err);
+                                const qcol = self.driver.dialect().quoteIdent(&qcol_buf, vf.column_name) catch |err| return mapBuildError(err);
+                                const new_expr = try self.allocator.print("{s}.{s} + 1", .{ qroot, qcol });
+                                switch (s.set_value) {
+                                    .expr => |old_expr| {
+                                        self.allocator.free(old_expr);
+                                        s.set_value = .{ .expr = new_expr };
+                                    },
+                                    else => self.allocator.free(new_expr),
+                                }
+                            }
+                        }
+                    }
                 }
-                builder.wheres.items.len = rem;
             }
 
             // A SET-less UPDATE is invalid SQL (`UPDATE t WHERE …`), and it used
@@ -1162,7 +1287,21 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 const pk = comptime pkColumn(info);
                 var qbuf: [128]u8 = undefined;
                 const qpk = self.driver.dialect().quoteIdent(&qbuf, pk) catch |err| return mapBuildError(err);
-                _ = try builder.setExpr(pk, qpk);
+                if (self.driver.dialect().kind() == .mysql and builder.joins.items.len > 0) {
+                    const root_qual = builder.alias orelse info.table_name;
+                    const qname = try self.allocator.print("{s}.{s}", .{ root_qual, pk });
+                    {
+                        errdefer self.allocator.free(qname);
+                        try qual_set_cols.append(self.allocator, qname);
+                    }
+                    var qroot_buf: [128]u8 = undefined;
+                    const qroot = self.driver.dialect().quoteIdent(&qroot_buf, root_qual) catch |err| return mapBuildError(err);
+                    const rhs = try self.allocator.print("{s}.{s}", .{ qroot, qpk });
+                    defer self.allocator.free(rhs);
+                    _ = try builder.setExpr(qname, rhs);
+                } else {
+                    _ = try builder.setExpr(pk, qpk);
+                }
             }
 
             var matched_pks: std.ArrayListUnmanaged(sql.Value) = .empty;
@@ -1450,6 +1589,8 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
             // outside that tenant matches nothing and answers false, rather
             // than being resurrected by a caller that merely named its id. The
             // decision still fails closed first.
+            const saved_pred_len = self.predicates.items.len;
+            defer self.predicates.shrinkRetainingCapacity(saved_pred_len);
             if (info.policy) |p| {
                 var ctx = self.privacy_ctx orelse return error.PrivacyDenied;
                 ctx.op = .update;
@@ -1505,7 +1646,8 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
 
             var builder = try sql.UpdateBuilder.initCapacity(self.allocator, self.driver.dialect(), info.table_name);
             defer builder.deinit();
-            _ = try builder.set("deleted_at", .null);
+            const sd_col = comptime softDeleteColumn(info);
+            _ = try builder.set(sd_col, .null);
 
             if (version_field) |vf| {
                 if (version_locked) {
@@ -1521,7 +1663,7 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
             }
 
             _ = try builder.where(sql.EQ(pkColumn(info), .{ .int = id }));
-            _ = try builder.where(sql.IsNotNull("deleted_at"));
+            _ = try builder.where(sql.IsNotNull(sd_col));
             // The builder's own predicates, plus whatever the two passes above
             // appended — the same set `execHardDelete` renders, including
             // scoping any `.has_neighbors_with` subquery against target privacy
@@ -1632,7 +1774,8 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
             const now: i64 = walltime.nowSecs();
             var builder = try sql.UpdateBuilder.initCapacity(self.allocator, self.driver.dialect(), info.table_name);
             defer builder.deinit();
-            _ = try builder.set("deleted_at", .{ .int = now });
+            const sd_col = comptime softDeleteColumn(info);
+            _ = try builder.set(sd_col, .{ .int = now });
 
             if (version_field) |vf| {
                 if (version_locked) {
@@ -1663,7 +1806,7 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
             // gone). The edge-write helpers above (`buildTargetDetachQuery`,
             // `buildTargetAttachQuery`) have always applied the same `IS NULL`
             // to "a trashed target row is not a live one".
-            _ = try builder.where(sql.IsNull("deleted_at"));
+            _ = try builder.where(sql.IsNull(sd_col));
 
             const q = builder.query() catch |err| return mapBuildError(err);
             self.ensureDeadline();
@@ -2011,7 +2154,7 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
             try self.runInterceptors(.update);
             if (self.b.rows.items.len == 0) return 0;
             if (comptime info.soft_delete) {
-                try self.b.where(sql.IsNull("deleted_at"));
+                _ = try self.b.where(sql.IsNull(comptime softDeleteColumn(info)));
             }
 
             var hook_ctx = HookContext{
@@ -2048,7 +2191,7 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
             // the caller set those columns explicitly on that row.
             const updated_by_col: ?[]const u8 = comptime blk: {
                 for (info.fields) |f| {
-                    if (std.mem.eql(u8, f.name, "updated_by")) break :blk f.column_name;
+                    if (std.mem.eql(u8, f.name, "updated_by") and f.field_type == .int and !f.immutable) break :blk f.column_name;
                 }
                 break :blk null;
             };
@@ -2350,7 +2493,8 @@ pub fn BulkDeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime inf
                 if (g.items.len == 0) continue;
                 var builder = try sql.UpdateBuilder.initCapacity(self.allocator, self.driver.dialect(), info.table_name);
                 defer builder.deinit();
-                _ = try builder.setExpr("deleted_at", dialect_expr.nowSecs(self.driver.dialect()));
+                const sd_col = comptime softDeleteColumn(info);
+                _ = try builder.setExpr(sd_col, dialect_expr.nowSecs(self.driver.dialect()));
                 var has_scope: HasScopeBuf = .{};
                 defer has_scope.deinit(self.allocator);
                 for (g.items) |p| {
@@ -2365,7 +2509,7 @@ pub fn BulkDeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime inf
                 // groups from being counted twice. Added to the statement, not
                 // into `g`, so `requirePredicate` above still refuses a call
                 // that constrains nothing.
-                _ = try builder.where(sql.IsNull("deleted_at"));
+                _ = try builder.where(sql.IsNull(sd_col));
                 const q = builder.query() catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.ExecFailed,
@@ -3382,7 +3526,7 @@ test "edge write SQL shape: M2M add is idempotent per dialect" {
     const preds = [_]sql.Predicate{sql.EQ("id", .{ .int = 1 })};
 
     {
-        var q = try buildM2MAddQuery(allocator, Dialect.sqlite, m2m_test_step, "user", 9, &preds);
+        var q = try buildM2MAddQuery(allocator, Dialect.sqlite, m2m_test_step, "user", .{ .int = 9 }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "INSERT OR IGNORE INTO \"user_group\" (\"user_id\", \"group_id\") SELECT \"id\", ? FROM \"user\" WHERE \"id\" = ?",
@@ -3393,7 +3537,7 @@ test "edge write SQL shape: M2M add is idempotent per dialect" {
         try std.testing.expectEqual(@as(i64, 1), q.args[1].int);
     }
     {
-        var q = try buildM2MAddQuery(allocator, Dialect.postgres, m2m_test_step, "user", 9, &preds);
+        var q = try buildM2MAddQuery(allocator, Dialect.postgres, m2m_test_step, "user", .{ .int = 9 }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "INSERT INTO \"user_group\" (\"user_id\", \"group_id\") SELECT \"id\", $1 FROM \"user\" WHERE \"id\" = $2 ON CONFLICT DO NOTHING",
@@ -3401,7 +3545,7 @@ test "edge write SQL shape: M2M add is idempotent per dialect" {
         );
     }
     {
-        var q = try buildM2MAddQuery(allocator, Dialect.mysql, m2m_test_step, "user", 9, &preds);
+        var q = try buildM2MAddQuery(allocator, Dialect.mysql, m2m_test_step, "user", .{ .int = 9 }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "INSERT IGNORE INTO `user_group` (`user_id`, `group_id`) SELECT `id`, ? FROM `user` WHERE `id` = ?",
@@ -3415,7 +3559,7 @@ test "edge write SQL shape: M2M remove and clear scope by source subquery" {
     const preds = [_]sql.Predicate{sql.EQ("id", .{ .int = 1 })};
 
     {
-        var q = try buildM2MRemoveQuery(allocator, Dialect.sqlite, m2m_test_step, "user", &.{ 2, 3 }, &preds);
+        var q = try buildM2MRemoveQuery(allocator, Dialect.sqlite, m2m_test_step, "user", &.{ .{ .int = 2 }, .{ .int = 3 } }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "DELETE FROM \"user_group\" WHERE \"group_id\" IN (?, ?) AND \"user_id\" IN (SELECT \"id\" FROM \"user\" WHERE \"id\" = ?)",
@@ -3456,7 +3600,7 @@ test "edge write SQL shape: O2M detach and attach" {
         );
     }
     {
-        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", &.{}, &.{ 5, 6 }, &preds);
+        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", &.{}, &.{ .{ .int = 5 }, .{ .int = 6 } }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "UPDATE \"car\" SET \"owner_id\" = (SELECT \"id\" FROM \"user\" WHERE \"id\" = $1) WHERE \"id\" IN ($2, $3)",
@@ -3464,7 +3608,7 @@ test "edge write SQL shape: O2M detach and attach" {
         );
     }
     {
-        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", &tenant_preds, &.{ 5, 6 }, &preds);
+        var q = try buildTargetAttachQuery(allocator, Dialect.postgres, o2m_test_step, "user", &tenant_preds, &.{ .{ .int = 5 }, .{ .int = 6 } }, &preds);
         defer q.deinit();
         try std.testing.expectEqualStrings(
             "UPDATE \"car\" SET \"owner_id\" = (SELECT \"id\" FROM \"user\" WHERE \"id\" = $1) WHERE \"id\" IN ($2, $3) AND \"tenant_id\" = $4",
@@ -5880,4 +6024,724 @@ test "Track2: MySQL multi-table Update.Modify offsets maskSensitiveArgs past JOI
     try std.testing.expect(Capture.secret_masked);
     try std.testing.expect(Capture.label_intact);
     try std.testing.expect(Capture.where_arg_ok);
+}
+
+test "Wave2b BUG-10: UUID-PK AddEdge, AddEdgeIDs, RemoveEdgeIDs, SetEdgeIDs with buffer mutation" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Tag = Schema("W2bUuidTag", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("name"),
+        },
+    });
+    const CarBase = Schema("W2bUuidCar", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("model"),
+            field.UUID("owner_id").Optional(),
+        },
+    });
+    const UserBase = Schema("W2bUuidUser", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("name"),
+        },
+    });
+    const User = struct {
+        pub const schema_name = UserBase.schema_name;
+        pub const fields = UserBase.fields;
+        pub const edges = &.{
+            edge_mod.To("tags", Tag),
+            edge_mod.To("cars", CarBase).Field("owner_id"),
+        };
+        pub const indexes = UserBase.indexes;
+    };
+    const Car = struct {
+        pub const schema_name = CarBase.schema_name;
+        pub const fields = CarBase.fields;
+        pub const edges = &.{
+            edge_mod.From("owner", UserBase).Ref("cars").Unique().Field("owner_id"),
+        };
+        pub const indexes = CarBase.indexes;
+    };
+    const TagWithUsers = struct {
+        pub const schema_name = Tag.schema_name;
+        pub const fields = Tag.fields;
+        pub const edges = &.{
+            edge_mod.To("users", UserBase),
+        };
+        pub const indexes = Tag.indexes;
+    };
+
+    const g = comptime buildGraph(&.{ User, Car, TagWithUsers });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const cli = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    // Seed two UUID tags and a UUID car.
+    for ([_][]const u8{ "tag-uuid-1", "tag-uuid-2" }) |tid| {
+        var cb = try cli.w2b_uuid_tag.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", tid);
+        _ = try cb.setFieldValue("name", tid);
+        var e = try cb.Save();
+        cli.w2b_uuid_tag.deinitRow(&e);
+    }
+    {
+        var cb = try cli.w2b_uuid_car.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", "car-uuid-1");
+        _ = try cb.setFieldValue("model", "Civic");
+        var e = try cb.Save();
+        cli.w2b_uuid_car.deinitRow(&e);
+    }
+
+    // Create.AddEdge with a mutable stack buffer overwritten before Save().
+    {
+        var tmp_buf = "tag-uuid-1".*;
+        var cb = try cli.w2b_uuid_user.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", "usr-uuid-1");
+        _ = try cb.setFieldValue("name", "Alice");
+        _ = try cb.AddEdge("tags", &.{tmp_buf[0..]});
+        @memset(&tmp_buf, 'X');
+        var e = try cb.Save();
+        cli.w2b_uuid_user.deinitRow(&e);
+    }
+    {
+        var cb = try cli.w2b_uuid_user.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", "usr-uuid-2");
+        _ = try cb.setFieldValue("name", "Bob");
+        var e = try cb.Save();
+        cli.w2b_uuid_user.deinitRow(&e);
+    }
+
+    // Update.AddEdgeIDs + SetEdgeIDs (To O2M) with mutable buffer overwritten before Save().
+    {
+        var tag2_buf = "tag-uuid-2".*;
+        var car1_buf = "car-uuid-1".*;
+        var u = cli.w2b_uuid_user.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .string = "usr-uuid-1" }));
+        _ = try u.AddEdgeIDs("tags", &.{tag2_buf[0..]});
+        _ = try u.SetEdgeIDs("cars", &.{car1_buf[0..]});
+        @memset(&tag2_buf, 'Y');
+        @memset(&car1_buf, 'Z');
+        _ = try u.Save();
+    }
+
+    {
+        var tags = try cli.w2b_uuid_user.QueryEdge("tags", &.{"usr-uuid-1"});
+        defer cli.w2b_uuid_user.deinitEdgeRows("tags", &tags);
+        try std.testing.expectEqual(@as(usize, 2), tags.items.len);
+
+        var cars = try cli.w2b_uuid_user.QueryEdge("cars", &.{"usr-uuid-1"});
+        defer cli.w2b_uuid_user.deinitEdgeRows("cars", &cars);
+        try std.testing.expectEqual(@as(usize, 1), cars.items.len);
+        try std.testing.expectEqualStrings("car-uuid-1", cars.items[0].id);
+    }
+
+    // RemoveEdgeIDs (M2M) and SetEdgeIDs (From M2O).
+    {
+        var u = cli.w2b_uuid_user.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .string = "usr-uuid-1" }));
+        _ = try u.RemoveEdgeIDs("tags", &.{"tag-uuid-1"});
+        _ = try u.Save();
+    }
+    {
+        var owner_buf = "usr-uuid-2".*;
+        var u = cli.w2b_uuid_car.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .string = "car-uuid-1" }));
+        _ = try u.SetEdgeIDs("owner", &.{owner_buf[0..]});
+        @memset(&owner_buf, 'W');
+        _ = try u.Save();
+    }
+
+    {
+        var tags = try cli.w2b_uuid_user.QueryEdge("tags", &.{"usr-uuid-1"});
+        defer cli.w2b_uuid_user.deinitEdgeRows("tags", &tags);
+        try std.testing.expectEqual(@as(usize, 1), tags.items.len);
+        try std.testing.expectEqualStrings("tag-uuid-2", tags.items[0].id);
+
+        var bob_cars = try cli.w2b_uuid_user.QueryEdge("cars", &.{"usr-uuid-2"});
+        defer cli.w2b_uuid_user.deinitEdgeRows("cars", &bob_cars);
+        try std.testing.expectEqual(@as(usize, 1), bob_cars.items.len);
+        try std.testing.expectEqualStrings("car-uuid-1", bob_cars.items[0].id);
+    }
+}
+
+test "Wave2b BUG-7: MySQL Update.Modify JOIN qualifies SET/version and deduplicates 1:N JOIN" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    // Part A: MySQL Update.Modify JOIN qualifies SET columns and version RHS,
+    // and SaveOne with rows_affected=0 uses COUNT(DISTINCT `o`.`id`).
+    {
+        const Order = Schema("W2bMyJoinOrder", .{
+            .fields = &.{
+                field.String("status"),
+                field.Version("version"),
+            },
+        });
+        const g = comptime buildGraph(&.{Order});
+
+        const OneRow = struct {
+            returned: bool = false,
+            fn next(ptr: *anyopaque) ?sql_driver.Row {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (self.returned) return null;
+                self.returned = true;
+                return .{
+                    .ptr = ptr,
+                    .vtable = &.{
+                        .columnCount = struct {
+                            fn f(_: *anyopaque) usize {
+                                return 1;
+                            }
+                        }.f,
+                        .columnName = struct {
+                            fn f(_: *anyopaque, _: usize) []const u8 {
+                                return "cnt";
+                            }
+                        }.f,
+                        .getBool = struct {
+                            fn f(_: *anyopaque, _: usize) ?bool {
+                                return null;
+                            }
+                        }.f,
+                        .getInt = struct {
+                            fn f(_: *anyopaque, _: usize) ?i64 {
+                                return 1;
+                            }
+                        }.f,
+                        .getFloat = struct {
+                            fn f(_: *anyopaque, _: usize) ?f64 {
+                                return null;
+                            }
+                        }.f,
+                        .getText = struct {
+                            fn f(_: *anyopaque, _: usize) ?[]const u8 {
+                                return null;
+                            }
+                        }.f,
+                        .getBlob = struct {
+                            fn f(_: *anyopaque, _: usize) ?[]const u8 {
+                                return null;
+                            }
+                        }.f,
+                        .isNull = struct {
+                            fn f(_: *anyopaque, _: usize) bool {
+                                return false;
+                            }
+                        }.f,
+                    },
+                };
+            }
+            fn deinit(_: *anyopaque) void {}
+            fn nextError(_: *anyopaque) ?sql_driver.Error {
+                return null;
+            }
+            const vtable: sql_driver.Rows.VTable = .{
+                .next = next,
+                .deinit = deinit,
+                .nextError = nextError,
+            };
+        };
+
+        const CaptureMysql = struct {
+            exec_sql: [512]u8 = undefined,
+            exec_len: usize = 0,
+            query_sql: [512]u8 = undefined,
+            query_len: usize = 0,
+            return_zero_affected: bool = false,
+            one_row: OneRow = .{},
+
+            fn exec(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, sql_str: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.exec_len = @min(sql_str.len, self.exec_sql.len);
+                @memcpy(self.exec_sql[0..self.exec_len], sql_str[0..self.exec_len]);
+                return .{
+                    .rows_affected = if (self.return_zero_affected) 0 else 1,
+                    .rows_affected_known = true,
+                    .last_insert_id = null,
+                };
+            }
+            fn query(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, sql_str: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.query_len = @min(sql_str.len, self.query_sql.len);
+                @memcpy(self.query_sql[0..self.query_len], sql_str[0..self.query_len]);
+                self.one_row.returned = false;
+                return .{ .ptr = &self.one_row, .vtable = &OneRow.vtable };
+            }
+            fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+                return error.DriverFailed;
+            }
+            fn dialect(_: *anyopaque) Dialect {
+                return Dialect.mysql;
+            }
+            fn close(_: *anyopaque) void {}
+            fn ping(_: *anyopaque) sql_driver.Error!void {}
+            fn inTransaction(_: *anyopaque) bool {
+                return false;
+            }
+            fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+                return error.DriverFailed;
+            }
+            const vtable: sql_driver.Driver.VTable = .{
+                .exec = exec,
+                .query = query,
+                .beginTx = beginTx,
+                .dialect = dialect,
+                .close = close,
+                .ping = ping,
+                .inTransaction = inTransaction,
+                .beginSavepoint = beginSavepoint,
+            };
+        };
+
+        var cap = CaptureMysql{};
+        const drv = sql_driver.Driver{ .ptr = &cap, .vtable = &CaptureMysql.vtable };
+        const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv);
+
+        // 1. Versioned UPDATE + JOIN qualifies both `o`.`status` and `o`.`version` = `o`.`version` + 1.
+        {
+            var u = cli.Update();
+            defer u.deinit();
+            _ = try u.setFieldValue("status", "paid");
+            _ = try u.setFieldValue("version", 1);
+            _ = try u.Where(sql.EQ("id", .{ .int = 5 }));
+            _ = u.Modify(null, struct {
+                fn m(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                    _ = b.as("o");
+                    _ = try b.join(.{
+                        .kind = .inner,
+                        .table = .{ .name = "line_items", .alias = "li" },
+                        .on_columns = .{
+                            .left = "id",
+                            .left_qualifier = "o",
+                            .right = "order_id",
+                            .right_qualifier = "li",
+                        },
+                    });
+                }
+            }.m);
+            _ = try u.Save();
+            const emitted = cap.exec_sql[0..cap.exec_len];
+            try std.testing.expect(std.mem.indexOf(u8, emitted, "`o`.`status` = ?") != null);
+            try std.testing.expect(std.mem.indexOf(u8, emitted, "`o`.`version` = `o`.`version` + 1") != null);
+        }
+
+        // 2. Non-versioned idempotent SaveOne (rows_affected = 0) emits COUNT(DISTINCT `o`.`id`).
+        {
+            cap.return_zero_affected = true;
+            var u = cli.Update();
+            defer u.deinit();
+            _ = try u.setFieldValue("status", "paid");
+            _ = try u.Where(sql.EQ("id", .{ .int = 5 }));
+            _ = u.Modify(null, struct {
+                fn m(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                    _ = b.as("o");
+                    _ = try b.join(.{
+                        .kind = .inner,
+                        .table = .{ .name = "line_items", .alias = "li" },
+                        .on_columns = .{
+                            .left = "id",
+                            .left_qualifier = "o",
+                            .right = "order_id",
+                            .right_qualifier = "li",
+                        },
+                    });
+                }
+            }.m);
+            try u.SaveOne();
+            const count_sql = cap.query_sql[0..cap.query_len];
+            try std.testing.expect(std.mem.indexOf(u8, count_sql, "COUNT(DISTINCT `o`.`id`)") != null);
+        }
+    }
+
+    // Part B: Real SQLite 1:N JOIN deduplicates fetchMatchedPKs (DISTINCT) and
+    // fetchMatchedCount (COUNT(DISTINCT)) so SetEdgeIDs on 1 root with 2 joined items succeeds.
+    {
+        const LineItem = Schema("W2bLineItem", .{
+            .fields = &.{
+                field.Int("order_id"),
+                field.String("sku"),
+            },
+        });
+        const Note = Schema("W2bOrderNote", .{
+            .fields = &.{
+                field.String("body"),
+                field.Int("order_id").Optional(),
+            },
+        });
+        const Order = Schema("W2bOrder", .{
+            .fields = &.{field.String("status")},
+            .edges = &.{
+                edge_mod.To("notes", Note).Field("order_id"),
+            },
+        });
+        const g = comptime buildGraph(&.{ Order, LineItem, Note });
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+        const cli = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+        const order_id = blk: {
+            var cb = try cli.w2b_order.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("status", "open");
+            var e = try cb.Save();
+            defer cli.w2b_order.deinitRow(&e);
+            break :blk e.id;
+        };
+        for ([_][]const u8{ "sku-1", "sku-2" }) |sku| {
+            var cb = try cli.w2b_line_item.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("order_id", order_id);
+            _ = try cb.setFieldValue("sku", sku);
+            var e = try cb.Save();
+            cli.w2b_line_item.deinitRow(&e);
+        }
+        const note_id = blk: {
+            var cb = try cli.w2b_order_note.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("body", "rush");
+            var e = try cb.Save();
+            defer cli.w2b_order_note.deinitRow(&e);
+            break :blk e.id;
+        };
+
+        // 1:N join matches 2 line_items for 1 order; without SELECT DISTINCT in
+        // fetchMatchedPKs, SetEdgeIDs would see 2 duplicate PKs and fail with ValidationFailed.
+        var u = cli.w2b_order.Update();
+        defer u.deinit();
+        _ = try u.setFieldValue("status", "shipped");
+        _ = try u.Where(sql.EQ("id", .{ .int = order_id }));
+        _ = try u.SetEdgeIDs("notes", &.{note_id});
+        _ = u.Modify(null, struct {
+            fn m(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+                _ = b.as("o");
+                _ = try b.join(.{
+                    .kind = .inner,
+                    .table = .{ .name = "w2b_line_item", .alias = "li" },
+                    .on_columns = .{
+                        .left = "id",
+                        .left_qualifier = "o",
+                        .right = "order_id",
+                        .right_qualifier = "li",
+                    },
+                });
+            }
+        }.m);
+        _ = try u.Save();
+
+        var notes = try cli.w2b_order.QueryEdge("notes", &.{order_id});
+        defer cli.w2b_order.deinitEdgeRows("notes", &notes);
+        try std.testing.expectEqual(@as(usize, 1), notes.items.len);
+        try std.testing.expectEqual(note_id, notes.items[0].id);
+    }
+}
+
+test "Wave2b BUG-8: BulkUpdate updated_by guard, Restore predicate restore, and selfOwningFKField StorageKey" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    // 1. BulkUpdate skips auto-filling non-int or immutable updated_by.
+    {
+        const StrUb = Schema("W2bBulkStrUb", .{
+            .fields = &.{
+                field.String("name"),
+                field.String("updated_by").Optional(),
+            },
+        });
+        const ImmUb = Schema("W2bBulkImmUb", .{
+            .fields = &.{
+                field.String("name"),
+                field.Int("updated_by").Optional().Immutable(),
+            },
+        });
+        const g = comptime buildGraph(&.{ StrUb, ImmUb });
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+        const pctx = privacy.PrivacyContext{ .user_id = 77 };
+        const str_cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver()).withContext(pctx);
+        const imm_cli = client_mod.EntityClient(g.types, g.types[1]).init(allocator, drv.asDriver()).withContext(pctx);
+
+        const sid = blk: {
+            var cb = try str_cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("name", "a");
+            var e = try cb.Save();
+            defer str_cli.deinitRow(&e);
+            break :blk e.id;
+        };
+        const iid = blk: {
+            var cb = try imm_cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("name", "b");
+            var e = try cb.Save();
+            defer imm_cli.deinitRow(&e);
+            break :blk e.id;
+        };
+
+        {
+            var bu = try str_cli.TryBulkUpdate();
+            defer bu.deinit();
+            _ = try bu.Row(sid);
+            _ = try bu.setFieldValue("name", "a2");
+            try std.testing.expectEqual(@as(usize, 1), try bu.Save());
+        }
+        {
+            var bu = try imm_cli.TryBulkUpdate();
+            defer bu.deinit();
+            _ = try bu.Row(iid);
+            _ = try bu.setFieldValue("name", "b2");
+            try std.testing.expectEqual(@as(usize, 1), try bu.Save());
+        }
+    }
+
+    // 2. DeleteBuilder.Restore restores self.predicates length after injecting policy/interceptor preds.
+    {
+        const SoftItem = Schema("W2bRestorePredItem", .{
+            .fields = &.{
+                field.Int("tenant_id"),
+                field.String("name"),
+                field.Time("deleted_at").Optional(),
+            },
+            .soft_delete = true,
+        });
+        const g = comptime buildGraph(&.{SoftItem});
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+        var chain = intercept.InterceptorChain.init(allocator);
+        defer chain.deinit();
+        try chain.use(.{
+            .intercept = struct {
+                fn run(_: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+                    try view.whereEq("tenant_id", .{ .int = 1 });
+                }
+            }.run,
+        });
+
+        const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver()).withInterceptors(&chain);
+        const id1 = blk: {
+            var cb = try cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("name", "r1");
+            var e = try cb.Save();
+            defer cli.deinitRow(&e);
+            break :blk e.id;
+        };
+        const id2 = blk: {
+            var cb = try cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("name", "r2");
+            var e = try cb.Save();
+            defer cli.deinitRow(&e);
+            break :blk e.id;
+        };
+
+        {
+            var d = cli.Delete();
+            defer d.deinit();
+            _ = try d.Where(sql.In("id", &.{ .{ .int = id1 }, .{ .int = id2 } }));
+            try std.testing.expectEqual(@as(usize, 2), try d.Exec());
+        }
+
+        // Reuse the same DeleteBuilder for two Restore calls; predicates must not accumulate.
+        var rd = cli.Delete();
+        defer rd.deinit();
+        try std.testing.expectEqual(@as(usize, 0), rd.predicates.items.len);
+        try std.testing.expect(try rd.Restore(id1));
+        try std.testing.expectEqual(@as(usize, 0), rd.predicates.items.len);
+        try std.testing.expect(try rd.Restore(id2));
+        try std.testing.expectEqual(@as(usize, 0), rd.predicates.items.len);
+    }
+
+    // 3. selfOwningFKField returns logical f.name to avoid double StorageKey mapping.
+    {
+        const Owner = Schema("W2bFkOwner", .{
+            .fields = &.{field.String("name")},
+        });
+        const Vehicle = Schema("W2bFkVehicle", .{
+            .fields = &.{
+                field.String("model"),
+                // Deliberate collision: logical field `user_fk` maps to `other_col`,
+                // while `owner_id` has StorageKey("user_fk"). Double-mapping would
+                // wrongly write `other_col` instead of `user_fk`.
+                field.Int("user_fk").Optional().StorageKey("other_col"),
+                field.Int("owner_id").Optional().StorageKey("user_fk"),
+            },
+            .edges = &.{
+                edge_mod.From("owner", Owner).Field("owner_id").Unique(),
+            },
+        });
+        const g = comptime buildGraph(&.{ Owner, Vehicle });
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+        const cli = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+        const owner_id = blk: {
+            var cb = try cli.w2b_fk_owner.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("name", "Alice");
+            var e = try cb.Save();
+            defer cli.w2b_fk_owner.deinitRow(&e);
+            break :blk e.id;
+        };
+        const car_id = blk: {
+            var cb = try cli.w2b_fk_vehicle.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("model", "Accord");
+            var e = try cb.Save();
+            defer cli.w2b_fk_vehicle.deinitRow(&e);
+            break :blk e.id;
+        };
+
+        {
+            var u = cli.w2b_fk_vehicle.Update();
+            defer u.deinit();
+            _ = try u.Where(sql.EQ("id", .{ .int = car_id }));
+            _ = try u.SetEdgeIDs("owner", &.{owner_id});
+            try std.testing.expectEqual(@as(usize, 1), try u.Save());
+        }
+
+        var q = cli.w2b_fk_vehicle.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = car_id }));
+        var rows = try q.All();
+        defer cli.w2b_fk_vehicle.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqual(@as(?i64, owner_id), rows.items[0].owner_id);
+        try std.testing.expectEqual(@as(?i64, null), rows.items[0].user_fk);
+    }
+}
+
+test "Wave2b BUG-13: soft_delete StorageKey across Update, Delete, Restore, BulkUpdate, BulkDelete" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const SoftDoc = Schema("W2bSoftKeyDoc", .{
+        .fields = &.{
+            field.String("title"),
+            field.Time("deleted_at").Optional().StorageKey("del_time"),
+        },
+        .soft_delete = true,
+    });
+    const g = comptime buildGraph(&.{SoftDoc});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+
+    const id1 = blk: {
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("title", "doc1");
+        var e = try cb.Save();
+        defer cli.deinitRow(&e);
+        break :blk e.id;
+    };
+    const id2 = blk: {
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("title", "doc2");
+        var e = try cb.Save();
+        defer cli.deinitRow(&e);
+        break :blk e.id;
+    };
+
+    // Soft Delete sets `del_time` and skips already-trashed rows.
+    {
+        var d = cli.Delete();
+        defer d.deinit();
+        _ = try d.Where(sql.EQ("id", .{ .int = id1 }));
+        try std.testing.expectEqual(@as(usize, 1), try d.Exec());
+    }
+    {
+        var d = cli.Delete();
+        defer d.deinit();
+        _ = try d.Where(sql.EQ("id", .{ .int = id1 }));
+        try std.testing.expectEqual(@as(usize, 0), try d.Exec());
+    }
+
+    // Update and BulkUpdate ignore the soft-deleted row via `del_time IS NULL`.
+    {
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.setFieldValue("title", "should-not-apply");
+        _ = try u.Where(sql.EQ("id", .{ .int = id1 }));
+        try std.testing.expectEqual(@as(usize, 0), try u.Save());
+    }
+    {
+        var bu = try cli.TryBulkUpdate();
+        defer bu.deinit();
+        _ = try bu.Row(id1);
+        _ = try bu.setFieldValue("title", "bulk-skip");
+        _ = try bu.Row(id2);
+        _ = try bu.setFieldValue("title", "doc2-updated");
+        try std.testing.expectEqual(@as(usize, 1), try bu.Save());
+    }
+
+    // Restore clears `del_time` on trashed row and returns false on live row.
+    {
+        var d = cli.Delete();
+        defer d.deinit();
+        try std.testing.expect(try d.Restore(id1));
+        try std.testing.expect(!(try d.Restore(id1)));
+    }
+
+    // BulkDelete soft-deletes both live rows into `del_time`.
+    {
+        var bd = try cli.BulkDelete();
+        defer bd.deinit();
+        _ = try bd.Where(sql.EQ("id", .{ .int = id1 }));
+        _ = try bd.Next();
+        _ = try bd.Where(sql.EQ("id", .{ .int = id2 }));
+        try std.testing.expectEqual(@as(usize, 2), try bd.Exec());
+    }
+
+    // Confirm directly in SQLite that `del_time` is populated on both rows.
+    {
+        var rows = try drv.asDriver().query("SELECT COUNT(*) FROM w2b_soft_key_doc WHERE del_time IS NOT NULL", &.{});
+        defer rows.deinit();
+        const row = rows.next() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(i64, 2), row.getInt(0).?);
+    }
 }

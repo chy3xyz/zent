@@ -30,6 +30,7 @@ const BulkUpdateGen = @import("update_delete.zig").BulkUpdateBuilder;
 const BulkDeleteGen = @import("update_delete.zig").BulkDeleteBuilderWithGraph;
 const PredGen = @import("predicate.zig").makePredicates;
 const buildEdgeStep = @import("graph.zig").buildEdgeStep;
+const softDeleteColumn = @import("graph.zig").softDeleteColumn;
 const graph_neighbors = @import("../graph/neighbors.zig");
 const graph_step = @import("../base/step.zig");
 const MetaGen = @import("meta.zig").Meta;
@@ -386,15 +387,25 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
 
         /// Query target entities via an edge.
         /// Example: user_client.QueryEdge("cars", &.{alice.id}) returns Car entities.
+        /// Works for both `i64` and textual/UUID primary keys.
         ///
         /// Applies the same target read contract as `Query()...WithEdge()`:
         /// soft-delete scope, the target's privacy policy, and this client's
         /// interceptor chain. Callers that need the raw traversal
         /// (soft-delete only, no tenant scoping) use
         /// `client_mod.queryTargetsUnscoped` with the client's driver.
-        pub fn QueryEdge(self: Self, comptime edge_name: []const u8, parent_ids: []const i64) QueryEdgeError!QueryTargetsResult(infos, info.name, edge_name) {
+        pub fn QueryEdge(self: Self, comptime edge_name: []const u8, parent_ids: []const @FieldType(Entity, info.pk_field)) QueryEdgeError!QueryTargetsResult(infos, info.name, edge_name) {
             if (info.is_view) @compileError("QueryEdge is not supported for view entities");
-            return queryTargets(infos, info.name, edge_name, parent_ids, self.allocator, self.driver, self.privacy_ctx, self.interceptors);
+            const PkT = @FieldType(Entity, info.pk_field);
+            if (parent_ids.len == 0) {
+                return queryTargetsByValue(infos, info.name, edge_name, &.{}, self.allocator, self.driver, self.privacy_ctx, self.interceptors);
+            }
+            const values = try self.allocator.alloc(sql.Value, parent_ids.len);
+            defer self.allocator.free(values);
+            for (parent_ids, 0..) |id, i| {
+                values[i] = if (PkT == i64) .{ .int = id } else .{ .string = id };
+            }
+            return queryTargetsByValue(infos, info.name, edge_name, values, self.allocator, self.driver, self.privacy_ctx, self.interceptors);
         }
 
         pub const EntityType = Entity;
@@ -840,7 +851,7 @@ fn queryTargetsImpl(
     if (scope == .scoped) {
         try @import("query.zig").appendTargetScopePreds(target_info, &extra_preds, allocator, privacy_ctx, interceptors, false, .query);
     } else if (target_info.soft_delete) {
-        try extra_preds.append(allocator, sql.IsNull("deleted_at"));
+        try extra_preds.append(allocator, sql.IsNull(comptime softDeleteColumn(target_info)));
     }
 
     var b = try sql.Builder.initCapacity(allocator, 256, 8, driver.dialect());
@@ -2490,4 +2501,97 @@ test "Track1 client: orders.by<Edge>Count scopes soft-delete target" {
     const s = b.query().sql;
     try std.testing.expect(std.mem.indexOf(u8, s, "deleted_at") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "IS NULL") != null);
+}
+
+test "Wave2b BUG-10 & BUG-13: UUID QueryEdge and soft_delete StorageKey in queryTargetsImpl" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const SoftCar = Schema("W2bUuidSoftCar", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("model"),
+            field.UUID("owner_id").Optional(),
+            field.Time("deleted_at").Optional().StorageKey("del_time"),
+        },
+        .soft_delete = true,
+    });
+    const UuidOwner = Schema("W2bUuidSoftOwner", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("name"),
+        },
+        .edges = &.{
+            edge_mod.To("cars", SoftCar).Field("owner_id"),
+        },
+    });
+    const g = comptime buildGraph(&.{ UuidOwner, SoftCar });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const cli = makeClient(g.types, allocator, drv.asDriver());
+
+    {
+        var cb = try cli.w2b_uuid_soft_owner.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", "owner-uuid-1");
+        _ = try cb.setFieldValue("name", "Alice");
+        var e = try cb.Save();
+        cli.w2b_uuid_soft_owner.deinitRow(&e);
+    }
+    for ([_]struct { id: []const u8, model: []const u8 }{
+        .{ .id = "car-live", .model = "Model S" },
+        .{ .id = "car-dead", .model = "Model X" },
+    }) |item| {
+        var cb = try cli.w2b_uuid_soft_car.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("id", item.id);
+        _ = try cb.setFieldValue("model", item.model);
+        _ = try cb.setFieldValue("owner_id", "owner-uuid-1");
+        var e = try cb.Save();
+        cli.w2b_uuid_soft_car.deinitRow(&e);
+    }
+
+    // Soft-delete one car (writes `del_time`).
+    {
+        var d = cli.w2b_uuid_soft_car.Delete();
+        defer d.deinit();
+        _ = try d.Where(sql.EQ("id", .{ .string = "car-dead" }));
+        try std.testing.expectEqual(@as(usize, 1), try d.Exec());
+    }
+
+    // EntityClient.QueryEdge accepts `[]const []const u8` for UUID PKs and skips trashed `del_time`.
+    {
+        var cars = try cli.w2b_uuid_soft_owner.QueryEdge("cars", &.{"owner-uuid-1"});
+        defer cli.w2b_uuid_soft_owner.deinitEdgeRows("cars", &cars);
+        try std.testing.expectEqual(@as(usize, 1), cars.items.len);
+        try std.testing.expectEqualStrings("car-live", cars.items[0].id);
+    }
+
+    // Empty parent_ids slice returns empty result with 0 leaks.
+    {
+        var none = try cli.w2b_uuid_soft_owner.QueryEdge("cars", &.{});
+        defer cli.w2b_uuid_soft_owner.deinitEdgeRows("cars", &none);
+        try std.testing.expectEqual(@as(usize, 0), none.items.len);
+    }
+
+    // queryTargetsByValueUnscoped (.soft_delete_only branch) also honors `del_time`.
+    {
+        var cars = try queryTargetsByValueUnscoped(
+            g.types,
+            "W2bUuidSoftOwner",
+            "cars",
+            &.{.{ .string = "owner-uuid-1" }},
+            allocator,
+            drv.asDriver(),
+        );
+        defer cli.w2b_uuid_soft_owner.deinitEdgeRows("cars", &cars);
+        try std.testing.expectEqual(@as(usize, 1), cars.items.len);
+        try std.testing.expectEqualStrings("car-live", cars.items[0].id);
+    }
 }

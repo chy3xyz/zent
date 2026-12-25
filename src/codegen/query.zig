@@ -6,6 +6,7 @@ const EdgeInfo = @import("graph.zig").EdgeInfo;
 const buildEdgeStep = @import("graph.zig").buildEdgeStep;
 const columnName = @import("graph.zig").columnName;
 const pkColumn = @import("graph.zig").pkColumn;
+const softDeleteColumn = @import("graph.zig").softDeleteColumn;
 const entity_mod = @import("entity.zig");
 const sql = @import("../sql/builder.zig");
 const sql_driver = @import("../sql/driver.zig");
@@ -582,7 +583,7 @@ pub fn appendTargetScopePreds(
     op: intercept_op.Op,
 ) !void {
     if (target_info.soft_delete and !with_trashed) {
-        try preds.append(allocator, sql.IsNull("deleted_at"));
+        try preds.append(allocator, sql.IsNull(comptime softDeleteColumn(target_info)));
     }
 
     if (target_info.policy) |policy| {
@@ -636,7 +637,15 @@ fn loadEdgePath(
     comptime infos: []const TypeInfo,
     comptime ParentInfo: TypeInfo,
     comptime ParentEntity: type,
-    allocator: std.mem.Allocator,
+    /// Temporary query-assembly and grouping buffers (`parent_id_values`,
+    /// `sql.Builder`, `extra_preds`, the parent-id `HashMap`, temp lists,
+    /// temp textual keys, and recursion pointer lists). Always the builder's
+    /// general allocator so arena-backed `AllIn`/`FirstIn`/`OnlyIn` calls do
+    /// not strand transient scratch in the caller's arena.
+    scratch_alloc: std.mem.Allocator,
+    /// Owns the retained eager-loaded targets (`TargetEntity` strings,
+    /// `json_arena`, and the final slices attached to `e.edges`).
+    row_alloc: std.mem.Allocator,
     driver: sql_driver.Driver,
     execution_context: sql_driver.ExecutionContext,
     /// Parents addressed by pointer: the loaded edge slices are written back
@@ -670,13 +679,13 @@ fn loadEdgePath(
             else
                 @compileError("Unsupported primary key type for edges: " ++ @typeName(IdType));
 
-            var parent_id_values = try allocator.alloc(sql.Value, entities.len);
-            defer allocator.free(parent_id_values);
+            var parent_id_values = try scratch_alloc.alloc(sql.Value, entities.len);
+            defer scratch_alloc.free(parent_id_values);
             for (entities, 0..) |e, i| {
                 parent_id_values[i] = idValue(@field(e.*, ParentInfo.pk_field));
             }
 
-            var b = try sql.Builder.initCapacity(allocator, 256, 8, driver.dialect());
+            var b = try sql.Builder.initCapacity(scratch_alloc, 256, 8, driver.dialect());
             defer b.deinit();
 
             // Eager-loaded neighbors honor the same read contract as the
@@ -687,8 +696,8 @@ fn loadEdgePath(
             // The contract itself lives in `appendTargetScopePreds` so
             // `client.queryTargets*` applies the identical set.
             var extra_preds = std.ArrayListUnmanaged(sql.Predicate).empty;
-            defer extra_preds.deinit(allocator);
-            try appendTargetScopePreds(target_info, &extra_preds, allocator, privacy_ctx, interceptors, with_trashed, .query);
+            defer extra_preds.deinit(scratch_alloc);
+            try appendTargetScopePreds(target_info, &extra_preds, scratch_alloc, privacy_ctx, interceptors, with_trashed, .query);
 
             graph_neighbors.appendSetNeighborsFiltered(&b, step, parent_id_values, extra_preds.items) catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else error.BuildFailed;
@@ -698,7 +707,7 @@ fn loadEdgePath(
             var rows = try driver.queryCtx(&execution_context, qr.sql, qr.args);
             defer rows.deinit();
 
-            var map = MapT.init(allocator);
+            var map = MapT.init(scratch_alloc);
             // The map owns every scanned target until the transfer loop below
             // hands a parent its slice. `deinit` on a list releases only the
             // buffer, so whatever is still in a list here — a failure before
@@ -708,9 +717,9 @@ fn loadEdgePath(
             defer {
                 var it = map.iterator();
                 while (it.next()) |entry| {
-                    if (comptime IdType != i64) allocator.free(entry.key_ptr.*);
-                    for (entry.value_ptr.items) |*item| deinitEagerTarget(infos, target_info, item, allocator);
-                    entry.value_ptr.deinit(allocator);
+                    if (comptime IdType != i64) scratch_alloc.free(entry.key_ptr.*);
+                    for (entry.value_ptr.items) |*item| deinitEagerTarget(infos, target_info, item, row_alloc);
+                    entry.value_ptr.deinit(scratch_alloc);
                 }
                 map.deinit();
             }
@@ -723,17 +732,17 @@ fn loadEdgePath(
                 // contract as full entities (`deinitEagerTarget` releases it
                 // here, `deinitEntityEdges` once it is in an edge slice).
                 var target = if (comptime @hasField(TargetEntity, "json_arena")) blk: {
-                    const arena = try allocator.create(std.heap.ArenaAllocator);
-                    arena.* = std.heap.ArenaAllocator.init(allocator);
+                    const arena = try row_alloc.create(std.heap.ArenaAllocator);
+                    arena.* = std.heap.ArenaAllocator.init(row_alloc);
                     errdefer {
                         arena.deinit();
-                        allocator.destroy(arena);
+                        row_alloc.destroy(arena);
                     }
-                    break :blk sql_scan.scanRowWithArena(TargetEntity, allocator, row, arena) catch |err| {
+                    break :blk sql_scan.scanRowWithArena(TargetEntity, row_alloc, row, arena) catch |err| {
                         if (err == error.TypeMismatch) explainScanFailure(target_info, TargetEntity, row);
                         return err;
                     };
-                } else sql_scan.scanRow(TargetEntity, allocator, row) catch |err| {
+                } else sql_scan.scanRow(TargetEntity, row_alloc, row) catch |err| {
                     if (err == error.TypeMismatch) explainScanFailure(target_info, TargetEntity, row);
                     return err;
                 };
@@ -742,7 +751,7 @@ fn loadEdgePath(
                 // it to the map's list. Nothing else owns it across the
                 // `getOrPut` / `append` failures in between, so the guard
                 // travels with the iteration.
-                errdefer deinitEagerTarget(infos, target_info, &target, allocator);
+                errdefer deinitEagerTarget(infos, target_info, &target, row_alloc);
 
                 const fk_idx = cached_fk_idx orelse blk: {
                     const idx = sql_scan.findColumnIndex(row, "__fk") orelse return error.MissingColumn;
@@ -753,7 +762,7 @@ fn loadEdgePath(
                     row.getInt(fk_idx) orelse return error.TypeMismatch
                 else blk: {
                     const text = row.getText(fk_idx) orelse return error.TypeMismatch;
-                    break :blk try allocator.dupe(u8, text);
+                    break :blk try scratch_alloc.dupe(u8, text);
                 };
 
                 // A textual key is a second owned value: the map stores the
@@ -765,16 +774,16 @@ fn loadEdgePath(
                 // has freed it.
                 var gop = blk: {
                     errdefer {
-                        if (comptime IdType != i64) allocator.free(parent_id);
+                        if (comptime IdType != i64) scratch_alloc.free(parent_id);
                     }
                     break :blk try map.getOrPut(parent_id);
                 };
                 if (gop.found_existing) {
-                    if (comptime IdType != i64) allocator.free(parent_id);
+                    if (comptime IdType != i64) scratch_alloc.free(parent_id);
                 } else {
                     gop.value_ptr.* = std.ArrayListUnmanaged(TargetEntity).empty;
                 }
-                try gop.value_ptr.append(allocator, target);
+                try gop.value_ptr.append(scratch_alloc, target);
             }
             if (rows.nextError()) |e| return e;
 
@@ -796,23 +805,23 @@ fn loadEdgePath(
                     }
                     if (@field(e.edges, edge.name) == null) {
                         if (has_later_same_pk) {
-                            const slice = try allocator.alloc(TargetEntity, list.items.len);
+                            const slice = try row_alloc.alloc(TargetEntity, list.items.len);
                             var copied: usize = 0;
                             errdefer {
-                                for (slice[0..copied]) |*item| deinitEagerTarget(infos, target_info, item, allocator);
-                                allocator.free(slice);
+                                for (slice[0..copied]) |*item| deinitEagerTarget(infos, target_info, item, row_alloc);
+                                row_alloc.free(slice);
                             }
                             for (list.items, 0..) |item, idx| {
-                                slice[idx] = try entity_mod.ownedCopy(infos, target_info, allocator, item);
+                                slice[idx] = try entity_mod.ownedCopy(infos, target_info, row_alloc, item);
                                 copied += 1;
                             }
                             @field(e.edges, edge.name) = slice;
                         } else {
-                            const slice = try allocator.dupe(TargetEntity, list.items);
+                            const slice = try row_alloc.dupe(TargetEntity, list.items);
                             @field(e.edges, edge.name) = slice;
                             // Ownership of the items moved into the edge slice; empty
                             // the list so the teardown above cannot free them again.
-                            list.deinit(allocator);
+                            list.deinit(scratch_alloc);
                             list.* = .empty;
                         }
                     } else if (!has_later_same_pk) {
@@ -820,8 +829,8 @@ fn loadEdgePath(
                         // nested paths `posts.comments` + `posts.tags`): keep the
                         // existing slice (and any nested edges already attached to
                         // it) and release the duplicate items fetched here.
-                        for (list.items) |*item| deinitEagerTarget(infos, target_info, item, allocator);
-                        list.deinit(allocator);
+                        for (list.items) |*item| deinitEagerTarget(infos, target_info, item, row_alloc);
+                        list.deinit(scratch_alloc);
                         list.* = .empty;
                     }
                 }
@@ -837,15 +846,15 @@ fn loadEdgePath(
             if (comptime @hasField(TargetEntity, "edges")) {
                 if (split.rest.len > 0) {
                     var next: std.ArrayListUnmanaged(*TargetEntity) = .empty;
-                    defer next.deinit(allocator);
+                    defer next.deinit(scratch_alloc);
                     for (entities) |e| {
                         if (@field(e.edges, edge.name)) |items| {
-                            try next.ensureUnusedCapacity(allocator, items.len);
+                            try next.ensureUnusedCapacity(scratch_alloc, items.len);
                             for (items) |*t| next.appendAssumeCapacity(t);
                         }
                     }
                     if (next.items.len > 0) {
-                        try loadEdgePath(infos, target_info, TargetEntity, allocator, driver, execution_context, next.items, split.rest, privacy_ctx, interceptors, with_trashed);
+                        try loadEdgePath(infos, target_info, TargetEntity, scratch_alloc, row_alloc, driver, execution_context, next.items, split.rest, privacy_ctx, interceptors, with_trashed);
                     }
                 }
             }
@@ -1046,7 +1055,20 @@ const JoinEdgeEntry = struct {
         for (entry.owned_pred_nodes.items) |n| allocator.destroy(n);
         entry.owned_pred_nodes.deinit(allocator);
     }
+
+    fn deinit(entry: *JoinEdgeEntry, allocator: std.mem.Allocator) void {
+        allocator.free(entry.target_columns);
+        allocator.free(entry.scan_map);
+        entry.deinitStrings(allocator);
+        entry.preds.deinit(allocator);
+    }
 };
+
+fn deinitJoinEdges(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(JoinEdgeEntry)) void {
+    for (list.items) |*entry| entry.deinit(allocator);
+    list.deinit(allocator);
+    list.* = .empty;
+}
 
 const TargetScopeError = error{ OutOfMemory, PrivacyDenied, InterceptFailed };
 
@@ -1072,6 +1094,7 @@ const ResolvedEdgeCount = struct {
 const ActiveEdgeCountCtx = struct {
     items: []const ResolvedEdgeCount,
     cursor: usize = 0,
+    outer_qual: ?[]const u8 = null,
 };
 
 threadlocal var active_edge_count_ctx: ?*ActiveEdgeCountCtx = null;
@@ -1082,7 +1105,7 @@ fn renderActiveEdgeCount(b: *sql.Builder) anyerror!void {
     const idx = ctx.cursor % ctx.items.len;
     ctx.cursor += 1;
     const item = ctx.items[idx];
-    try graph_neighbors.appendEdgeCountFiltered(b, item.step, false, item.preds.items);
+    try graph_neighbors.appendEdgeCountFilteredOuter(b, item.step, false, item.preds.items, ctx.outer_qual);
 }
 
 /// Function-scoped storage for composite keyset cursor predicate nodes
@@ -1118,7 +1141,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         offset_val: ?usize,
         cursor_col: ?[]const u8 = null,
         cursor_val: ?sql.Value = null,
-        cursor_id: ?i64 = null,
+        cursor_id: ?sql.Value = null,
         cursor_desc: bool = false,
         distinct: bool,
         with_trashed: bool,
@@ -1191,13 +1214,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             self.order_terms.deinit();
             self.order_edge_counts.deinit(self.allocator);
             self.with_edges.deinit(self.allocator);
-            for (self.join_edges.items) |*entry| {
-                self.allocator.free(entry.target_columns);
-                self.allocator.free(entry.scan_map);
-                entry.deinitStrings(self.allocator);
-                entry.preds.deinit(self.allocator);
-            }
-            self.join_edges.deinit(self.allocator);
+            deinitJoinEdges(self.allocator, &self.join_edges);
             self.group_cols.deinit(self.allocator);
             self.aggregate_exprs.deinit(self.allocator);
         }
@@ -1373,14 +1390,17 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return self;
         }
 
-        /// Composite keyset pagination on `(column, id)`: the generated
-        /// query appends `WHERE (col > ?) OR (col = ? AND id > ?)
-        /// ORDER BY col ASC, id ASC` (desc variants with `<`). Ties on the
+        /// Composite keyset pagination on `(column, pk)`: the generated
+        /// query appends `WHERE (col > ?) OR (col = ? AND pk > ?)
+        /// ORDER BY col ASC, pk ASC` (desc variants with `<`). Ties on the
         /// cursor column no longer drop rows between pages.
-        pub fn CursorKeyset(self: *Self, column: []const u8, value: sql.Value, id_value: i64, desc: bool) *Self {
+        /// Supports both integer (`i64`) and textual (`[]const u8` / UUID)
+        /// primary keys; textual slices are borrowed for the lifetime of the
+        /// query build (same contract as `value: sql.Value`).
+        pub fn CursorKeyset(self: *Self, column: []const u8, value: sql.Value, id_value: @FieldType(Entity, info.pk_field), desc: bool) *Self {
             self.cursor_col = column;
             self.cursor_val = value;
-            self.cursor_id = id_value;
+            self.cursor_id = idValue(id_value);
             self.cursor_desc = desc;
             self.offset_val = null;
             return self;
@@ -1568,12 +1588,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // hand-over into `join_edges` (and the replace path frees the old
             // entry only after the new one is complete).
             var committed = false;
-            errdefer if (!committed) {
-                self.allocator.free(entry.target_columns);
-                self.allocator.free(entry.scan_map);
-                entry.deinitStrings(self.allocator);
-                entry.preds.deinit(self.allocator);
-            };
+            errdefer if (!committed) entry.deinit(self.allocator);
 
             // Copy-then-append: a failure between the two would leave the
             // copy owned by nobody (`deinitStrings` only sees what is in the
@@ -1633,10 +1648,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // re-opens it, releasing the replaced entry's allocations.
             for (self.join_edges.items) |*existing| {
                 if (std.mem.eql(u8, existing.edge_name, edge_name)) {
-                    self.allocator.free(existing.target_columns);
-                    self.allocator.free(existing.scan_map);
-                    existing.deinitStrings(self.allocator);
-                    existing.preds.deinit(self.allocator);
+                    existing.deinit(self.allocator);
                     existing.* = entry;
                     committed = true;
                     return self;
@@ -1767,10 +1779,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             rows: sql_driver.Rows,
             allocator: std.mem.Allocator,
             select_cols: ?[]const []const u8 = null,
-            /// Borrowed from the parent builder for `loadJoinedEdgesSlice` and
-            /// `fillSelectValues` (joinEdge projection denylist). Valid while
-            /// the builder lives.
-            join_edges: []JoinEdgeEntry = &.{},
+            /// Owned `joinEdge` descriptors moved from the parent builder in
+            /// `Iterate()` so the iterator stays self-contained even after the
+            /// builder is deinited.
+            join_edges: std.ArrayListUnmanaged(JoinEdgeEntry) = .empty,
             current: ?Entity = null,
 
             const IterSelf = @This();
@@ -1793,8 +1805,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 else
                     try scanEntity(info, Entity, self.allocator, row);
                 errdefer deinitEntity(infos, info, &entity, self.allocator);
-                try loadJoinedEdgesSlice(self.join_edges, self.allocator, row, &entity);
-                try fillSelectValues(info, self.allocator, row, &entity, self.join_edges);
+                try loadJoinedEdgesSlice(self.join_edges.items, self.allocator, row, &entity);
+                try fillSelectValues(info, self.allocator, row, &entity, self.join_edges.items);
                 self.current = entity;
                 return entity;
             }
@@ -1816,6 +1828,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 while (self.rows.next()) |_| {}
                 _ = self.rows.nextError();
                 self.rows.deinit();
+                deinitJoinEdges(self.allocator, &self.join_edges);
             }
         };
 
@@ -1859,6 +1872,28 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (selector.predicates.items.len < pred_len or
                 selector.qualified_preds.items.len < qual_len)
                 return error.ModifyRemovedPredicates;
+        }
+
+        /// Run `Modify` and, if the callback introduced a JOIN onto a
+        /// previously single-table selector, migrate pre-Modify root
+        /// predicates (`Where`, privacy filters, tenant interceptors, cursor,
+        /// soft-delete) into `selector.qualified_preds` qualified with the
+        /// root table (or its alias) so shared columns are not ambiguous.
+        fn applyModifyAndQualifyRoot(self: *Self, selector: *sql.Selector, joins_active: bool) BuildError!void {
+            const pre_len = selector.predicates.items.len;
+            try self.applyModify(selector);
+            if (!joins_active and selector.joins.items.len > 0 and pre_len > 0) {
+                const root_qual = if (selector.table) |tbl| (tbl.alias orelse info.table_name) else info.table_name;
+                try selector.qualified_preds.ensureUnusedCapacity(pre_len);
+                for (selector.predicates.items[0..pre_len]) |p| {
+                    selector.qualified_preds.appendAssumeCapacity(.{ .pred = p, .qualifier = root_qual });
+                }
+                const remaining = selector.predicates.items.len - pre_len;
+                if (remaining > 0) {
+                    std.mem.copyForwards(sql.Predicate, selector.predicates.items[0..remaining], selector.predicates.items[pre_len..]);
+                }
+                selector.predicates.shrinkRetainingCapacity(remaining);
+            }
         }
 
         fn checkPolicy(self: *const Self) error{PrivacyDenied}!privacy.DecisionSet {
@@ -2256,10 +2291,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// into memory — safe for large tables.
         ///
         /// The returned QueryIterator MUST be deinited. Does NOT support
-        /// eager edge loading (WithEdge); use All() for that. A `joinEdge`
-        /// JOIN is still assembled into the SQL (so INNER scoping filters),
-        /// but the streamed scan never materialises the joined targets —
-        /// they ride the row unread. Use All() for joined reads.
+        /// two-query eager edge loading (`WithEdge`); use `All()` for that.
+        /// `joinEdge` targets ARE hydrated on each yielded entity, and the
+        /// iterator takes ownership of the builder's `joinEdge` descriptors so
+        /// it remains self-contained even if the `QueryBuilder` is deinited
+        /// before iteration finishes (do not reuse the builder for another
+        /// `joinEdge` read after `Iterate()`).
         pub fn Iterate(self: *Self) QueryError!QueryIterator {
             try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
@@ -2288,11 +2325,13 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 });
             }
 
+            const moved_join_edges = self.join_edges;
+            self.join_edges = .empty;
             return QueryIterator{
                 .rows = rows,
                 .allocator = self.allocator,
                 .select_cols = self.select_cols,
-                .join_edges = self.join_edges.items,
+                .join_edges = moved_join_edges,
             };
         }
 
@@ -2321,7 +2360,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             try self.runInterceptors(.query);
             const prev_limit = self.limit_val;
             defer self.limit_val = prev_limit;
-            self.limit_val = 1;
+            self.limit_val = @min(prev_limit orelse 1, 1);
             var q = try self.buildQuery(info.fields.len);
             defer q.deinit();
             self.ensureDeadline();
@@ -2665,14 +2704,14 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const col_sql = col_sql_override orelse columnName(info, col);
             const pk_col = pk_col_override orelse pkColumn(info);
             if (self.cursor_id) |id_val| {
-                // Composite keyset: (col > ?) OR (col = ? AND id > ?)
+                // Composite keyset: (col > ?) OR (col = ? AND pk > ?)
                 // — ties on the cursor column never drop rows.
                 storage.col_cmp = if (self.cursor_desc) sql.LT(col_sql, val) else sql.GT(col_sql, val);
                 storage.col_eq = sql.EQ(col_sql, val);
                 storage.id_cmp = if (self.cursor_desc)
-                    sql.LT(pk_col, .{ .int = id_val })
+                    sql.LT(pk_col, id_val)
                 else
-                    sql.GT(pk_col, .{ .int = id_val });
+                    sql.GT(pk_col, id_val);
                 storage.and_pred = sql.And(&storage.col_eq, &storage.id_cmp);
                 _ = try selector.where(sql.Or(&storage.col_cmp, &storage.and_pred));
             } else {
@@ -2699,7 +2738,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var cursor_storage: CursorPredStorage = .{};
             try self.appendCursorPredicates(&selector, &cursor_storage, null, null);
             if (info.soft_delete and !self.with_trashed) {
-                _ = try selector.where(sql.IsNull("deleted_at"));
+                _ = try selector.where(sql.IsNull(comptime softDeleteColumn(info)));
             }
             _ = try selector.groupBy(&.{col});
             if (self.having_pred) |pred| {
@@ -2717,7 +2756,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             try self.runInterceptors(.query);
             const prev_limit = self.limit_val;
             defer self.limit_val = prev_limit;
-            self.limit_val = 1;
+            self.limit_val = @min(prev_limit orelse 1, 1);
             var q = try self.buildQueryImpl(1, null, true);
             defer q.deinit();
             self.ensureDeadline();
@@ -2756,7 +2795,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
             var expr_buf: [160]u8 = undefined;
             const expr = std.fmt.bufPrint(&expr_buf, "SUM({s})", .{quoted}) catch return error.BuildFailed;
-            var q = try self.buildAggregateQuery(expr);
+            var q = try self.buildAggregateQueryInner(expr, "SUM", col);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2789,7 +2828,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
             var expr_buf: [160]u8 = undefined;
             const expr = std.fmt.bufPrint(&expr_buf, "AVG({s})", .{quoted}) catch return error.BuildFailed;
-            var q = try self.buildAggregateQuery(expr);
+            var q = try self.buildAggregateQueryInner(expr, "AVG", col);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2821,7 +2860,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
             var expr_buf: [160]u8 = undefined;
             const expr = std.fmt.bufPrint(&expr_buf, "MAX({s})", .{quoted}) catch return error.BuildFailed;
-            var q = try self.buildAggregateQuery(expr);
+            var q = try self.buildAggregateQueryInner(expr, "MAX", col);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2848,7 +2887,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
             var expr_buf: [160]u8 = undefined;
             const expr = std.fmt.bufPrint(&expr_buf, "MIN({s})", .{quoted}) catch return error.BuildFailed;
-            var q = try self.buildAggregateQuery(expr);
+            var q = try self.buildAggregateQueryInner(expr, "MIN", col);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2878,7 +2917,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const quoted = self.driver.dialect().quoteIdent(&qbuf, col) catch return error.BuildFailed;
             var expr_buf: [180]u8 = undefined;
             const expr = std.fmt.bufPrint(&expr_buf, "COALESCE(SUM({s}), 0)", .{quoted}) catch return error.BuildFailed;
-            var q = try self.buildAggregateQuery(expr);
+            var q = try self.buildAggregateQueryInner(expr, "COALESCE_SUM", col);
             defer q.deinit();
             self.ensureDeadline();
             var rows = try self.driver.queryCtx(&self.execution_context, q.sql, q.args);
@@ -2971,7 +3010,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var cursor_storage: CursorPredStorage = .{};
             try self.appendCursorPredicates(&selector, &cursor_storage, null, null);
             if (info.soft_delete and !self.with_trashed) {
-                _ = try selector.where(sql.IsNull("deleted_at"));
+                _ = try selector.where(sql.IsNull(comptime softDeleteColumn(info)));
             }
             if (self.group_cols.items.len > 0) {
                 var has_group_col = false;
@@ -3001,7 +3040,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var result = std.array_list.Managed(GroupMetric).init(self.allocator);
             errdefer freeGroupMetrics(&result);
             while (rows.next()) |row| {
-                const key = try readAggValue(row, 0, self.allocator);
+                const key = try readTypedAggValue(group_field, row, 0, self.allocator);
                 errdefer {
                     if (key == .string) self.allocator.free(key.string);
                     if (key == .bytes) self.allocator.free(key.bytes);
@@ -3035,10 +3074,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     if (std.mem.eql(u8, je.edge_name, head)) return;
                 }
             }
-            const ptrs = try alloc.alloc(*Entity, entities.len);
-            defer alloc.free(ptrs);
+            const ptrs = try self.allocator.alloc(*Entity, entities.len);
+            defer self.allocator.free(ptrs);
             for (entities, 0..) |*e, i| ptrs[i] = e;
-            return loadEdgePath(infos, info, Entity, alloc, self.driver, self.execution_context, ptrs, edge_path, self.privacy_ctx, self.interceptors, self.with_trashed);
+            return loadEdgePath(infos, info, Entity, self.allocator, alloc, self.driver, self.execution_context, ptrs, edge_path, self.privacy_ctx, self.interceptors, self.with_trashed);
         }
 
         /// Scan a joined target row into the entity's eager edge field — the
@@ -3254,8 +3293,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (info.soft_delete and !self.with_trashed) {
                 // The source's own soft-delete scope qualifies with the source
                 // table under a join (both sides may carry the column).
-                const sd_col_joined = comptime (info.table_name ++ ".deleted_at");
-                _ = try selector.where(sql.IsNull(if (joins_active) sd_col_joined else "deleted_at"));
+                const sd_col = comptime softDeleteColumn(info);
+                const sd_col_joined = comptime (info.table_name ++ "." ++ sd_col);
+                _ = try selector.where(sql.IsNull(if (joins_active) sd_col_joined else sd_col));
             }
             if (self.group_cols.items.len > 0) {
                 if (joins_active) {
@@ -3467,23 +3507,50 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (resolved_edge_counts.len > 0) active_edge_count_ctx = &edge_count_ctx;
             defer active_edge_count_ctx = prev_edge_count_ctx;
 
-            const pre_len = selector.predicates.items.len;
-            try self.applyModify(&selector);
+            const pre_group_len = selector.group_cols.items.len;
+            const pre_order_len = selector.order_terms.items.len;
+            try self.applyModifyAndQualifyRoot(&selector, joins_active);
+            // If `Modify` aliased the root table (`selector.table.?.alias`),
+            // rewrite pre-populated root SELECT columns so they reference the
+            // alias instead of the shadowed table name.
+            if (selector.table) |tbl| {
+                if (tbl.alias) |alias| {
+                    for (selector.columns.items) |*col| {
+                        if (col.table) |ct| {
+                            if (std.mem.eql(u8, ct, info.table_name)) {
+                                col.table = alias;
+                            }
+                        }
+                    }
+                }
+            }
             // If `Modify` introduced a JOIN onto a previously single-table
-            // selector, qualify every pre-injected root predicate (`Where`,
-            // privacy filters, tenant interceptors, cursor, `deleted_at`) with
-            // the root table (or alias) so shared columns are not ambiguous.
-            if (!joins_active and selector.joins.items.len > 0 and pre_len > 0) {
+            // selector, qualify pre-Modify root GROUP BY and ORDER BY columns
+            // with `root_qual` so shared columns are not ambiguous.
+            if (!joins_active and selector.joins.items.len > 0) {
                 const root_qual = if (selector.table) |tbl| (tbl.alias orelse info.table_name) else info.table_name;
-                try selector.qualified_preds.ensureUnusedCapacity(pre_len);
-                for (selector.predicates.items[0..pre_len]) |p| {
-                    selector.qualified_preds.appendAssumeCapacity(.{ .pred = p, .qualifier = root_qual });
+                const g_end = @min(pre_group_len, selector.group_cols.items.len);
+                for (selector.group_cols.items[0..g_end]) |*gc| {
+                    if (std.mem.indexOfScalar(u8, gc.*, '.') == null) {
+                        gc.* = try allocDotted(self.allocator, &owned_idents, root_qual, gc.*);
+                    }
                 }
-                const remaining = selector.predicates.items.len - pre_len;
-                if (remaining > 0) {
-                    std.mem.copyForwards(sql.Predicate, selector.predicates.items[0..remaining], selector.predicates.items[pre_len..]);
+                const o_end = @min(pre_order_len, selector.order_terms.items.len);
+                for (selector.order_terms.items[0..o_end]) |*term| {
+                    switch (term.*) {
+                        .column => |*o| {
+                            if (std.mem.indexOfScalar(u8, o.name, '.') == null) {
+                                o.name = try allocDotted(self.allocator, &owned_idents, root_qual, o.name);
+                            }
+                        },
+                        .vector_distance => |*o| {
+                            if (std.mem.indexOfScalar(u8, o.column, '.') == null) {
+                                o.column = try allocDotted(self.allocator, &owned_idents, root_qual, o.column);
+                            }
+                        },
+                        .expr, .raw => {},
+                    }
                 }
-                selector.predicates.shrinkRetainingCapacity(remaining);
             }
             // `IDs()` pins the PK projection the same way it ignores
             // `Select(...)`: Modify may append WHERE / order, but must not
@@ -3496,6 +3563,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     null;
                 _ = selector.setColumns(&.{.{ .table = id_table, .name = fc, .raw = false }}) catch |err| return mapBuildError(err);
             }
+            edge_count_ctx.outer_qual = if (selector.table) |tbl| tbl.alias else null;
             edge_count_ctx.cursor = 0;
             return selector.takeQuery() catch |err| return mapBuildError(err);
         }
@@ -3592,7 +3660,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var cursor_storage: CursorPredStorage = .{};
             try self.appendCursorPredicates(&selector, &cursor_storage, null, null);
             if (info.soft_delete and !self.with_trashed) {
-                _ = try selector.where(sql.IsNull("deleted_at"));
+                _ = try selector.where(sql.IsNull(comptime softDeleteColumn(info)));
             }
             if (self.group_cols.items.len > 0) {
                 _ = try selector.groupBy(self.group_cols.items);
@@ -3621,9 +3689,18 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         }
 
         fn buildAggregateQuery(self: *Self, agg_expr: []const u8) !sql.OwnedQuery {
+            return self.buildAggregateQueryInner(agg_expr, null, null);
+        }
+
+        fn buildAggregateQueryInner(
+            self: *Self,
+            agg_expr: []const u8,
+            comptime agg_fn: ?[]const u8,
+            comptime agg_col: ?[]const u8,
+        ) !sql.OwnedQuery {
             const t = sql.Table(info.table_name);
-            const agg_col = sql.ColumnRef{ .table = null, .name = agg_expr, .raw = true };
-            var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{agg_col});
+            const agg_col_ref = sql.ColumnRef{ .table = null, .name = agg_expr, .raw = true };
+            var selector = try sql.Select(self.allocator, self.driver.dialect(), &.{agg_col_ref});
             errdefer selector.deinit();
             _ = selector.from(t);
             var has_scope: HasScopeBuf = .{};
@@ -3632,7 +3709,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             var cursor_storage: CursorPredStorage = .{};
             try self.appendCursorPredicates(&selector, &cursor_storage, null, null);
             if (info.soft_delete and !self.with_trashed) {
-                _ = try selector.where(sql.IsNull("deleted_at"));
+                _ = try selector.where(sql.IsNull(comptime softDeleteColumn(info)));
             }
             if (self.group_cols.items.len > 0) {
                 _ = try selector.groupBy(self.group_cols.items);
@@ -3640,7 +3717,27 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (self.having_pred) |pred| {
                 _ = selector.having(pred);
             }
-            try self.applyModify(&selector);
+            try self.applyModifyAndQualifyRoot(&selector, false);
+            var qexpr_buf: [320]u8 = undefined;
+            if (comptime agg_fn != null and agg_col != null) {
+                const has_alias = if (selector.table) |tbl| tbl.alias != null else false;
+                if ((selector.joins.items.len > 0 or has_alias) and
+                    selector.columns.items.len == 1 and
+                    selector.columns.items[0].raw and
+                    std.mem.eql(u8, selector.columns.items[0].name, agg_expr))
+                {
+                    const root_qual = if (selector.table) |tbl| (tbl.alias orelse info.table_name) else info.table_name;
+                    var tbuf: [128]u8 = undefined;
+                    var cbuf: [128]u8 = undefined;
+                    const qt = self.driver.dialect().quoteIdent(&tbuf, root_qual) catch return error.BuildFailed;
+                    const qc = self.driver.dialect().quoteIdent(&cbuf, agg_col.?) catch return error.BuildFailed;
+                    const qexpr = if (comptime std.mem.eql(u8, agg_fn.?, "COALESCE_SUM"))
+                        std.fmt.bufPrint(&qexpr_buf, "COALESCE(SUM({s}.{s}), 0)", .{ qt, qc }) catch return error.BuildFailed
+                    else
+                        std.fmt.bufPrint(&qexpr_buf, "{s}({s}.{s})", .{ agg_fn.?, qt, qc }) catch return error.BuildFailed;
+                    selector.columns.items[0].name = qexpr;
+                }
+            }
             return selector.takeQuery() catch |err| return mapBuildError(err);
         }
     };
@@ -8912,4 +9009,823 @@ test "Track1 fix #8: QueryBuilder does not pollute predicates or limit_val acros
         try std.testing.expectEqual(first_id, only_row.id);
         try std.testing.expectEqual(@as(?usize, 1), q.limit_val);
     }
+}
+
+test "Wave2b #1: buildAggregateQuery qualifies root predicates and agg column after Modify JOIN/alias" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const Invoice = Schema("W2bAggInvoice", .{
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.Int("amount"),
+            field.Time("deleted_at").Optional().Nillable(),
+        },
+        .soft_delete = true,
+    });
+    const Line = Schema("W2bAggLine", .{
+        .fields = &.{
+            field.Int("invoice_id"),
+            field.Int("tenant_id"),
+            field.Int("amount"),
+            field.Time("deleted_at").Optional().Nillable(),
+        },
+        .soft_delete = true,
+    });
+    const g = comptime buildGraph(&.{ Invoice, Line });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const inv1 = blk: {
+        var b = try root.w2b_agg_invoice.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 7));
+        _ = try b.setFieldValue("amount", @as(i64, 100));
+        var r = try b.Save();
+        defer root.w2b_agg_invoice.deinitRow(&r);
+        break :blk r.id;
+    };
+    const inv2_deleted = blk: {
+        var b = try root.w2b_agg_invoice.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 7));
+        _ = try b.setFieldValue("amount", @as(i64, 500));
+        var r = try b.Save();
+        defer root.w2b_agg_invoice.deinitRow(&r);
+        break :blk r.id;
+    };
+    const inv3_other_tenant = blk: {
+        var b = try root.w2b_agg_invoice.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("tenant_id", @as(i64, 9));
+        _ = try b.setFieldValue("amount", @as(i64, 900));
+        var r = try b.Save();
+        defer root.w2b_agg_invoice.deinitRow(&r);
+        break :blk r.id;
+    };
+    // Soft-delete inv2
+    _ = try drv.asDriver().exec("UPDATE \"w2b_agg_invoice\" SET \"deleted_at\" = 1000 WHERE \"id\" = ?", &.{.{ .int = inv2_deleted }});
+
+    for ([_]struct { inv_id: i64, tid: i64, amt: i64 }{
+        .{ .inv_id = inv1, .tid = 7, .amt = 1 },
+        .{ .inv_id = inv2_deleted, .tid = 7, .amt = 2 },
+        .{ .inv_id = inv3_other_tenant, .tid = 9, .amt = 3 },
+    }) |ln| {
+        var b = try root.w2b_agg_line.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("invoice_id", ln.inv_id);
+        _ = try b.setFieldValue("tenant_id", ln.tid);
+        _ = try b.setFieldValue("amount", ln.amt);
+        var r = try b.Save();
+        root.w2b_agg_line.deinitRow(&r);
+    }
+
+    const TenantHook = struct {
+        fn run(ctx: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+            const tid: *const i64 = @ptrCast(@alignCast(ctx.?));
+            try view.whereEq("tenant_id", .{ .int = tid.* });
+        }
+    };
+    var tid_val: i64 = 7;
+    var chain = intercept.InterceptorChain.init(allocator);
+    defer chain.deinit();
+    try chain.use(.{ .ctx = &tid_val, .intercept = TenantHook.run });
+    const scoped = root.w2b_agg_invoice.withInterceptors(&chain);
+
+    // 1a. Modify adds JOIN to a table sharing `amount`, `tenant_id`, and `deleted_at`.
+    const addJoin = struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            _ = try s.join(.{
+                .kind = .inner,
+                .table = .{ .name = "w2b_agg_line", .alias = "ln" },
+                .on_columns = .{
+                    .left = "id",
+                    .left_qualifier = "w2b_agg_invoice",
+                    .right = "invoice_id",
+                    .right_qualifier = "ln",
+                },
+            });
+        }
+    }.modify;
+
+    {
+        var q = scoped.Query();
+        defer q.deinit();
+        _ = q.Modify(null, addJoin);
+        try std.testing.expectEqual(@as(f64, 100.0), try q.Sum("amount"));
+        try std.testing.expectEqual(@as(f64, 100.0), try q.Avg("amount"));
+        try std.testing.expectEqual(@as(f64, 100.0), try q.SumOrZero("amount"));
+    }
+
+    // 1b. Modify sets root table alias AND adds JOIN.
+    const aliasAndJoin = struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            s.table.?.alias = "inv";
+            _ = try s.join(.{
+                .kind = .inner,
+                .table = .{ .name = "w2b_agg_line", .alias = "ln" },
+                .on_columns = .{
+                    .left = "id",
+                    .left_qualifier = "inv",
+                    .right = "invoice_id",
+                    .right_qualifier = "ln",
+                },
+            });
+        }
+    }.modify;
+
+    {
+        var q = scoped.Query();
+        defer q.deinit();
+        _ = q.Modify(null, aliasAndJoin);
+        try std.testing.expectEqual(@as(f64, 100.0), try q.Sum("amount"));
+    }
+}
+
+test "Wave2b #2: Modify alias + JOIN rewrites SELECT, GROUP BY, ORDER BY, and OrderByEdgeCount" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const index = @import("../core/index.zig");
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const S = struct {
+        const Author = struct {
+            pub const schema_name = "W2bModAuthor";
+            pub const fields: []const field.Field = &.{
+                field.String("name"),
+                field.String("role"),
+            };
+            pub const edges: []const edge.Edge = &.{
+                edge.To("posts", Post),
+            };
+            pub const indexes: []const index.Index = &.{};
+        };
+        const Post = struct {
+            pub const schema_name = "W2bModPost";
+            pub const fields: []const field.Field = &.{
+                field.String("title"),
+                field.String("role"),
+            };
+            pub const edges: []const edge.Edge = &.{
+                edge.From("author", Author).Ref("posts").Unique(),
+            };
+            pub const indexes: []const index.Index = &.{};
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.Author, S.Post });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const a1_id = blk: {
+        var b = try root.w2b_mod_author.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "alice");
+        _ = try b.setFieldValue("role", "eng");
+        var r = try b.Save();
+        defer root.w2b_mod_author.deinitRow(&r);
+        break :blk r.id;
+    };
+    const a2_id = blk: {
+        var b = try root.w2b_mod_author.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "bob");
+        _ = try b.setFieldValue("role", "eng");
+        var r = try b.Save();
+        defer root.w2b_mod_author.deinitRow(&r);
+        break :blk r.id;
+    };
+
+    // alice has 1 post, bob has 2 posts
+    for ([_]struct { aid: i64, title: []const u8 }{
+        .{ .aid = a1_id, .title = "p1" },
+        .{ .aid = a2_id, .title = "p2" },
+        .{ .aid = a2_id, .title = "p3" },
+    }) |p| {
+        var b = try root.w2b_mod_post.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("title", p.title);
+        _ = try b.setFieldValue("role", "post_role");
+        _ = try b.setFieldValue("author_id", p.aid);
+        var r = try b.Save();
+        root.w2b_mod_post.deinitRow(&r);
+    }
+
+    const aliasJoin = struct {
+        fn modify(_: ?*anyopaque, s: *sql.Selector) anyerror!void {
+            s.table.?.alias = "u";
+            _ = try s.join(.{
+                .kind = .inner,
+                .table = .{ .name = "w2b_mod_post", .alias = "p" },
+                .on_columns = .{
+                    .left = "id",
+                    .left_qualifier = "u",
+                    .right = "author_id",
+                    .right_qualifier = "p",
+                },
+            });
+        }
+    }.modify;
+
+    // 2a. Alias + JOIN + Distinct + OrderByEdgeCount DESC + OrderBy("id") ASC runs cleanly on SQLite.
+    {
+        var q = root.w2b_mod_author.Query();
+        defer q.deinit();
+        _ = q.Distinct();
+        _ = try q.OrderByEdgeCount("posts", true);
+        _ = try q.OrderBy(&.{sql.OrderAsc("id")});
+        _ = q.Modify(null, aliasJoin);
+
+        var built = try q.buildQuery(g.types[0].fields.len);
+        defer built.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "\"u\".\"id\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "\"w2b_mod_author\".\"id\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "= \"u\".\"id\") DESC, \"u\".\"id\"") != null);
+
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("bob", rows.items[0].name);
+        try std.testing.expectEqualStrings("alice", rows.items[1].name);
+    }
+
+    // 2b. Alias + JOIN + GroupBy("role") qualifies GROUP BY with `"u"."role"` (both tables own `role`).
+    {
+        var q = root.w2b_mod_author.Query();
+        defer q.deinit();
+        _ = try q.GroupBy(&.{"role"});
+        _ = q.Modify(null, aliasJoin);
+
+        var built = try q.buildQueryImpl(1, null, true);
+        defer built.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "GROUP BY \"u\".\"role\"") != null);
+        try std.testing.expect(try q.Exist());
+    }
+}
+
+test "Wave2b #3: QueryIterator owns join_edges and outlives QueryBuilder.deinit" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const index = @import("../core/index.zig");
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const S = struct {
+        const Post = struct {
+            pub const schema_name = "W2bIterPost";
+            pub const fields: []const field.Field = &.{field.String("title")};
+            pub const edges: []const edge.Edge = &.{edge.To("comments", Comment)};
+            pub const indexes: []const index.Index = &.{};
+        };
+        const Comment = struct {
+            pub const schema_name = "W2bIterComment";
+            pub const fields: []const field.Field = &.{field.String("body")};
+            pub const edges: []const edge.Edge = &.{edge.From("post", Post).Ref("comments").Unique()};
+            pub const indexes: []const index.Index = &.{};
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.Post, S.Comment });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const post_id = blk: {
+        var b = try root.w2b_iter_post.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("title", "owned-iter-post");
+        var r = try b.Save();
+        defer root.w2b_iter_post.deinitRow(&r);
+        break :blk r.id;
+    };
+    for ([_][]const u8{ "c1", "c2" }) |body| {
+        var b = try root.w2b_iter_comment.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("body", body);
+        _ = try b.setFieldValue("post_id", post_id);
+        var r = try b.Save();
+        root.w2b_iter_comment.deinitRow(&r);
+    }
+
+    const CommentClient = @TypeOf(root.w2b_iter_comment);
+    const CommentQuery = @TypeOf(root.w2b_iter_comment.Query());
+    const Helper = struct {
+        fn open(client: CommentClient) !CommentQuery.QueryIterator {
+            var q = client.Query();
+            defer q.deinit();
+            const w = [_]sql.Predicate{sql.EQ("title", .{ .string = "owned-iter-post" })};
+            _ = try q.joinEdge("post", .inner, .{ .where = &w });
+            _ = try q.OrderBy(&.{sql.OrderAsc("id")});
+            return try q.Iterate();
+        }
+    };
+
+    // `q` has already been deinited inside `Helper.open` before we iterate.
+    var it = try Helper.open(root.w2b_iter_comment);
+    defer it.deinit();
+
+    var count: usize = 0;
+    while (try it.next()) |c| {
+        const posts = c.edges.post orelse return error.MissingPost;
+        try std.testing.expectEqual(@as(usize, 1), posts.len);
+        try std.testing.expectEqualStrings("owned-iter-post", posts[0].title);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "Wave2b #4: AggregateBy preserves float and bool group keys via readTypedAggValue" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const Sku = Schema("W2bAggBySku", .{
+        .fields = &.{
+            field.Float("price"),
+            field.Bool("active"),
+        },
+    });
+    const g = comptime buildGraph(&.{Sku});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    for ([_]struct { price: f64, active: bool }{
+        .{ .price = 1.5, .active = true },
+        .{ .price = 1.5, .active = true },
+        .{ .price = 1.9, .active = false },
+    }) |item| {
+        var b = try root.w2b_agg_by_sku.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("price", item.price);
+        _ = try b.setFieldValue("active", item.active);
+        var r = try b.Save();
+        root.w2b_agg_by_sku.deinitRow(&r);
+    }
+
+    // Float group keys must come back as `.float` (1.5, 1.9), not truncated `.int`.
+    {
+        var q = root.w2b_agg_by_sku.Query();
+        defer q.deinit();
+        var metrics = try q.AggregateBy("COUNT(*)", "price");
+        defer @TypeOf(q).freeGroupMetrics(&metrics);
+
+        try std.testing.expectEqual(@as(usize, 2), metrics.items.len);
+        var saw_1_5 = false;
+        var saw_1_9 = false;
+        for (metrics.items) |m| {
+            try std.testing.expect(m.key == .float);
+            if (@abs(m.key.float - 1.5) < 1e-9) {
+                try std.testing.expectEqual(@as(i64, 2), m.value.int);
+                saw_1_5 = true;
+            } else if (@abs(m.key.float - 1.9) < 1e-9) {
+                try std.testing.expectEqual(@as(i64, 1), m.value.int);
+                saw_1_9 = true;
+            }
+        }
+        try std.testing.expect(saw_1_5 and saw_1_9);
+    }
+
+    // Bool group keys must come back as `.bool`, not `.int`.
+    {
+        var q = root.w2b_agg_by_sku.Query();
+        defer q.deinit();
+        var metrics = try q.AggregateBy("COUNT(*)", "active");
+        defer @TypeOf(q).freeGroupMetrics(&metrics);
+
+        try std.testing.expectEqual(@as(usize, 2), metrics.items.len);
+        var saw_true = false;
+        var saw_false = false;
+        for (metrics.items) |m| {
+            try std.testing.expect(m.key == .bool);
+            if (m.key.bool) {
+                try std.testing.expectEqual(@as(i64, 2), m.value.int);
+                saw_true = true;
+            } else {
+                try std.testing.expectEqual(@as(i64, 1), m.value.int);
+                saw_false = true;
+            }
+        }
+        try std.testing.expect(saw_true and saw_false);
+    }
+}
+
+test "Wave2b #5: Limit(0) is respected by First() and Exist()" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const Item = Schema("W2bLimitZeroItem", .{
+        .fields = &.{field.String("name")},
+    });
+    const g = comptime buildGraph(&.{Item});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    {
+        var b = try root.w2b_limit_zero_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "present");
+        var r = try b.Save();
+        root.w2b_limit_zero_item.deinitRow(&r);
+    }
+
+    var q = root.w2b_limit_zero_item.Query();
+    defer q.deinit();
+    _ = q.Limit(0);
+    try std.testing.expect((try q.First()) == null);
+    try std.testing.expect(!(try q.Exist()));
+    try std.testing.expectEqual(@as(?usize, 0), q.limit_val);
+}
+
+test "Wave2b #6: CursorKeyset supports UUID/String primary keys without dropping ties" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const Event = Schema("W2bUuidCursorEvent", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.Int("score"),
+        },
+    });
+    const g = comptime buildGraph(&.{Event});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const seed = [_]struct { id: []const u8, score: i64 }{
+        .{ .id = "00000000-0000-0000-0000-000000000001", .score = 10 },
+        .{ .id = "00000000-0000-0000-0000-000000000002", .score = 10 },
+        .{ .id = "00000000-0000-0000-0000-000000000003", .score = 10 },
+        .{ .id = "00000000-0000-0000-0000-000000000004", .score = 20 },
+        .{ .id = "00000000-0000-0000-0000-000000000005", .score = 20 },
+    };
+    for (seed) |ev| {
+        var b = try root.w2b_uuid_cursor_event.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("id", ev.id);
+        _ = try b.setFieldValue("score", ev.score);
+        var r = try b.Save();
+        root.w2b_uuid_cursor_event.deinitRow(&r);
+    }
+
+    var seen = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen.deinit();
+    }
+
+    var cursor_score: i64 = 0;
+    var cursor_id: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(cursor_id);
+    var total: usize = 0;
+
+    while (true) {
+        var q = root.w2b_uuid_cursor_event.Query();
+        defer q.deinit();
+        _ = q.CursorKeyset("score", .{ .int = cursor_score }, cursor_id, false).Limit(2);
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        if (rows.items.len == 0) break;
+        for (rows.items) |e| {
+            try std.testing.expect(!seen.contains(e.id));
+            const k = try allocator.dupe(u8, e.id);
+            {
+                errdefer allocator.free(k);
+                try seen.put(k, {});
+            }
+            cursor_score = e.score;
+            allocator.free(cursor_id);
+            cursor_id = try allocator.dupe(u8, e.id);
+            total += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, seed.len), total);
+}
+
+test "Wave2b #7a: soft_delete honors StorageKey across all query and edge paths" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const index = @import("../core/index.zig");
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const S = struct {
+        const Parent = struct {
+            pub const schema_name = "W2bSdParent";
+            pub const fields: []const field.Field = &.{
+                field.String("name"),
+                field.Int("bucket"),
+                field.Int("amount"),
+                field.Time("deleted_at").Optional().Nillable().StorageKey("del_time"),
+            };
+            pub const edges: []const edge.Edge = &.{
+                edge.To("children", Child),
+            };
+            pub const indexes: []const index.Index = &.{};
+            pub const soft_delete: bool = true;
+        };
+        const Child = struct {
+            pub const schema_name = "W2bSdChild";
+            pub const fields: []const field.Field = &.{
+                field.String("label"),
+                field.Time("deleted_at").Optional().Nillable().StorageKey("child_del_at"),
+            };
+            pub const edges: []const edge.Edge = &.{
+                edge.From("parent", Parent).Ref("children").Unique(),
+            };
+            pub const indexes: []const index.Index = &.{};
+            pub const soft_delete: bool = true;
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.Parent, S.Child });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const p1 = blk: {
+        var b = try root.w2b_sd_parent.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "live");
+        _ = try b.setFieldValue("bucket", @as(i64, 1));
+        _ = try b.setFieldValue("amount", @as(i64, 10));
+        var r = try b.Save();
+        defer root.w2b_sd_parent.deinitRow(&r);
+        break :blk r.id;
+    };
+    const p2 = blk: {
+        var b = try root.w2b_sd_parent.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("name", "trashed");
+        _ = try b.setFieldValue("bucket", @as(i64, 1));
+        _ = try b.setFieldValue("amount", @as(i64, 90));
+        var r = try b.Save();
+        defer root.w2b_sd_parent.deinitRow(&r);
+        break :blk r.id;
+    };
+    _ = try drv.asDriver().exec("UPDATE \"w2b_sd_parent\" SET \"del_time\" = 1234 WHERE \"id\" = ?", &.{.{ .int = p2 }});
+
+    const c_live = blk: {
+        var b = try root.w2b_sd_child.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("label", "keep");
+        _ = try b.setFieldValue("parent_id", p1);
+        var r = try b.Save();
+        defer root.w2b_sd_child.deinitRow(&r);
+        break :blk r.id;
+    };
+    _ = c_live;
+    const c_del = blk: {
+        var b = try root.w2b_sd_child.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("label", "gone");
+        _ = try b.setFieldValue("parent_id", p1);
+        var r = try b.Save();
+        defer root.w2b_sd_child.deinitRow(&r);
+        break :blk r.id;
+    };
+    _ = try drv.asDriver().exec("UPDATE \"w2b_sd_child\" SET \"child_del_at\" = 5678 WHERE \"id\" = ?", &.{.{ .int = c_del }});
+
+    // All + WithEdge + OrderByEdgeCount
+    {
+        var q = root.w2b_sd_parent.Query();
+        defer q.deinit();
+        _ = try q.WithEdge("children");
+        _ = try q.OrderByEdgeCount("children", true);
+        var built = try q.buildQuery(g.types[0].fields.len);
+        defer built.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "del_time") != null);
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "child_del_at") != null);
+        try std.testing.expect(std.mem.indexOf(u8, built.sql, "deleted_at") == null);
+
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("live", rows.items[0].name);
+        const kids = rows.items[0].edges.children orelse return error.MissingChildren;
+        try std.testing.expectEqual(@as(usize, 1), kids.len);
+        try std.testing.expectEqualStrings("keep", kids[0].label);
+    }
+
+    // Count, CountBy, AggregateBy, Sum
+    {
+        var q = root.w2b_sd_parent.Query();
+        defer q.deinit();
+        try std.testing.expectEqual(@as(i64, 1), try q.Count());
+        try std.testing.expectEqual(@as(f64, 10.0), try q.Sum("amount"));
+
+        var counts = try q.CountBy("bucket");
+        defer counts.deinit();
+        try std.testing.expectEqual(@as(usize, 1), counts.items.len);
+        try std.testing.expectEqual(@as(i64, 1), counts.items[0].count);
+
+        var metrics = try q.AggregateBy("SUM(\"amount\")", "bucket");
+        defer @TypeOf(q).freeGroupMetrics(&metrics);
+        try std.testing.expectEqual(@as(usize, 1), metrics.items.len);
+        try std.testing.expectEqual(@as(i64, 10), metrics.items[0].value.int);
+    }
+
+    // joinEdge on Child -> Parent filters on Parent's `del_time` and Child's `child_del_at`
+    {
+        var q = root.w2b_sd_child.Query();
+        defer q.deinit();
+        _ = try q.joinEdge("parent", .inner, .{});
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        try std.testing.expectEqualStrings("keep", rows.items[0].label);
+    }
+
+    // WithTrashed returns both parents
+    {
+        var q = root.w2b_sd_parent.Query();
+        defer q.deinit();
+        _ = q.WithTrashed();
+        try std.testing.expectEqual(@as(i64, 2), try q.Count());
+    }
+}
+
+test "Wave2b #7b: AllIn WithEdge keeps loadEdgePath scratch off the row arena" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const index = @import("../core/index.zig");
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+    const S = struct {
+        const Owner = struct {
+            pub const schema_name = "W2bArenaOwner";
+            pub const fields: []const field.Field = &.{
+                field.UUID("id"),
+                field.String("name"),
+            };
+            pub const edges: []const edge.Edge = &.{edge.To("posts", Post).Field("owner_id")};
+            pub const indexes: []const index.Index = &.{};
+        };
+        const Post = struct {
+            pub const schema_name = "W2bArenaPost";
+            pub const fields: []const field.Field = &.{
+                field.String("owner_id"),
+                field.String("title"),
+            };
+            pub const edges: []const edge.Edge = &.{edge.To("comments", Comment)};
+            pub const indexes: []const index.Index = &.{};
+        };
+        const Comment = struct {
+            pub const schema_name = "W2bArenaComment";
+            pub const fields: []const field.Field = &.{field.String("body")};
+            pub const edges: []const edge.Edge = &.{edge.From("post", Post).Ref("comments").Unique()};
+            pub const indexes: []const index.Index = &.{};
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.Owner, S.Post, S.Comment });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+    var root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const owner_id = "11111111-1111-1111-1111-111111111111";
+    {
+        var b = try root.w2b_arena_owner.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("id", owner_id);
+        _ = try b.setFieldValue("name", "alice");
+        var r = try b.Save();
+        root.w2b_arena_owner.deinitRow(&r);
+    }
+    const post_id = blk: {
+        var b = try root.w2b_arena_post.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("owner_id", owner_id);
+        _ = try b.setFieldValue("title", "hello");
+        var r = try b.Save();
+        defer root.w2b_arena_post.deinitRow(&r);
+        break :blk r.id;
+    };
+    {
+        var b = try root.w2b_arena_comment.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("body", "nice");
+        _ = try b.setFieldValue("post_id", post_id);
+        var r = try b.Save();
+        root.w2b_arena_comment.deinitRow(&r);
+    }
+
+    // Track `scratch_alloc` separately from `arena`: `loadEdgePath` must route
+    // its temporary allocations through `self.allocator` (and free every byte
+    // before returning), leaving only retained rows/slices in `arena`.
+    const TrackingAllocator = struct {
+        backing: std.mem.Allocator,
+        alloc_count: usize = 0,
+        live_bytes: usize = 0,
+
+        fn asAllocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.alloc_count += 1;
+            self.live_bytes += len;
+            return res;
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live_bytes = self.live_bytes - memory.len + new_len;
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live_bytes = self.live_bytes - memory.len + new_len;
+            return res;
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live_bytes -= memory.len;
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var scratch_tracker = TrackingAllocator{ .backing = allocator };
+    var scratch_root = client_mod.makeClient(g.types, scratch_tracker.asAllocator(), drv.asDriver());
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const rows = blk: {
+        var q = scratch_root.w2b_arena_owner.Query();
+        defer q.deinit();
+        _ = try q.WithEdge("posts.comments");
+        break :blk try q.AllIn(&arena);
+    };
+
+    // Every scratch allocation used by `loadEdgePath` (ptrs, sql.Builder,
+    // HashMap, temp textual UUID keys, temp lists, recursion list) went through
+    // `scratch_tracker` and was freed before `q.deinit()` returned.
+    try std.testing.expect(scratch_tracker.alloc_count > 0);
+    try std.testing.expectEqual(@as(usize, 0), scratch_tracker.live_bytes);
+
+    // Retained rows and two-level edges remain intact in `arena` until `arena.deinit()`.
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("alice", rows[0].name);
+    const posts = rows[0].edges.posts orelse return error.MissingPosts;
+    try std.testing.expectEqual(@as(usize, 1), posts.len);
+    try std.testing.expectEqualStrings("hello", posts[0].title);
+    const comments = posts[0].edges.comments orelse return error.MissingComments;
+    try std.testing.expectEqual(@as(usize, 1), comments.len);
+    try std.testing.expectEqualStrings("nice", comments[0].body);
 }

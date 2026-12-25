@@ -34,6 +34,11 @@ pub fn pkColumn(comptime info: TypeInfo) []const u8 {
     return columnName(info, info.pk_field);
 }
 
+/// SQL column backing soft-delete (`deleted_at`, honoring `StorageKey`).
+pub fn softDeleteColumn(comptime info: TypeInfo) []const u8 {
+    return columnName(info, "deleted_at");
+}
+
 /// Resolve an edge's target inside this graph, or fail with a message that
 /// names the edge, the source type and the target type.
 ///
@@ -81,13 +86,24 @@ pub fn fromSchemaDialect(comptime S: type, comptime dialect: Dialect) TypeInfo {
         const table_name = if (@hasDecl(S, "table_name")) (if (S.table_name) |t| t else toSnakeCase(name)) else toSnakeCase(name);
 
         // Primary-key field: explicit override wins, else `id`.
-        const pk_field = if (@hasDecl(S, "pk")) (if (S.pk) |p| p else "id") else "id";
+        // A view schema may declare `.pk = ""` to opt out of auto-injecting a
+        // synthetic `id` column (e.g. aggregate / summary views without an `id`).
+        const explicit_pk: ?[]const u8 = if (@hasDecl(S, "pk")) S.pk else null;
+        const keyless_view = schema_is_view and explicit_pk != null and explicit_pk.?.len == 0;
+        const pk_field = if (keyless_view)
+            (if (schema_fields.len > 0) schema_fields[0].name else "")
+        else if (explicit_pk) |p|
+            p
+        else
+            "id";
         const has_id = hasFieldNamed(schema_fields, "id");
 
         // Auto-inject ID only when the PK is the default `id` and no `id`
         // field is declared. Custom-PK schemas must declare the PK field.
         const has_pk = hasFieldNamed(schema_fields, pk_field);
-        const id_field = if (!has_id and std.mem.eql(u8, pk_field, "id"))
+        const id_field = if (keyless_view)
+            &[_]field_mod.Field{}
+        else if (!has_id and std.mem.eql(u8, pk_field, "id"))
             &[_]field_mod.Field{field_mod.Int("id")}
         else if (!has_pk)
             @compileError("schema '" ++ name ++ "' declares pk='" ++ pk_field ++ "' but no such field exists")
@@ -95,9 +111,10 @@ pub fn fromSchemaDialect(comptime S: type, comptime dialect: Dialect) TypeInfo {
             &[_]field_mod.Field{};
         const all_schema_fields = id_field ++ schema_fields;
 
+        const id_match_name = if (keyless_view) "" else pk_field;
         var fields: []const FieldInfo = &.{};
         for (all_schema_fields) |f| {
-            fields = fields ++ &[_]FieldInfo{toFieldInfoDialect(f, dialect, pk_field)};
+            fields = fields ++ &[_]FieldInfo{toFieldInfoDialect(f, dialect, id_match_name)};
         }
 
         var edges: []const EdgeInfo = &.{};
@@ -208,6 +225,10 @@ fn toEdgeInfo(comptime e: edge_mod.Edge, comptime source_name: []const u8) EdgeI
             } else {
                 relation = edge_mod.resolveRelation(e, null);
             }
+        } else if (e.through != null) {
+            // Explicit `.Through(EdgeSchema)` on a `To` edge is always an M2M
+            // join through the edge schema, even when declared one-sided.
+            relation = .m2m;
         } else {
             // To edge: look for a From edge in the target that references us.
             const target_edges = e.target.edges;
@@ -385,6 +406,29 @@ pub fn resolveGraphEdges(comptime infos: []const TypeInfo) []const TypeInfo {
                     if (!std.mem.eql(u8, target_info.name, e.target_name)) continue;
 
                     if (e.kind == .to) {
+                        if (e.through != null) {
+                            // Explicit `.Through(EdgeSchema)` on a `To` edge is
+                            // always M2M, even when declared one-sided.
+                            re.relation = .m2m;
+                            // Still link `inverse_name` when the target declares
+                            // a matching `To` edge through the same schema.
+                            for (target_info.edges) |target_edge| {
+                                if (target_edge.kind == .to and
+                                    std.mem.eql(u8, target_edge.target_name, info.name) and
+                                    !(std.mem.eql(u8, target_info.name, info.name) and std.mem.eql(u8, target_edge.name, e.name)))
+                                {
+                                    if (target_edge.through_name) |t_tn| {
+                                        if (e.through_name) |e_tn| {
+                                            if (std.mem.eql(u8, t_tn, e_tn)) {
+                                                re.inverse_name = target_edge.name;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         // Look for inverse From edge in target pointing back to us
                         var found_from_inverse = false;
                         for (target_info.edges) |target_edge| {
@@ -400,18 +444,21 @@ pub fn resolveGraphEdges(comptime infos: []const TypeInfo) []const TypeInfo {
                                 }
                             }
                         }
-                        // Detect M2M: only when this To edge is non-unique and
-                        // has no explicit From inverse, and the target has a
-                        // distinct non-unique To edge pointing back to us that
-                        // itself has no explicit From inverse on us. Without
-                        // these guards, a self-referencing O2M edge matches
-                        // itself into a broken duplicate-column M2M, and a
-                        // `.Unique()` O2O edge gets overwritten into `.m2m`.
-                        if (!found_from_inverse and !e.unique) {
+                        // Detect implicit M2M: only when this To edge is
+                        // non-unique, has no explicit From inverse, has no
+                        // explicit FK `.Field(...)`, is NOT self-referencing
+                        // (two self-ref To edges without `.Through` are distinct
+                        // O2M hierarchies, never an implicit M2M), and the
+                        // target has a non-unique To edge pointing back to us
+                        // without `.Through`, without `.Field(...)`, and without
+                        // a From inverse on us.
+                        if (!found_from_inverse and !e.unique and e.field_name == null and
+                            !std.mem.eql(u8, target_info.name, info.name))
+                        {
                             for (target_info.edges) |target_edge| {
                                 if (target_edge.kind == .to and !target_edge.unique and
-                                    std.mem.eql(u8, target_edge.target_name, info.name) and
-                                    !(std.mem.eql(u8, target_info.name, info.name) and std.mem.eql(u8, target_edge.name, e.name)))
+                                    target_edge.through == null and target_edge.field_name == null and
+                                    std.mem.eql(u8, target_edge.target_name, info.name))
                                 {
                                     var target_has_from_inverse = false;
                                     for (info.edges) |my_edge| {
@@ -546,6 +593,9 @@ fn addEdgeFields(comptime all_infos: []const TypeInfo, comptime info: TypeInfo, 
         // 300 hub-and-spoke stress test below failed at 1M), so this subtree
         // carries its own larger quota instead of relying on the caller's.
         @setEvalBranchQuota(budget.flat);
+        // Views are read-only projections, not physical tables: never inject
+        // synthesized foreign-key fields onto a view entity.
+        if (info.is_view) return info;
         var fields: []const FieldInfo = info.fields;
 
         // Own From edges generate FK columns in this table.
@@ -591,6 +641,8 @@ fn addEdgeFields(comptime all_infos: []const TypeInfo, comptime info: TypeInfo, 
         // precomputed table of such edges (see buildIncomingTable).
         for (incoming) |inc| {
             const other_info = inc.source;
+            // A view cannot own a referenced table for a synthesized FK column.
+            if (other_info.is_view) continue;
             const e = inc.edge;
             var has_from_inverse = false;
             for (info.edges) |my_edge| {
@@ -616,6 +668,10 @@ fn addEdgeFields(comptime all_infos: []const TypeInfo, comptime info: TypeInfo, 
                 }
                 if (!exists) {
                     const ref_pk = pkFieldOf(other_info);
+                    // Self-referencing O2M/O2O without an explicit From edge must
+                    // synthesize an optional/nullable FK so root rows can be
+                    // inserted and ClearEdge/SetEdgeIDs work without NOT NULL errors.
+                    const is_self_ref = std.mem.eql(u8, other_info.name, info.name);
                     fields = fields ++ &[_]FieldInfo{FieldInfo{
                         .name = fk_col_name,
                         .column_name = fk_col_name,
@@ -624,7 +680,7 @@ fn addEdgeFields(comptime all_infos: []const TypeInfo, comptime info: TypeInfo, 
                         .sql_type = if (ref_pk) |pk| pk.sql_type else "INTEGER",
                         .max_length = if (ref_pk) |pk| pk.max_length else null,
                         .sql_type_override = if (ref_pk) |pk| pk.sql_type_override else null,
-                        .optional = false,
+                        .optional = is_self_ref,
                         .nillable = false,
                         .unique = e.relation == .o2o,
                         .immutable = e.immutable,
@@ -716,6 +772,132 @@ fn fieldColumns(comptime info: TypeInfo) []const []const u8 {
     }
 }
 
+/// Resolve `(source_col, target_col)` on a `.Through(EdgeSchema)` junction table.
+///
+/// Looks up `through_info` in `all_infos` matching `edge.through_name.?` (by
+/// `name` or `table_name`), falling back to `fromSchema(edge.through.?)` when
+/// `all_infos` does not include it (for example inside `buildEdgeStep`).
+/// Inspects `through_info`'s `From` edges — honoring both `.Field(...)` and
+/// `.StorageKey(...)` — and falls back to `<table>_id`. Fails at comptime if
+/// both ends resolve to the same column name.
+pub fn resolveThroughColumns(
+    comptime edge: EdgeInfo,
+    comptime source_info: TypeInfo,
+    comptime target_info: TypeInfo,
+    comptime all_infos: []const TypeInfo,
+) struct { source_col: []const u8, target_col: []const u8 } {
+    comptime {
+        @setEvalBranchQuota(budget.graph(all_infos.len));
+        const through_info: ?TypeInfo = blk: {
+            if (edge.through_name) |tn| {
+                for (all_infos) |ti| {
+                    if (std.mem.eql(u8, ti.name, tn) or std.mem.eql(u8, ti.table_name, tn)) {
+                        break :blk ti;
+                    }
+                }
+            }
+            if (edge.through) |T| {
+                break :blk fromSchema(T);
+            }
+            break :blk null;
+        };
+
+        var source_col: ?[]const u8 = null;
+        var target_col: ?[]const u8 = null;
+
+        if (through_info) |ti| {
+            const is_self = std.mem.eql(u8, source_info.name, target_info.name);
+            if (!is_self) {
+                for (ti.edges) |fe| {
+                    if (fe.kind != .from) continue;
+                    if (source_col == null and std.mem.eql(u8, fe.target_name, source_info.name)) {
+                        source_col = getEdgeFKColumn(fe, ti, source_info);
+                    } else if (target_col == null and std.mem.eql(u8, fe.target_name, target_info.name)) {
+                        target_col = getEdgeFKColumn(fe, ti, target_info);
+                    }
+                }
+            } else {
+                var self_count: usize = 0;
+                for (ti.edges) |fe| {
+                    if (fe.kind == .from and std.mem.eql(u8, fe.target_name, source_info.name)) {
+                        self_count += 1;
+                    }
+                }
+                var self_edges: [self_count]EdgeInfo = undefined;
+                var idx: usize = 0;
+                for (ti.edges) |fe| {
+                    if (fe.kind == .from and std.mem.eql(u8, fe.target_name, source_info.name)) {
+                        self_edges[idx] = fe;
+                        idx += 1;
+                    }
+                }
+
+                if (self_count >= 2) {
+                    var matched_idx: ?usize = null;
+                    for (self_edges, 0..) |fe, i| {
+                        const ref_matches_edge_ref = edge.ref != null and fe.ref != null and std.mem.eql(u8, fe.ref.?, edge.ref.?);
+                        const name_matches_edge_ref = edge.ref != null and std.mem.eql(u8, fe.name, edge.ref.?);
+                        const ref_matches_edge_name = fe.ref != null and std.mem.eql(u8, fe.ref.?, edge.name);
+                        const name_matches_edge_name = std.mem.eql(u8, fe.name, edge.name);
+                        if (ref_matches_edge_ref or name_matches_edge_ref or ref_matches_edge_name or name_matches_edge_name) {
+                            matched_idx = i;
+                            break;
+                        }
+                    }
+
+                    if (matched_idx) |mi| {
+                        target_col = getEdgeFKColumn(self_edges[mi], ti, target_info);
+                        for (self_edges, 0..) |fe, i| {
+                            if (i == mi) continue;
+                            const candidate = getEdgeFKColumn(fe, ti, source_info);
+                            if (!std.mem.eql(u8, candidate, target_col.?)) {
+                                source_col = candidate;
+                                break;
+                            }
+                        }
+                        if (source_col == null) {
+                            const other_i: usize = if (mi == 0) 1 else 0;
+                            source_col = getEdgeFKColumn(self_edges[other_i], ti, source_info);
+                        }
+                    } else {
+                        source_col = getEdgeFKColumn(self_edges[0], ti, source_info);
+                        for (self_edges[1..]) |fe| {
+                            const candidate = getEdgeFKColumn(fe, ti, target_info);
+                            if (!std.mem.eql(u8, candidate, source_col.?)) {
+                                target_col = candidate;
+                                break;
+                            }
+                        }
+                        if (target_col == null) {
+                            target_col = getEdgeFKColumn(self_edges[1], ti, target_info);
+                        }
+                    }
+                } else if (self_count == 1) {
+                    source_col = getEdgeFKColumn(self_edges[0], ti, source_info);
+                }
+            }
+        }
+
+        const resolved_source = source_col orelse if (through_info) |ti|
+            columnName(ti, source_info.table_name ++ "_id")
+        else
+            source_info.table_name ++ "_id";
+        const resolved_target = target_col orelse if (through_info) |ti|
+            columnName(ti, target_info.table_name ++ "_id")
+        else
+            target_info.table_name ++ "_id";
+
+        if (std.mem.eql(u8, resolved_source, resolved_target)) {
+            @compileError("Through edge '" ++ edge.name ++ "' resolved identical source and target columns '" ++ resolved_source ++ "'; declare distinct From edges/fields on the Through schema");
+        }
+
+        return .{
+            .source_col = resolved_source,
+            .target_col = resolved_target,
+        };
+    }
+}
+
 pub fn buildEdgeStep(comptime edge: EdgeInfo, comptime source_info: TypeInfo, comptime target_info: TypeInfo) graph_step.Step {
     comptime {
         // Called both from quota-raised contexts (buildGraph, makePredicates)
@@ -727,8 +909,12 @@ pub fn buildEdgeStep(comptime edge: EdgeInfo, comptime source_info: TypeInfo, co
 
         if (edge.relation == .m2m) {
             const junction = getJunctionTable(edge, source_table, target_table);
-            const source_col = source_table ++ "_id";
-            const target_col = target_table ++ "_id";
+            const cols = if (edge.through != null)
+                resolveThroughColumns(edge, source_info, target_info, &.{})
+            else
+                .{ .source_col = source_table ++ "_id", .target_col = target_table ++ "_id" };
+            const source_col = cols.source_col;
+            const target_col = cols.target_col;
             return graph_step.Step{
                 .from_table = source_table,
                 .from_column = pkColumn(source_info),
@@ -743,6 +929,7 @@ pub fn buildEdgeStep(comptime edge: EdgeInfo, comptime source_info: TypeInfo, co
                 .desc = edge.desc,
                 .limit = edge.limit,
                 .filter = edge.filter,
+                .soft_delete_column = softDeleteColumn(target_info),
             };
         } else {
             const fk_col = getEdgeFKColumn(edge, source_info, target_info);
@@ -761,6 +948,7 @@ pub fn buildEdgeStep(comptime edge: EdgeInfo, comptime source_info: TypeInfo, co
                 .desc = edge.desc,
                 .limit = edge.limit,
                 .filter = edge.filter,
+                .soft_delete_column = softDeleteColumn(target_info),
             };
         }
     }
@@ -1515,4 +1703,271 @@ test "Track1 graph: one-sided To.Through does not inject FK, UUID PK FK inherits
         }
     }
     try std.testing.expect(found_author_fk);
+}
+
+test "Wave2a BUG-1: one-sided To.Through resolves as m2m in fromSchema and buildGraph" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+
+    const Tag = schema("W2aTag", .{ .fields = &.{field.String("label")} });
+    const ArticleTag = schema("W2aArticleTag", .{
+        .fields = &.{ field.Int("article_id"), field.Int("tag_id") },
+    });
+    const Article = schema("W2aArticle", .{
+        .fields = &.{field.String("title")},
+        .edges = &.{edge.To("tags", Tag).Through(ArticleTag)},
+    });
+
+    const lone_article = comptime fromSchema(Article);
+    try std.testing.expectEqual(edge_mod.Relation.m2m, lone_article.edges[0].relation);
+
+    const g = comptime buildGraph(&.{ Article, Tag, ArticleTag });
+    try std.testing.expectEqual(edge_mod.Relation.m2m, g.types[0].edges[0].relation);
+    try std.testing.expectEqual(@as(?[]const u8, null), g.types[0].edges[0].inverse_name);
+}
+
+test "Wave2a BUG-2: resolveThroughColumns honors custom From.Field, StorageKey, and self-ref M2M Through" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+
+    // 1. Non-self-ref Through with custom FK field names and StorageKey.
+    const Member = schema("W2aMember", .{ .fields = &.{field.String("name")} });
+    const Group = schema("W2aGroup", .{ .fields = &.{field.String("title")} });
+    const Membership = schema("W2aMembership", .{
+        .fields = &.{
+            field.Int("account_fk").StorageKey("acct_col"),
+            field.Int("team_fk").StorageKey("team_col"),
+        },
+        .edges = &.{
+            edge.From("account", Member).Field("account_fk").Required(),
+            edge.From("team", Group).Field("team_fk").Required(),
+        },
+    });
+    const MemberWithEdge = struct {
+        pub const schema_name = Member.schema_name;
+        pub const fields = Member.fields;
+        pub const edges = &.{edge.To("groups", Group).Through(Membership)};
+        pub const indexes = Member.indexes;
+    };
+
+    const g1 = comptime buildGraph(&.{ MemberWithEdge, Group, Membership });
+    const cols1 = comptime resolveThroughColumns(g1.types[0].edges[0], g1.types[0], g1.types[1], g1.types);
+    try std.testing.expectEqualStrings("acct_col", cols1.source_col);
+    try std.testing.expectEqualStrings("team_col", cols1.target_col);
+
+    const step1 = comptime buildEdgeStep(g1.types[0].edges[0], g1.types[0], g1.types[1]);
+    try std.testing.expectEqualStrings("team_col", step1.targetPK());
+    try std.testing.expectEqualStrings("acct_col", step1.sourcePK());
+
+    // 2. Self-ref M2M Through with distinct From edges (matched by Ref and by order).
+    const S = struct {
+        const PersonBase = struct {
+            pub const schema_name = "W2aPerson";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("name")};
+            pub const edges: []const edge_mod.Edge = &.{};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Follow = struct {
+            pub const schema_name = "W2aFollow";
+            pub const fields: []const field_mod.Field = &.{
+                field_mod.Int("follower_fk").StorageKey("follower_col"),
+                field_mod.Int("followee_fk").StorageKey("followee_col"),
+            };
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.From("follower", PersonBase).Field("follower_fk").Required(),
+                edge_mod.From("followee", PersonBase).Field("followee_fk").Ref("following").Required(),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Person = struct {
+            pub const schema_name = "W2aPerson";
+            pub const fields = PersonBase.fields;
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("following", @This()).Through(Follow),
+                edge_mod.To("followers", @This()).Through(Follow),
+                edge_mod.To("follower", @This()).Through(Follow),
+            };
+            pub const indexes = PersonBase.indexes;
+        };
+    };
+
+    const g2 = comptime buildGraph(&.{ S.Person, S.Follow });
+    const person_info = g2.types[0];
+    // "following" matches Follow.followee via .Ref("following") -> target=followee_col, source=follower_col.
+    const following_cols = comptime resolveThroughColumns(person_info.edges[0], person_info, person_info, g2.types);
+    try std.testing.expectEqualStrings("follower_col", following_cols.source_col);
+    try std.testing.expectEqualStrings("followee_col", following_cols.target_col);
+    const following_step = comptime buildEdgeStep(person_info.edges[0], person_info, person_info);
+    try std.testing.expectEqualStrings("followee_col", following_step.targetPK());
+    try std.testing.expectEqualStrings("follower_col", following_step.sourcePK());
+
+    // "followers" matches neither edge name/ref -> 1st From is source, 2nd From is target.
+    const followers_cols = comptime resolveThroughColumns(person_info.edges[1], person_info, person_info, g2.types);
+    try std.testing.expectEqualStrings("follower_col", followers_cols.source_col);
+    try std.testing.expectEqualStrings("followee_col", followers_cols.target_col);
+
+    // "follower" matches Follow.follower by name -> target=follower_col, source=followee_col.
+    const by_name_cols = comptime resolveThroughColumns(person_info.edges[2], person_info, person_info, g2.types);
+    try std.testing.expectEqualStrings("followee_col", by_name_cols.source_col);
+    try std.testing.expectEqualStrings("follower_col", by_name_cols.target_col);
+}
+
+test "Wave2a BUG-3 & BUG-4: multiple self-ref To edges stay O2M and synthesize optional FKs" {
+    const S = struct {
+        const TreeNode = struct {
+            pub const schema_name = "W2aTreeNode";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("label")};
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("left_children", @This()).Field("left_parent_id"),
+                edge_mod.To("right_children", @This()).Field("right_parent_id"),
+                edge_mod.To("children", @This()),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Alpha = struct {
+            pub const schema_name = "W2aAlpha";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("name")};
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("betas", Beta).Field("alpha_fk"),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Beta = struct {
+            pub const schema_name = "W2aBeta";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("name")};
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("alphas", Alpha).Field("beta_fk"),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.TreeNode, S.Alpha, S.Beta });
+    const node_info = g.types[0];
+    const alpha_info = g.types[1];
+    const beta_info = g.types[2];
+
+    // All three self-ref To edges remain .o2m, never misclassified as .m2m.
+    try std.testing.expectEqual(edge_mod.Relation.o2m, node_info.edges[0].relation);
+    try std.testing.expectEqual(edge_mod.Relation.o2m, node_info.edges[1].relation);
+    try std.testing.expectEqual(edge_mod.Relation.o2m, node_info.edges[2].relation);
+
+    // Cross-entity To edges with explicit .Field(...) also stay .o2m.
+    try std.testing.expectEqual(edge_mod.Relation.o2m, alpha_info.edges[0].relation);
+    try std.testing.expectEqual(edge_mod.Relation.o2m, beta_info.edges[0].relation);
+
+    // BUG-4: self-ref cross-ref To edges synthesize optional FKs; non-self-ref stays required.
+    var found_self_default = false;
+    var found_self_left = false;
+    inline for (node_info.fields) |f| {
+        if (std.mem.eql(u8, f.name, "w2a_tree_node_id")) {
+            found_self_default = true;
+            try std.testing.expect(f.optional);
+        }
+        if (std.mem.eql(u8, f.name, "left_parent_id")) {
+            found_self_left = true;
+            try std.testing.expect(f.optional);
+        }
+    }
+    try std.testing.expect(found_self_default);
+    try std.testing.expect(found_self_left);
+
+    var found_beta_fk = false;
+    inline for (beta_info.fields) |f| {
+        if (std.mem.eql(u8, f.name, "alpha_fk")) {
+            found_beta_fk = true;
+            try std.testing.expect(!f.optional);
+        }
+    }
+    try std.testing.expect(found_beta_fk);
+}
+
+test "Wave2a BUG-5 & BUG-7: keyless views skip synthetic id and views never get synthetic FK fields" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+
+    const BaseItem = schema("W2aBaseItem", .{
+        .fields = &.{field.String("category")},
+    });
+    const SummaryView = schema("W2aSummaryView", .{
+        .view = true,
+        .pk = "",
+        .view_sql = "SELECT category, COUNT(*) AS total FROM w2a_base_item GROUP BY category",
+        .fields = &.{
+            field.String("category"),
+            field.Int("total"),
+        },
+        .edges = &.{
+            edge.From("item", BaseItem),
+            edge.To("items", BaseItem),
+        },
+    });
+    const ItemWithViewEdge = struct {
+        pub const schema_name = BaseItem.schema_name;
+        pub const fields = BaseItem.fields;
+        pub const edges = &.{edge.To("summaries", SummaryView)};
+        pub const indexes = BaseItem.indexes;
+    };
+
+    const g = comptime buildGraph(&.{ ItemWithViewEdge, SummaryView });
+    const item_info = g.types[0];
+    const view_info = g.types[1];
+
+    // BUG-5: keyless view (.pk = "") does NOT inject synthetic `id`, and no field is marked is_id.
+    try std.testing.expectEqual(@as(usize, 2), view_info.fields.len);
+    try std.testing.expectEqualStrings("category", view_info.fields[0].name);
+    try std.testing.expectEqualStrings("total", view_info.fields[1].name);
+    try std.testing.expect(!view_info.fields[0].is_id);
+    try std.testing.expect(!view_info.fields[1].is_id);
+    try std.testing.expectEqualStrings("category", view_info.pk_field);
+
+    // BUG-7: neither the view nor the physical table gets a synthetic FK from view-involving edges.
+    inline for (view_info.fields) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f.name, "item_id"));
+        try std.testing.expect(!std.mem.eql(u8, f.name, "w2a_base_item_id"));
+    }
+    inline for (item_info.fields) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f.name, "w2a_summary_view_id"));
+    }
+}
+
+test "Wave2a BUG-13: softDeleteColumn honors StorageKey and propagates to Step" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const schema = @import("../core/schema.zig").Schema;
+
+    const SoftTarget = schema("W2aSoftTarget", .{
+        .soft_delete = true,
+        .fields = &.{
+            field.String("title"),
+            field.Time("deleted_at").StorageKey("removed_at").Optional().Nillable(),
+        },
+    });
+    const PlainTarget = schema("W2aPlainTarget", .{
+        .soft_delete = true,
+        .fields = &.{
+            field.String("title"),
+            field.Time("deleted_at").Optional().Nillable(),
+        },
+    });
+    const Owner = schema("W2aSoftOwner", .{
+        .fields = &.{field.String("name")},
+        .edges = &.{
+            edge.To("soft_targets", SoftTarget),
+            edge.To("plain_targets", PlainTarget),
+        },
+    });
+
+    const g = comptime buildGraph(&.{ Owner, SoftTarget, PlainTarget });
+    try std.testing.expectEqualStrings("removed_at", comptime softDeleteColumn(g.types[1]));
+    try std.testing.expectEqualStrings("deleted_at", comptime softDeleteColumn(g.types[2]));
+
+    const step_custom = comptime buildEdgeStep(g.types[0].edges[0], g.types[0], g.types[1]);
+    try std.testing.expectEqualStrings("removed_at", step_custom.soft_delete_column);
+
+    const step_default = comptime buildEdgeStep(g.types[0].edges[1], g.types[0], g.types[2]);
+    try std.testing.expectEqualStrings("deleted_at", step_default.soft_delete_column);
 }

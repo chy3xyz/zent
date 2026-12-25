@@ -15,6 +15,7 @@ const EntityGen = @import("../codegen/entity.zig").Entity;
 const QueryGen = @import("../codegen/query.zig").QueryBuilder;
 const sql = @import("../sql/builder.zig");
 const sql_driver = @import("../sql/driver.zig");
+const walltime = @import("../sql/walltime.zig");
 const Dialect = @import("../base/dialect.zig").Dialect;
 
 pub fn CrudEvent(comptime infos: []const graph_mod.TypeInfo, comptime info: graph_mod.TypeInfo) type {
@@ -33,6 +34,7 @@ pub fn CrudService(
     comptime tenant_col: []const u8,
 ) type {
     const Entity = EntityGen(infos, info);
+    if (@FieldType(Entity, info.pk_field) != i64) @compileError("CrudService requires an i64 primary key");
     const Client = codegen.EntityClient(infos, info);
     const PagedResult = QueryGen(infos, info, Entity).PagedResult;
 
@@ -231,22 +233,23 @@ pub fn CrudService(
         /// field is skipped rather than copied, so a freshly built entity left
         /// at the zero value does not write tenant `0`.
         pub fn insertMany(self: *Self, entities: []const Entity, tenant_id: i64) !std.array_list.Managed(i64) {
-            var include_created_at = true;
-            var include_updated_at = true;
+            var any_created_at = false;
+            var any_updated_at = false;
             inline for (info.fields) |f| {
                 if (comptime (isAutoTimeField(f) and f.optional)) {
                     for (entities) |e| {
-                        if (@field(e, f.name) == null) {
+                        if (@field(e, f.name) != null) {
                             if (comptime std.mem.eql(u8, f.name, "created_at")) {
-                                include_created_at = false;
+                                any_created_at = true;
                             } else if (comptime std.mem.eql(u8, f.name, "updated_at")) {
-                                include_updated_at = false;
+                                any_updated_at = true;
                             }
                             break;
                         }
                     }
                 }
             }
+            const batch_now: i64 = if (any_created_at or any_updated_at) walltime.nowSecs() else 0;
 
             var b = try self.client.BulkInsert();
             defer b.deinit();
@@ -261,11 +264,12 @@ pub fn CrudService(
                     {
                         if (comptime (isAutoTimeField(f) and f.optional)) {
                             const include = if (comptime std.mem.eql(u8, f.name, "created_at"))
-                                include_created_at
+                                any_created_at
                             else
-                                include_updated_at;
+                                any_updated_at;
                             if (include) {
-                                _ = try b.setFieldValue(f.name, @field(e, f.name));
+                                const val = @field(e, f.name) orelse batch_now;
+                                _ = try b.setFieldValue(f.name, val);
                             }
                         } else {
                             _ = try b.setFieldValue(f.name, @field(e, f.name));
@@ -315,22 +319,23 @@ pub fn CrudService(
                 }
             }
             if (new_count > 0) {
-                var include_created_at = true;
-                var include_updated_at = true;
+                var any_created_at = false;
+                var any_updated_at = false;
                 inline for (info.fields) |f| {
                     if (comptime (isAutoTimeField(f) and f.optional)) {
                         for (new_indices.items) |idx| {
-                            if (@field(entities[idx], f.name) == null) {
+                            if (@field(entities[idx], f.name) != null) {
                                 if (comptime std.mem.eql(u8, f.name, "created_at")) {
-                                    include_created_at = false;
+                                    any_created_at = true;
                                 } else if (comptime std.mem.eql(u8, f.name, "updated_at")) {
-                                    include_updated_at = false;
+                                    any_updated_at = true;
                                 }
                                 break;
                             }
                         }
                     }
                 }
+                const batch_now: i64 = if (any_created_at or any_updated_at) walltime.nowSecs() else 0;
 
                 var bi = try self.client.BulkInsert();
                 defer bi.deinit();
@@ -346,11 +351,12 @@ pub fn CrudService(
                         {
                             if (comptime (isAutoTimeField(f) and f.optional)) {
                                 const include = if (comptime std.mem.eql(u8, f.name, "created_at"))
-                                    include_created_at
+                                    any_created_at
                                 else
-                                    include_updated_at;
+                                    any_updated_at;
                                 if (include) {
-                                    _ = try bi.setFieldValue(f.name, @field(e, f.name));
+                                    const val = @field(e, f.name) orelse batch_now;
+                                    _ = try bi.setFieldValue(f.name, val);
                                 }
                             } else {
                                 _ = try bi.setFieldValue(f.name, @field(e, f.name));
@@ -1449,4 +1455,106 @@ test "CrudService preserves TimeMixin defaults, refreshes updated_at, and ignore
     try std.testing.expect(up_explicit.created_at != null);
     try std.testing.expect(up_explicit.updated_at != null);
     try std.testing.expect(up_explicit.deleted_at == null);
+}
+
+test "CrudService insertMany and upsertMany preserve explicit TimeMixin timestamps in mixed batches" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const mixin = @import("../core/mixin.zig");
+    const TypeInfo = @import("../codegen/graph.zig").TypeInfo;
+
+    const MixedTimeDoc = Schema("MixedTimeDoc", .{
+        .fields = &.{
+            field.Int("tenant_id"),
+            field.String("title"),
+        },
+        .mixins = &.{mixin.TimeMixin},
+    });
+    const info = comptime fromSchema(MixedTimeDoc);
+    const infos = &[_]TypeInfo{info};
+    const Service = CrudService(infos, info, "tenant_id");
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+
+    const root = @import("../codegen/client.zig").makeClient(infos, allocator, driver.asDriver());
+    var svc = Service.init(allocator, root.mixed_time_doc);
+
+    // 1. insertMany mixed batch: row 1 has explicit timestamps, row 2 has null.
+    const explicit_created: i64 = 1_700_000_000;
+    const explicit_updated: i64 = 1_700_000_100;
+    const before_insert = walltime.nowSecs();
+    const mixed_ids = try svc.insertMany(&.{
+        .{ .id = 0, .tenant_id = 1, .title = "explicit", .created_at = explicit_created, .updated_at = explicit_updated },
+        .{ .id = 0, .tenant_id = 1, .title = "auto", .created_at = null, .updated_at = null },
+    }, 1);
+    defer mixed_ids.deinit();
+    const after_insert = walltime.nowSecs();
+
+    var r1 = (try svc.getOwned(allocator, 1, mixed_ids.items[0])).?;
+    defer root.mixed_time_doc.deinitRowWith(allocator, &r1);
+    try std.testing.expectEqual(@as(?i64, explicit_created), r1.created_at);
+    try std.testing.expectEqual(@as(?i64, explicit_updated), r1.updated_at);
+
+    var r2 = (try svc.getOwned(allocator, 1, mixed_ids.items[1])).?;
+    defer root.mixed_time_doc.deinitRowWith(allocator, &r2);
+    try std.testing.expect(r2.created_at != null);
+    try std.testing.expect(r2.updated_at != null);
+    try std.testing.expect(r2.created_at.? >= before_insert and r2.created_at.? <= after_insert);
+    try std.testing.expect(r2.updated_at.? >= before_insert and r2.updated_at.? <= after_insert);
+
+    // 2. insertMany all-null batch still delegates to DB DEFAULT.
+    const null_ids = try svc.insertMany(&.{
+        .{ .id = 0, .tenant_id = 1, .title = "db-default-1", .created_at = null, .updated_at = null },
+        .{ .id = 0, .tenant_id = 1, .title = "db-default-2", .created_at = null, .updated_at = null },
+    }, 1);
+    defer null_ids.deinit();
+    for (null_ids.items) |nid| {
+        var row = (try svc.getOwned(allocator, 1, nid)).?;
+        defer root.mixed_time_doc.deinitRowWith(allocator, &row);
+        try std.testing.expect(row.created_at != null);
+        try std.testing.expect(row.updated_at != null);
+    }
+
+    // 3. upsertMany mixed batch on new rows (id == 0): row 1 has explicit created_at
+    //    and null updated_at; row 2 has null created_at and explicit updated_at.
+    const up_created: i64 = 1_700_000_200;
+    const up_updated: i64 = 1_700_000_300;
+    const before_upsert = walltime.nowSecs();
+    const up_ids = try svc.upsertMany(&.{
+        .{ .id = 0, .tenant_id = 1, .title = "up-explicit-created", .created_at = up_created, .updated_at = null },
+        .{ .id = 0, .tenant_id = 1, .title = "up-explicit-updated", .created_at = null, .updated_at = up_updated },
+    }, 1);
+    defer up_ids.deinit();
+    const after_upsert = walltime.nowSecs();
+
+    var up1 = (try svc.getOwned(allocator, 1, up_ids.items[0])).?;
+    defer root.mixed_time_doc.deinitRowWith(allocator, &up1);
+    try std.testing.expectEqual(@as(?i64, up_created), up1.created_at);
+    try std.testing.expect(up1.updated_at != null);
+    try std.testing.expect(up1.updated_at.? >= before_upsert and up1.updated_at.? <= after_upsert);
+
+    var up2 = (try svc.getOwned(allocator, 1, up_ids.items[1])).?;
+    defer root.mixed_time_doc.deinitRowWith(allocator, &up2);
+    try std.testing.expect(up2.created_at != null);
+    try std.testing.expect(up2.created_at.? >= before_upsert and up2.created_at.? <= after_upsert);
+    try std.testing.expectEqual(@as(?i64, up_updated), up2.updated_at);
+
+    // 4. upsertMany all-null batch still delegates to DB DEFAULT.
+    const up_null_ids = try svc.upsertMany(&.{
+        .{ .id = 0, .tenant_id = 1, .title = "up-default-1", .created_at = null, .updated_at = null },
+        .{ .id = 0, .tenant_id = 1, .title = "up-default-2", .created_at = null, .updated_at = null },
+    }, 1);
+    defer up_null_ids.deinit();
+    for (up_null_ids.items) |nid| {
+        var row = (try svc.getOwned(allocator, 1, nid)).?;
+        defer root.mixed_time_doc.deinitRowWith(allocator, &row);
+        try std.testing.expect(row.created_at != null);
+        try std.testing.expect(row.updated_at != null);
+    }
 }

@@ -5,6 +5,7 @@ const FieldInfo = @import("graph.zig").FieldInfo;
 const EdgeInfo = @import("graph.zig").EdgeInfo;
 const columnName = @import("graph.zig").columnName;
 const pkColumn = @import("graph.zig").pkColumn;
+const resolveThroughColumns = @import("graph.zig").resolveThroughColumns;
 const sql = @import("../sql/builder.zig");
 const field_value = @import("field_value.zig");
 const sql_driver = @import("../sql/driver.zig");
@@ -41,23 +42,44 @@ fn findEdgeInfo(comptime info: TypeInfo, comptime name: []const u8) EdgeInfo {
     @compileError("Edge not found: " ++ name ++ " on " ++ info.name);
 }
 
+fn pkZigType(comptime ti: TypeInfo) type {
+    for (ti.fields) |f| {
+        if (std.mem.eql(u8, f.name, ti.pk_field)) {
+            return if (f.optional) ?f.zig_type else f.zig_type;
+        }
+    }
+    @compileError("Primary key field not found: " ++ ti.pk_field ++ " on " ++ ti.name);
+}
+
+fn edgeTargetPkType(comptime infos: []const TypeInfo, comptime source_info: TypeInfo, comptime edge_name: []const u8) type {
+    const edge = findEdgeInfo(source_info, edge_name);
+    const target_info = edgeTargetInfo(infos, source_info, edge);
+    return pkZigType(target_info);
+}
+
+fn pkToSqlValue(comptime PkT: type, v: PkT) sql.Value {
+    return if (PkT == i64) .{ .int = v } else .{ .string = v };
+}
+
 /// The caller's own value for a textual (uuid) primary key, or `null` when the
 /// values hold none. `setFieldValue` binds a `string` / `uuid` / `text` field as
 /// `.string`, so any other shape for the key — an explicit `.null`, or a name
 /// that was never set — leaves the key just as unknown as an omitted one, and
-/// the caller gets `error.MissingPrimaryKey` rather than `""`.
-fn textPrimaryKeyFrom(values: []const FieldValue, pk_field: []const u8) ?[]const u8 {
+/// the caller gets `error.MissingPrimaryKey` rather than `""`. Matches both the
+/// logical PK field name and its physical `StorageKey` column name.
+fn textPrimaryKeyFrom(values: []const FieldValue, pk_field: []const u8, pk_col: []const u8) ?[]const u8 {
     for (values) |fv| {
-        if (std.mem.eql(u8, fv.name, pk_field) and fv.value == .string) return fv.value.string;
+        if ((std.mem.eql(u8, fv.name, pk_field) or std.mem.eql(u8, fv.name, pk_col)) and fv.value == .string) return fv.value.string;
     }
     return null;
 }
 
 /// Return the caller-supplied non-zero integer primary key from `values`, or
-/// `null` when the key was omitted or zero (auto-increment).
-fn intPrimaryKeyFrom(values: []const FieldValue, pk_field: []const u8) ?i64 {
+/// `null` when the key was omitted or zero (auto-increment). Matches both the
+/// logical PK field name and its physical `StorageKey` column name.
+fn intPrimaryKeyFrom(values: []const FieldValue, pk_field: []const u8, pk_col: []const u8) ?i64 {
     for (values) |fv| {
-        if (std.mem.eql(u8, fv.name, pk_field) and fv.value == .int and fv.value.int != 0) return fv.value.int;
+        if ((std.mem.eql(u8, fv.name, pk_field) or std.mem.eql(u8, fv.name, pk_col)) and fv.value == .int and fv.value.int != 0) return fv.value.int;
     }
     return null;
 }
@@ -87,7 +109,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
 
         const EdgeValue = struct {
             edge: []const u8,
-            ids: []const i64,
+            ids: []const sql.Value,
         };
 
         pub fn init(allocator: std.mem.Allocator, driver: sql_driver.Driver, hooks: []const Hook, privacy_ctx: ?privacy.PrivacyContext) Self {
@@ -106,6 +128,9 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             for (self.owned_strings.items) |s| self.allocator.free(s);
             self.owned_strings.deinit();
             self.values.deinit();
+            for (self.edge_values.items) |ev| {
+                if (ev.ids.len > 0) self.allocator.free(ev.ids);
+            }
             self.edge_values.deinit();
         }
 
@@ -201,14 +226,36 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
 
         /// Add target IDs for an M2M edge.
         /// After Save(), junction table rows will be inserted automatically.
-        pub fn AddEdge(self: *Self, comptime edge_name: []const u8, ids: []const i64) !*Self {
+        /// Accepts either `[]const i64` or `[]const []const u8` matching the
+        /// target entity's primary key type; string keys are duplicated into
+        /// `owned_strings` so caller buffers need not outlive the builder.
+        pub fn AddEdge(self: *Self, comptime edge_name: []const u8, ids: []const edgeTargetPkType(infos, info, edge_name)) !*Self {
             comptime {
                 const edge = findEdgeInfo(info, edge_name);
                 if (edge.relation != .m2m) {
                     @compileError("AddEdge is only supported for M2M edges: " ++ edge_name);
                 }
             }
-            try self.edge_values.append(.{ .edge = edge_name, .ids = ids });
+            const TargetPkT = comptime edgeTargetPkType(infos, info, edge_name);
+            if (ids.len == 0) {
+                try self.edge_values.append(.{ .edge = edge_name, .ids = &.{} });
+                return self;
+            }
+            const vals = try self.allocator.alloc(sql.Value, ids.len);
+            errdefer self.allocator.free(vals);
+            for (ids, 0..) |id, i| {
+                if (comptime TargetPkT == i64) {
+                    vals[i] = pkToSqlValue(TargetPkT, id);
+                } else {
+                    const duped = try self.allocator.dupe(u8, id);
+                    {
+                        errdefer self.allocator.free(duped);
+                        try self.owned_strings.append(duped);
+                    }
+                    vals[i] = pkToSqlValue(TargetPkT, duped);
+                }
+            }
+            try self.edge_values.append(.{ .edge = edge_name, .ids = vals });
             return self;
         }
 
@@ -235,19 +282,21 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
         }
 
         /// QueryView sink: set `field_name = value` when the caller omitted
-        /// it. Unknown fields are rejected; a duplicate name is a no-op.
+        /// it. Unknown fields are rejected; a duplicate name (whether spelled
+        /// by logical field name or physical `StorageKey` column name) is a no-op.
         fn addEqField(sink: *anyopaque, field_name: []const u8, value: sql.Value) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(sink));
             var found = false;
             inline for (info.fields) |f| {
-                if (std.mem.eql(u8, f.name, field_name)) {
+                if (std.mem.eql(u8, f.name, field_name) or std.mem.eql(u8, f.column_name, field_name)) {
                     found = true;
                     break;
                 }
             }
             if (!found) return error.UnknownField;
+            const target_col = columnName(info, field_name);
             for (self.values.items) |fv| {
-                if (std.mem.eql(u8, fv.name, field_name)) return;
+                if (std.mem.eql(u8, fv.name, field_name) or std.mem.eql(u8, columnName(info, fv.name), target_col)) return;
             }
             try self.values.append(.{ .name = field_name, .value = value });
         }
@@ -367,7 +416,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
 
             for (self.values.items) |fv| {
                 inline for (info.fields) |f| {
-                    if (std.mem.eql(u8, f.name, fv.name)) {
+                    if (std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) {
                         try validateSqlValue(f, fv.value);
                     }
                 }
@@ -406,7 +455,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             // `INSERT OR REPLACE` (which DELETEs + re-INSERTs, changing rowid and
             // firing ON DELETE CASCADE).
             const sqlite_use_replace = is_sqlite and conflict_columns == null and self.upsert_set_exprs == null;
-            const upsert_suffix: []const u8 = try buildUpsertSuffix(self.allocator, or_replace, is_postgres, sqlite_use_replace, is_mysql, columns.items, upsert_conflict_cols, pk_col, pk_is_integer, self.upsert_set_exprs, info.table_name);
+            const upsert_suffix: []const u8 = try buildUpsertSuffix(self.allocator, info, or_replace, is_postgres, sqlite_use_replace, is_mysql, columns.items, upsert_conflict_cols, pk_col, pk_is_integer, self.upsert_set_exprs, info.table_name);
             defer if (upsert_suffix.len > 0) self.allocator.free(upsert_suffix);
 
             const ignore_suffix: []const u8 = if (ignore_conflicts and is_postgres) " ON CONFLICT DO NOTHING" else "";
@@ -436,7 +485,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                 // name a type error for what is actually a missing key, with
                 // the keyless row already on disk.
                 if (comptime @FieldType(Entity, info.pk_field) != i64) {
-                    if (textPrimaryKeyFrom(self.values.items, info.pk_field) == null) return error.MissingPrimaryKey;
+                    if (textPrimaryKeyFrom(self.values.items, info.pk_field, pk_col) == null) return error.MissingPrimaryKey;
                 }
                 // The fallible constructor, not the `Insert`/`InsertOrReplace`
                 // factories: those keep `Builder.init`'s swallowed
@@ -510,7 +559,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     @memcpy(log_args, args.items);
                     for (self.values.items, 0..) |fv, i| {
                         inline for (info.fields) |f| {
-                            if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
+                            if ((std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) and f.sensitive) {
                                 log_args[i] = .{ .string = "***" };
                             }
                         }
@@ -544,7 +593,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                 // for a plain insert (ignore mode's id 0 is the nothing-written
                 // convention below, not a key the branch made up).
                 if (comptime @FieldType(Entity, info.pk_field) != i64) {
-                    if (textPrimaryKeyFrom(self.values.items, info.pk_field) == null) return error.MissingPrimaryKey;
+                    if (textPrimaryKeyFrom(self.values.items, info.pk_field, pk_col) == null) return error.MissingPrimaryKey;
                 }
                 var builder = try sql.InsertBuilder.initCapacity(self.allocator, dialect, info.table_name);
                 if (ignore_conflicts) builder.or_ignore = true;
@@ -588,7 +637,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             row_inserted = false;
                             break :blk 0;
                         }
-                        if (intPrimaryKeyFrom(self.values.items, info.pk_field)) |id| break :blk id;
+                        if (intPrimaryKeyFrom(self.values.items, info.pk_field, pk_col)) |id| break :blk id;
                         return error.MissingLastInsertId;
                     });
                 } else {
@@ -618,10 +667,15 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             }
                             if (val) |v| {
                                 if (v == .null) {
-                                    _ = try sel.where(sql.IsNull(cf_col));
-                                } else {
-                                    _ = try sel.where(sql.EQ(cf_col, v));
+                                    // NULL != NULL in SQL unique constraints, so
+                                    // a nullable conflict column cannot uniquely
+                                    // identify the conflicted row; fall back to
+                                    // the caller-provided PK rather than matching
+                                    // an unrelated row via `IS NULL`.
+                                    all_conflict_vals = false;
+                                    break;
                                 }
+                                _ = try sel.where(sql.EQ(cf_col, v));
                             } else {
                                 all_conflict_vals = false;
                                 break;
@@ -642,10 +696,10 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             }
                             if (pk_rows.nextError()) |e| return e;
                         } else {
-                            @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
+                            @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field, pk_col) orelse return error.MissingPrimaryKey);
                         }
                     } else {
-                        @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
+                        @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field, pk_col) orelse return error.MissingPrimaryKey);
                     }
                 }
 
@@ -655,7 +709,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     @memcpy(log_args, args.items);
                     for (self.values.items, 0..) |fv, i| {
                         inline for (info.fields) |f| {
-                            if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
+                            if ((std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) and f.sensitive) {
                                 log_args[i] = .{ .string = "***" };
                             }
                         }
@@ -676,7 +730,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
 
             // Fill other fields from mutation values
             for (self.values.items) |fv| {
-                if (std.mem.eql(u8, fv.name, info.pk_field)) continue;
+                if (std.mem.eql(u8, fv.name, info.pk_field) or std.mem.eql(u8, fv.name, pk_col)) continue;
                 try setEntityField(&entity, fv.name, fv.value, entity_alloc);
             }
 
@@ -704,11 +758,16 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                         else
                             target_table ++ "_" ++ source_table;
 
+                        const cols = if (edge.through != null or edge.through_name != null)
+                            resolveThroughColumns(edge, info, target_info, infos)
+                        else
+                            .{ .source_col = source_table ++ "_id", .target_col = target_table ++ "_id" };
+
                         junction_infos = junction_infos ++ &[_]JunctionInfo{.{
                             .edge_name = edge.name,
                             .junction_table = junction_table,
-                            .source_col = source_table ++ "_id",
-                            .target_col = target_table ++ "_id",
+                            .source_col = cols.source_col,
+                            .target_col = cols.target_col,
                         }};
                     }
                 }
@@ -735,7 +794,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                                     .{ .string = @field(entity, info.pk_field) };
                                 _ = try ib.values(&.{
                                     source_pk_val,
-                                    .{ .int = target_id },
+                                    target_id,
                                 });
                                 var iq = ib.takeQuery() catch |err| return mapBuildError(err);
                                 defer iq.deinit();
@@ -763,7 +822,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
 
         fn setEntityField(entity: *Entity, name: []const u8, value: sql.Value, allocator: std.mem.Allocator) !void {
             inline for (info.fields) |f| {
-                if (std.mem.eql(u8, f.name, name)) {
+                if (std.mem.eql(u8, f.name, name) or std.mem.eql(u8, f.column_name, name)) {
                     if (value == .null) {
                         if (f.optional) {
                             @field(entity, f.name) = @as(?f.zig_type, null);
@@ -1006,7 +1065,9 @@ fn isPhone(s: []const u8) bool {
 }
 
 /// Auto-fill `created_by` / `updated_by` (AuditMixin) from the privacy
-/// context's user id, unless the caller set them explicitly.
+/// context's user id, unless the caller set them explicitly. Only mutable
+/// integer fields are auto-filled so string/UUID or `.Immutable()` fields
+/// named `created_by`/`updated_by` are never coerced to `.int`.
 pub fn fillAuditUser(
     comptime info: TypeInfo,
     privacy_ctx: ?privacy.PrivacyContext,
@@ -1015,40 +1076,46 @@ pub fn fillAuditUser(
 ) void {
     const user = if (privacy_ctx) |ctx| ctx.user_id else null;
     if (user == null) return;
-    const has_created_by = comptime blk: {
+    const created_by_col: ?[]const u8 = comptime blk: {
         for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, "created_by")) break :blk true;
+            if (std.mem.eql(u8, f.name, "created_by") and f.field_type == .int and !f.immutable) break :blk f.column_name;
         }
-        break :blk false;
+        break :blk null;
     };
-    const has_updated_by = comptime blk: {
+    const updated_by_col: ?[]const u8 = comptime blk: {
         for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, "updated_by")) break :blk true;
+            if (std.mem.eql(u8, f.name, "updated_by") and f.field_type == .int and !f.immutable) break :blk f.column_name;
         }
-        break :blk false;
+        break :blk null;
     };
-    if (!has_created_by and !has_updated_by) return;
+    if (created_by_col == null and updated_by_col == null) return;
 
     const set = struct {
-        fn fieldSet(vals: []const FieldValue, name: []const u8) bool {
+        fn fieldSet(vals: []const FieldValue, name: []const u8, col: []const u8) bool {
             for (vals) |fv| {
-                if (std.mem.eql(u8, fv.name, name)) return true;
+                if (std.mem.eql(u8, fv.name, name) or std.mem.eql(u8, fv.name, col)) return true;
             }
             return false;
         }
     }.fieldSet;
 
-    if (!is_update and has_created_by and !set(values.items, "created_by")) {
-        values.append(.{ .name = "created_by", .value = .{ .int = user.? } }) catch |err| {
-            // Audit columns are best-effort; the write still proceeds, but an
-            // OOM dropping created_by silently would corrupt the audit trail.
-            zent_log.warn("fillAuditUser: created_by dropped ({s})", .{@errorName(err)});
-        };
+    if (!is_update) {
+        if (comptime created_by_col) |cb_col| {
+            if (!set(values.items, "created_by", cb_col)) {
+                values.append(.{ .name = "created_by", .value = .{ .int = user.? } }) catch |err| {
+                    // Audit columns are best-effort; the write still proceeds, but an
+                    // OOM dropping created_by silently would corrupt the audit trail.
+                    zent_log.warn("fillAuditUser: created_by dropped ({s})", .{@errorName(err)});
+                };
+            }
+        }
     }
-    if (has_updated_by and !set(values.items, "updated_by")) {
-        values.append(.{ .name = "updated_by", .value = .{ .int = user.? } }) catch |err| {
-            zent_log.warn("fillAuditUser: updated_by dropped ({s})", .{@errorName(err)});
-        };
+    if (comptime updated_by_col) |ub_col| {
+        if (!set(values.items, "updated_by", ub_col)) {
+            values.append(.{ .name = "updated_by", .value = .{ .int = user.? } }) catch |err| {
+                zent_log.warn("fillAuditUser: updated_by dropped ({s})", .{@errorName(err)});
+            };
+        }
     }
 }
 
@@ -1067,16 +1134,17 @@ pub const UpsertSetExpr = struct { column: []const u8, expr: []const u8 };
 
 /// Expand `{t:col}` / `{x:col}` tokens in an upsert SET expression for the
 /// target dialect. Column names must be bare identifiers (letters, digits,
-/// underscore) — anything else is `error.ValidationFailed`.
-fn findUpsertExpr(update_exprs: ?[]const UpsertSetExpr, column: []const u8) ?[]const u8 {
+/// underscore) — anything else is `error.ValidationFailed`. Matches both
+/// logical field names and physical `StorageKey` column names.
+fn findUpsertExpr(comptime info: TypeInfo, update_exprs: ?[]const UpsertSetExpr, phys_col: []const u8) ?[]const u8 {
     const exprs = update_exprs orelse return null;
     for (exprs) |e| {
-        if (std.mem.eql(u8, e.column, column)) return e.expr;
+        if (std.mem.eql(u8, columnName(info, e.column), phys_col)) return e.expr;
     }
     return null;
 }
 
-fn expandUpsertExpr(allocator: std.mem.Allocator, is_mysql: bool, table_name: []const u8, expr: []const u8) ![]u8 {
+fn expandUpsertExpr(allocator: std.mem.Allocator, comptime info: TypeInfo, is_mysql: bool, table_name: []const u8, expr: []const u8) ![]u8 {
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
     var rest = expr;
@@ -1089,30 +1157,31 @@ fn expandUpsertExpr(allocator: std.mem.Allocator, is_mysql: bool, table_name: []
         for (col) |c| {
             if (!std.ascii.isAlphanumeric(c) and c != '_') return error.ValidationFailed;
         }
+        const phys_col = columnName(info, col);
         switch (tok[0]) {
             't' => {
                 if (is_mysql) {
                     try out.append('`');
                     try out.appendSlice(table_name);
                     try out.appendSlice("`.`");
-                    try out.appendSlice(col);
+                    try out.appendSlice(phys_col);
                     try out.append('`');
                 } else {
                     try out.append('"');
                     try out.appendSlice(table_name);
                     try out.appendSlice("\".\"");
-                    try out.appendSlice(col);
+                    try out.appendSlice(phys_col);
                     try out.append('"');
                 }
             },
             'x' => {
                 if (is_mysql) {
                     try out.appendSlice("VALUES(`");
-                    try out.appendSlice(col);
+                    try out.appendSlice(phys_col);
                     try out.appendSlice("`)");
                 } else {
                     try out.appendSlice("EXCLUDED.\"");
-                    try out.appendSlice(col);
+                    try out.appendSlice(phys_col);
                     try out.append('"');
                 }
             },
@@ -1126,6 +1195,7 @@ fn expandUpsertExpr(allocator: std.mem.Allocator, is_mysql: bool, table_name: []
 
 fn buildUpsertSuffix(
     allocator: std.mem.Allocator,
+    comptime info: TypeInfo,
     or_replace: bool,
     is_postgres: bool,
     sqlite_use_replace: bool,
@@ -1160,8 +1230,8 @@ fn buildUpsertSuffix(
         for (columns) |col| {
             if (std.mem.eql(u8, col, pk_field)) continue;
             try buf.appendSlice(", ");
-            if (findUpsertExpr(update_exprs, col)) |expr| {
-                const expanded = try expandUpsertExpr(allocator, true, table_name, expr);
+            if (findUpsertExpr(info, update_exprs, col)) |expr| {
+                const expanded = try expandUpsertExpr(allocator, info, true, table_name, expr);
                 defer allocator.free(expanded);
                 try buf.print("`{s}`={s}", .{ col, expanded });
             } else {
@@ -1194,8 +1264,8 @@ fn buildUpsertSuffix(
         if (is_conflict_col) continue;
         if (!first) try buf.appendSlice(", ");
         first = false;
-        if (findUpsertExpr(update_exprs, col)) |expr| {
-            const expanded = try expandUpsertExpr(allocator, false, table_name, expr);
+        if (findUpsertExpr(info, update_exprs, col)) |expr| {
+            const expanded = try expandUpsertExpr(allocator, info, false, table_name, expr);
             defer allocator.free(expanded);
             try buf.print("\"{s}\"={s}", .{ col, expanded });
         } else {
@@ -1398,16 +1468,17 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             const self: *Self = @ptrCast(@alignCast(sink));
             var found = false;
             inline for (info.fields) |f| {
-                if (std.mem.eql(u8, f.name, field_name)) {
+                if (std.mem.eql(u8, f.name, field_name) or std.mem.eql(u8, f.column_name, field_name)) {
                     found = true;
                     break;
                 }
             }
             if (!found) return error.UnknownField;
+            const target_col = columnName(info, field_name);
             for (self.rows.items) |*row| {
                 var already = false;
                 for (row.items) |fv| {
-                    if (std.mem.eql(u8, fv.name, field_name)) {
+                    if (std.mem.eql(u8, fv.name, field_name) or std.mem.eql(u8, columnName(info, fv.name), target_col)) {
                         already = true;
                         break;
                     }
@@ -1521,7 +1592,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             for (self.rows.items) |row| {
                 for (row.items) |fv| {
                     inline for (info.fields) |f| {
-                        if (std.mem.eql(u8, f.name, fv.name)) {
+                        if (std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) {
                             try validateSqlValue(f, fv.value);
                         }
                     }
@@ -1740,7 +1811,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             for (self.rows.items) |row| {
                 for (row.items) |fv| {
                     inline for (info.fields) |f| {
-                        if (std.mem.eql(u8, f.name, fv.name)) {
+                        if (std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) {
                             try validateSqlValue(f, fv.value);
                         }
                     }
@@ -1770,7 +1841,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             const pk_col = pkColumn(info);
             const upsert_conflict_cols: []const []const u8 = mapped_conflict orelse &[_][]const u8{pk_col};
             const pk_is_integer = comptime @FieldType(Entity, info.pk_field) == i64;
-            const upsert_suffix: []const u8 = try buildUpsertSuffix(self.allocator, or_replace, is_postgres, false, is_mysql, columns.items, upsert_conflict_cols, pk_col, pk_is_integer, null, info.table_name);
+            const upsert_suffix: []const u8 = try buildUpsertSuffix(self.allocator, info, or_replace, is_postgres, false, is_mysql, columns.items, upsert_conflict_cols, pk_col, pk_is_integer, null, info.table_name);
             defer if (upsert_suffix.len > 0) self.allocator.free(upsert_suffix);
 
             var ids = std.array_list.Managed(i64).init(self.allocator);
@@ -1878,7 +1949,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                             res.rows_affected_known,
                         );
                         const row_id = res.last_insert_id orelse
-                            intPrimaryKeyFrom(self.rows.items[start_row + ri].items, info.pk_field) orelse
+                            intPrimaryKeyFrom(self.rows.items[start_row + ri].items, info.pk_field, pk_col) orelse
                             return error.MissingLastInsertId;
                         try ids.append(row_id);
                     }
@@ -3564,13 +3635,6 @@ test "CreateBuilder.Save JSON strings survive builder.deinit without dangling" {
 
 test "buildUpsertSuffix emits valid self-update when all columns are conflict columns" {
     const allocator = std.testing.allocator;
-    const cols = [_][]const u8{"name"};
-    const conflict = [_][]const u8{"name"};
-    const suffix = try buildUpsertSuffix(allocator, true, true, false, false, &cols, &conflict, "id", true, null, "tags");
-    defer allocator.free(suffix);
-    try std.testing.expectEqualStrings(" ON CONFLICT (\"name\") DO UPDATE SET \"name\"=EXCLUDED.\"name\"", suffix);
-
-    // End-to-end bulk upsert on SQLite with a unique-key-only entity.
     const field = @import("../core/field.zig");
     const Schema = @import("../core/schema.zig").Schema;
     const buildGraph = @import("graph.zig").buildGraph;
@@ -3585,6 +3649,14 @@ test "buildUpsertSuffix emits valid self-update when all columns are conflict co
     });
     const graph = comptime buildGraph(&.{Tag});
     const infos = graph.types;
+
+    const cols = [_][]const u8{"name"};
+    const conflict = [_][]const u8{"name"};
+    const suffix = try buildUpsertSuffix(allocator, infos[0], true, true, false, false, &cols, &conflict, "id", true, null, "tags");
+    defer allocator.free(suffix);
+    try std.testing.expectEqualStrings(" ON CONFLICT (\"name\") DO UPDATE SET \"name\"=EXCLUDED.\"name\"", suffix);
+
+    // End-to-end bulk upsert on SQLite with a unique-key-only entity.
 
     var drv = try SQLiteDriver.open(allocator, ":memory:");
     defer drv.close();
@@ -3800,14 +3872,6 @@ test "Track1 create: MySQL explicit non-zero i64 PK fallback, ODKU text PK prese
     }
 
     // Bug #10: MySQL SaveOrUpdateOn on text/UUID PK must NOT emit `id`=VALUES(`id`)
-    const cols = [_][]const u8{ "id", "email", "name" };
-    const conflict_cols = [_][]const u8{"email"};
-    const suffix = try buildUpsertSuffix(allocator, true, false, false, true, &cols, &conflict_cols, "id", false, null, "users");
-    defer allocator.free(suffix);
-    try std.testing.expect(std.mem.indexOf(u8, suffix, "`id`=`id`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, suffix, "`id`=VALUES(`id`)") == null);
-
-    // Bug #14: BulkInsert().SaveExec() on UUID PK entity
     const UuidItem = Schema("T1BulkUuidItem", .{
         .fields = &.{
             field.UUID("id"),
@@ -3815,6 +3879,14 @@ test "Track1 create: MySQL explicit non-zero i64 PK fallback, ODKU text PK prese
         },
     });
     const g = comptime buildGraph(&.{UuidItem});
+    const cols = [_][]const u8{ "id", "email", "name" };
+    const conflict_cols = [_][]const u8{"email"};
+    const suffix = try buildUpsertSuffix(allocator, g.types[0], true, false, false, true, &cols, &conflict_cols, "id", false, null, "users");
+    defer allocator.free(suffix);
+    try std.testing.expect(std.mem.indexOf(u8, suffix, "`id`=`id`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, suffix, "`id`=VALUES(`id`)") == null);
+
+    // Bug #14: BulkInsert().SaveExec() on UUID PK entity
     var drv = try SQLiteDriver.open(allocator, ":memory:");
     defer drv.close();
     try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
@@ -4214,5 +4286,415 @@ test "Track2: Upsert empty conflict_columns, MySQL UUID conflict lookup + AddEdg
             _ = try bi.setFieldValue("name", "no-pk");
             try std.testing.expectError(error.MissingLastInsertId, bi.Save());
         }
+    }
+}
+
+test "Wave2b BUG-12: SaveOrUpdateOnWith maps StorageKey in column and {t:}/{x:} expressions" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Counter = Schema("W2bUpsertCounter", .{
+        .fields = &.{
+            field.Int("user_id").Unique(),
+            field.Int("receive_num").StorageKey("recv_cnt"),
+        },
+    });
+    const g = comptime buildGraph(&.{Counter});
+    const info = g.types[0];
+
+    // Pin MySQL suffix maps both logical column and {t:}/{x:} tokens to `recv_cnt`.
+    {
+        const cols = [_][]const u8{ "user_id", "recv_cnt" };
+        const conflict = [_][]const u8{"user_id"};
+        const exprs = [_]UpsertSetExpr{.{
+            .column = "receive_num",
+            .expr = "{t:receive_num} + {x:receive_num}",
+        }};
+        const suffix = try buildUpsertSuffix(allocator, info, true, false, false, true, &cols, &conflict, "id", true, &exprs, info.table_name);
+        defer allocator.free(suffix);
+        try std.testing.expect(std.mem.indexOf(u8, suffix, "`recv_cnt`=`w2b_upsert_counter`.`recv_cnt` + VALUES(`recv_cnt`)") != null);
+    }
+
+    // End-to-end SQLite atomic increment via SaveOrUpdateOnWith.
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const cli = client_mod.EntityClient(g.types, info).init(allocator, drv.asDriver());
+    const exprs = [_]UpsertSetExpr{.{
+        .column = "receive_num",
+        .expr = "{t:receive_num} + {x:receive_num}",
+    }};
+
+    {
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("user_id", 10);
+        _ = try cb.setFieldValue("receive_num", 3);
+        var e = try cb.SaveOrUpdateOnWith(&.{"user_id"}, &exprs);
+        defer cli.deinitRow(&e);
+    }
+    {
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("user_id", 10);
+        _ = try cb.setFieldValue("receive_num", 5);
+        var e = try cb.SaveOrUpdateOnWith(&.{"user_id"}, &exprs);
+        defer cli.deinitRow(&e);
+    }
+    // Physical column name in UpsertSetExpr.column also works.
+    {
+        const phys_exprs = [_]UpsertSetExpr{.{
+            .column = "recv_cnt",
+            .expr = "{t:recv_cnt} + {x:recv_cnt}",
+        }};
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("user_id", 10);
+        _ = try cb.setFieldValue("receive_num", 2);
+        var e = try cb.SaveOrUpdateOnWith(&.{"user_id"}, &phys_exprs);
+        defer cli.deinitRow(&e);
+    }
+
+    var q = cli.Query();
+    defer q.deinit();
+    var rows = try q.All();
+    defer cli.deinitRows(&rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 10), rows.items[0].receive_num);
+}
+
+test "Wave2b BUG-2: self-ref M2M Through(Follow) Create.AddEdge, WithEdge, and Update.AddEdgeIDs" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge_mod = @import("../core/edge.zig");
+    const index_mod = @import("../core/index.zig");
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const S = struct {
+        const PersonBase = struct {
+            pub const schema_name = "W2bPerson";
+            pub const fields: []const field.Field = &.{field.String("name")};
+            pub const edges: []const edge_mod.Edge = &.{};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Follow = struct {
+            pub const schema_name = "W2bFollow";
+            pub const fields: []const field.Field = &.{
+                field.Int("follower_id"),
+                field.Int("following_id"),
+            };
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.From("follower", PersonBase).Field("follower_id").Required(),
+                edge_mod.From("following", PersonBase).Field("following_id").Ref("following").Required(),
+            };
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const Person = struct {
+            pub const schema_name = "W2bPerson";
+            pub const fields = PersonBase.fields;
+            pub const edges: []const edge_mod.Edge = &.{
+                edge_mod.To("following", @This()).Through(Follow),
+            };
+            pub const indexes = PersonBase.indexes;
+        };
+    };
+
+    const g = comptime buildGraph(&.{ S.Person, S.Follow });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const cli = client_mod.makeClient(g.types, allocator, drv.asDriver());
+
+    const alice_id = blk: {
+        var cb = try cli.w2b_person.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("name", "Alice");
+        var e = try cb.Save();
+        defer cli.w2b_person.deinitRow(&e);
+        break :blk e.id;
+    };
+    const bob_id = blk: {
+        var cb = try cli.w2b_person.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("name", "Bob");
+        var e = try cb.Save();
+        defer cli.w2b_person.deinitRow(&e);
+        break :blk e.id;
+    };
+    const carol_id = blk: {
+        var cb = try cli.w2b_person.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("name", "Carol");
+        var e = try cb.Save();
+        defer cli.w2b_person.deinitRow(&e);
+        break :blk e.id;
+    };
+
+    // Create.AddEdge inserts into w2b_follow(follower_id, following_id).
+    const dave_id = blk: {
+        var cb = try cli.w2b_person.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("name", "Dave");
+        _ = try cb.AddEdge("following", &.{ alice_id, bob_id });
+        var e = try cb.Save();
+        defer cli.w2b_person.deinitRow(&e);
+        break :blk e.id;
+    };
+
+    // WithEdge("following") loads Alice & Bob.
+    {
+        var q = cli.w2b_person.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = dave_id }));
+        _ = try q.WithEdge("following");
+        var rows = try q.All();
+        defer cli.w2b_person.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+        const following = rows.items[0].edges.following orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(usize, 2), following.len);
+    }
+
+    // Update.AddEdgeIDs adds Carol via follower_id / following_id.
+    {
+        var u = cli.w2b_person.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .int = dave_id }));
+        _ = try u.AddEdgeIDs("following", &.{carol_id});
+        _ = try u.Save();
+    }
+
+    {
+        var q = cli.w2b_person.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = dave_id }));
+        _ = try q.WithEdge("following");
+        var rows = try q.All();
+        defer cli.w2b_person.deinitRows(&rows);
+        const following = rows.items[0].edges.following orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(usize, 3), following.len);
+    }
+}
+
+test "Wave2b BUG-5: MySQL UUID SaveOrUpdateOn with nullable conflict col skips IS NULL re-query" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+
+    const MockMysql = struct {
+        query_calls: usize = 0,
+        exec_calls: usize = 0,
+
+        fn exec(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.exec_calls += 1;
+            // Report rows_affected = 2 (ODKU updated) so the re-query branch is entered.
+            return .{ .rows_affected = 2, .rows_affected_known = true, .last_insert_id = null };
+        }
+        fn query(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.query_calls += 1;
+            return error.DriverFailed;
+        }
+        fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        fn dialect(_: *anyopaque) Dialect {
+            return Dialect.mysql;
+        }
+        fn close(_: *anyopaque) void {}
+        fn ping(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransaction(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        const vtable: sql_driver.Driver.VTable = .{
+            .exec = exec,
+            .query = query,
+            .beginTx = beginTx,
+            .dialect = dialect,
+            .close = close,
+            .ping = ping,
+            .inTransaction = inTransaction,
+            .beginSavepoint = beginSavepoint,
+        };
+    };
+
+    const UuidAccount = Schema("W2bMysqlNullConflict", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("email").Optional().Unique(),
+            field.String("name"),
+        },
+    });
+    const g = comptime buildGraph(&.{UuidAccount});
+    var mock = MockMysql{};
+    const drv = sql_driver.Driver{ .ptr = &mock, .vtable = &MockMysql.vtable };
+    const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv);
+
+    var cb = try cli.Create();
+    defer cb.deinit();
+    _ = try cb.setFieldValue("id", "uuid-caller-explicit");
+    _ = try cb.setFieldValue("email", null);
+    _ = try cb.setFieldValue("name", "Anon");
+    var e = try cb.SaveOrUpdateOn(&.{"email"});
+    defer cli.deinitRow(&e);
+
+    try std.testing.expectEqual(@as(usize, 1), mock.exec_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.query_calls);
+    try std.testing.expectEqualStrings("uuid-caller-explicit", e.id);
+}
+
+test "Wave2b BUG-15: CreateBuilder.setValue physical StorageKey validates, masks, and hydrates" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const SecretRec = Schema("W2bStorageKeySecret", .{
+        .fields = &.{
+            field.UUID("id").StorageKey("uid_col"),
+            field.String("secret").StorageKey("sec_col").Sensitive().NotEmpty(),
+            field.Int("tenant_id").StorageKey("ten_col"),
+        },
+    });
+    const g = comptime buildGraph(&.{SecretRec});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const Capture = struct {
+        var saw_plaintext: bool = false;
+        var saw_masked: bool = false;
+        fn onExec(ctx: LogContext) void {
+            if (ctx.args) |log_args| {
+                for (log_args) |a| {
+                    if (a == .string) {
+                        if (std.mem.eql(u8, a.string, "s3cr3t-val")) saw_plaintext = true;
+                        if (std.mem.eql(u8, a.string, "***")) saw_masked = true;
+                    }
+                }
+            }
+        }
+    };
+    Capture.saw_plaintext = false;
+    Capture.saw_masked = false;
+
+    var chain = intercept.InterceptorChain.init(allocator);
+    defer chain.deinit();
+    try chain.use(.{
+        .intercept = struct {
+            fn run(_: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+                try view.whereEq("tenant_id", .{ .int = 99 });
+            }
+        }.run,
+    });
+
+    var cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver()).withInterceptors(&chain);
+    cli.logger = .{ .onExec = Capture.onExec };
+
+    // 1. Empty string on physical column name triggers NotEmpty validator.
+    {
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setValue("uid_col", .{ .string = "uuid-bad" });
+        _ = try cb.setValue("sec_col", .{ .string = "" });
+        _ = try cb.setValue("ten_col", .{ .int = 7 });
+        try std.testing.expectError(error.ValidationFailed, cb.Save());
+    }
+
+    // 2. Valid values via physical StorageKey: masked in logger, hydrated on entity,
+    //    and interceptor does not duplicate already-set ten_col.
+    {
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setValue("uid_col", .{ .string = "uuid-ok" });
+        _ = try cb.setValue("sec_col", .{ .string = "s3cr3t-val" });
+        _ = try cb.setValue("ten_col", .{ .int = 7 });
+        var e = try cb.Save();
+        defer cli.deinitRow(&e);
+
+        try std.testing.expectEqualStrings("uuid-ok", e.id);
+        try std.testing.expectEqualStrings("s3cr3t-val", e.secret);
+        try std.testing.expectEqual(@as(i64, 7), e.tenant_id);
+        try std.testing.expect(!Capture.saw_plaintext);
+        try std.testing.expect(Capture.saw_masked);
+    }
+}
+
+test "Wave2b BUG-8a: fillAuditUser skips non-int and immutable created_by/updated_by" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const StrAudit = Schema("W2bStrAudit", .{
+        .fields = &.{
+            field.String("title"),
+            field.String("created_by").Optional(),
+            field.String("updated_by").Optional(),
+        },
+    });
+    const ImmAudit = Schema("W2bImmAudit", .{
+        .fields = &.{
+            field.String("title"),
+            field.Int("created_by").Optional().Immutable(),
+            field.Int("updated_by").Optional().Immutable(),
+        },
+    });
+    const g = comptime buildGraph(&.{ StrAudit, ImmAudit });
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const pctx = privacy.PrivacyContext{ .user_id = 42 };
+    const str_cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver()).withContext(pctx);
+    const imm_cli = client_mod.EntityClient(g.types, g.types[1]).init(allocator, drv.asDriver()).withContext(pctx);
+
+    {
+        var cb = try str_cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("title", "hello");
+        var e = try cb.Save();
+        defer str_cli.deinitRow(&e);
+        try std.testing.expectEqual(@as(?[]const u8, null), e.created_by);
+        try std.testing.expectEqual(@as(?[]const u8, null), e.updated_by);
+    }
+    {
+        var cb = try imm_cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("title", "world");
+        var e = try cb.Save();
+        defer imm_cli.deinitRow(&e);
+        try std.testing.expectEqual(@as(?i64, null), e.created_by);
+        try std.testing.expectEqual(@as(?i64, null), e.updated_by);
+
+        // Updating an entity with immutable `updated_by` must not auto-inject
+        // `updated_by` and trip `error.ImmutableField`.
+        var u = imm_cli.Update();
+        defer u.deinit();
+        _ = try u.setFieldValue("title", "world2");
+        _ = try u.Where(sql.EQ("id", .{ .int = e.id }));
+        const n = try u.Save();
+        try std.testing.expectEqual(@as(usize, 1), n);
     }
 }

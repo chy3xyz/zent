@@ -77,6 +77,10 @@ pub const Step = struct {
     limit: ?usize = null,
     filter: ?value.Filter = null,
 
+    /// Physical SQL column name for the target's soft-delete timestamp
+    /// (defaults to `"deleted_at"`, honoring `.StorageKey(...)` via `buildEdgeStep`).
+    soft_delete_column: []const u8 = "deleted_at",
+
     /// Inverse indicates if traversal goes in the inverse direction
     /// (i.e. following a `from` edge rather than a `to` edge).
     inverse: bool,
