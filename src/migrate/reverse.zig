@@ -24,8 +24,9 @@ pub const Options = struct {
 pub const DefaultVal = union(enum) {
     none,
     bool: bool,
-    int: i64,
-    float: f64,
+    /// Exact SQL numeric literal text (e.g. `0`, `-5`, `0.00`, `9.99`), so
+    /// `DECIMAL` preserves trailing scale zeros while `Int`/`Float` parse it.
+    number: []u8,
     string: []u8,
     /// Non-literal SQL expression (`CURRENT_TIMESTAMP`, `gen_random_uuid()`, …),
     /// preserved as a comment rather than an invalid Zig default.
@@ -33,6 +34,7 @@ pub const DefaultVal = union(enum) {
 
     fn deinit(self: *DefaultVal, allocator: std.mem.Allocator) void {
         switch (self.*) {
+            .number => |s| allocator.free(s),
             .string => |s| allocator.free(s),
             .expr => |s| allocator.free(s),
             else => {},
@@ -148,10 +150,15 @@ pub fn generateFromDriver(allocator: std.mem.Allocator, drv: sql_driver.Driver, 
         var cols = try introspect.getExistingColumns(allocator, drv, tname);
         defer introspect.freeExistingColumns(allocator, &cols);
         for (cols.items) |ec| {
-            const effective_type = if (std.ascii.eqlIgnoreCase(ec.sql_type, "user-defined") and ec.udt_name.len > 0)
+            var type_owned: ?[]u8 = null;
+            defer if (type_owned) |t| allocator.free(t);
+            const effective_type: []const u8 = if (std.ascii.eqlIgnoreCase(ec.sql_type, "user-defined") and ec.udt_name.len > 0)
                 ec.udt_name
-            else
-                ec.sql_type;
+            else if (std.ascii.eqlIgnoreCase(ec.sql_type, "array") and ec.udt_name.len > 1 and ec.udt_name[0] == '_') blk: {
+                type_owned = try pgArrayUdtToSqlTypeAlloc(allocator, ec.udt_name);
+                break :blk type_owned.?;
+            } else ec.sql_type;
+
             var col: ParsedColumn = blk: {
                 const name_copy = try allocator.dupe(u8, ec.name);
                 errdefer allocator.free(name_copy);
@@ -169,11 +176,18 @@ pub fn generateFromDriver(allocator: std.mem.Allocator, drv: sql_driver.Driver, 
             try tbl.columns.append(allocator, col);
         }
 
+        // `introspect.getExistingColumns` only populates `.pk` on SQLite; query
+        // primary key columns explicitly on PostgreSQL and MySQL so custom PKs
+        // emit `.pk = "..."` and PK mirror indexes aren't misclassified as `.Unique()`.
+        try markExistingPrimaryKeys(allocator, drv, tname, &tbl);
+
         var idxs = try introspect.getExistingIndexes(allocator, drv, tname);
         defer introspect.freeExistingIndexes(allocator, &idxs);
         for (idxs.items) |ei| {
             if (!ei.columns_comparable or ei.columns.len == 0) continue;
-            // Skip single-column PK mirror indexes.
+            // Skip primary-key mirror indexes (both single and composite).
+            if (ei.unique and isPrimaryKeyMirror(&tbl, ei.columns)) continue;
+            // Fold single-column unique index into `.Unique()` on the field.
             if (ei.unique and ei.columns.len == 1) {
                 if (findCol(&tbl, ei.columns[0])) |c| {
                     if (c.primary_key) continue;
@@ -253,6 +267,69 @@ pub fn listExistingTables(allocator: std.mem.Allocator, drv: sql_driver.Driver) 
     }
     if (rows.nextError()) |err| return err;
     return list;
+}
+
+fn pgArrayUdtToSqlTypeAlloc(allocator: std.mem.Allocator, udt_name: []const u8) ![]u8 {
+    const elem = udt_name[1..];
+    const mapped: []const u8 = if (std.ascii.eqlIgnoreCase(elem, "int2"))
+        "smallint"
+    else if (std.ascii.eqlIgnoreCase(elem, "int4"))
+        "integer"
+    else if (std.ascii.eqlIgnoreCase(elem, "int8"))
+        "bigint"
+    else if (std.ascii.eqlIgnoreCase(elem, "float4"))
+        "real"
+    else if (std.ascii.eqlIgnoreCase(elem, "float8"))
+        "double precision"
+    else if (std.ascii.eqlIgnoreCase(elem, "bool"))
+        "boolean"
+    else
+        elem;
+    return allocator.print("{s}[]", .{mapped});
+}
+
+fn markExistingPrimaryKeys(
+    allocator: std.mem.Allocator,
+    drv: sql_driver.Driver,
+    table_name: []const u8,
+    tbl: *ParsedTable,
+) !void {
+    _ = allocator;
+    const query_sql = switch (drv.dialect().kind()) {
+        .sqlite, .unknown => return,
+        .postgres => "SELECT a.attname FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) WHERE i.indisprimary AND c.relname = $1 AND n.nspname = current_schema()",
+        .mysql => "SELECT column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'PRIMARY' ORDER BY seq_in_index",
+    };
+
+    var rows = try drv.query(query_sql, &.{.{ .string = table_name }});
+    defer rows.deinit();
+    while (rows.next()) |row| {
+        const col_name = row.getText(0) orelse continue;
+        if (findCol(tbl, col_name)) |c| {
+            c.primary_key = true;
+            c.nullable = false;
+        }
+    }
+    if (rows.nextError()) |err| return err;
+}
+
+fn isPrimaryKeyMirror(tbl: *const ParsedTable, idx_cols: []const []const u8) bool {
+    var pk_count: usize = 0;
+    for (tbl.columns.items) |*col| {
+        if (col.primary_key) pk_count += 1;
+    }
+    if (pk_count == 0 or idx_cols.len != pk_count) return false;
+    for (idx_cols) |cname| {
+        var matched = false;
+        for (tbl.columns.items) |*col| {
+            if (col.primary_key and std.ascii.eqlIgnoreCase(col.name, cname)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
 }
 
 // ------------------------------------------------------------------
@@ -335,15 +412,13 @@ const Lexer = struct {
                 return .{ .kind = .rparen, .text = self.src[start..self.pos] };
             },
             '[' => {
-                // SQLite/MSSQL bracketed ident `[col]` vs PG array `[]`
-                if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == ']') {
-                    self.pos += 1;
-                    return .{ .kind = .lbracket, .text = self.src[start..self.pos] };
-                }
-                if (std.mem.indexOfScalarPos(u8, self.src, self.pos + 1, ']')) |end_idx| {
-                    const inner = self.src[self.pos + 1 .. end_idx];
-                    self.pos = end_idx + 1;
-                    return .{ .kind = .quoted_ident, .text = inner };
+                // SQLite/MSSQL bracketed ident `[col]` vs PG array `[]` / `INTEGER[3]`
+                if (self.pos + 1 < self.src.len and (std.ascii.isAlphabetic(self.src[self.pos + 1]) or self.src[self.pos + 1] == '_')) {
+                    if (std.mem.indexOfScalarPos(u8, self.src, self.pos + 1, ']')) |end_idx| {
+                        const inner = self.src[self.pos + 1 .. end_idx];
+                        self.pos = end_idx + 1;
+                        return .{ .kind = .quoted_ident, .text = inner };
+                    }
                 }
                 self.pos += 1;
                 return .{ .kind = .lbracket, .text = self.src[start..self.pos] };
@@ -674,8 +749,9 @@ fn parseTableBody(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable) 
             continue;
         }
 
-        // Table-level constraints & MySQL inline indexes
-        if (p.kind == .word and isTableConstraintLead(p.text)) {
+        // Table-level constraints & MySQL inline indexes (disambiguated from
+        // columns named `key`, `index`, `check`, `unique`, etc. via lookahead).
+        if (looksLikeTableConstraint(lex)) {
             try parseTableConstraint(allocator, lex, tbl);
             skipToCommaOrClose(lex);
             continue;
@@ -691,16 +767,75 @@ fn parseTableBody(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable) 
     }
 }
 
-fn isTableConstraintLead(w: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(w, "CONSTRAINT") or
-        std.ascii.eqlIgnoreCase(w, "PRIMARY") or
+fn looksLikeTableConstraint(lex: *Lexer) bool {
+    const saved = lex.pos;
+    defer lex.pos = saved;
+
+    const first = lex.next();
+    if (first.kind != .word) return false;
+
+    if (std.ascii.eqlIgnoreCase(first.text, "CONSTRAINT")) {
+        var next_t = lex.next();
+        if (next_t.kind == .word or next_t.kind == .quoted_ident) {
+            if (isPostConstraintKeyword(next_t.text)) return true;
+            next_t = lex.next();
+        }
+        return next_t.kind == .word and isPostConstraintKeyword(next_t.text);
+    }
+    if (std.ascii.eqlIgnoreCase(first.text, "PRIMARY") or std.ascii.eqlIgnoreCase(first.text, "FOREIGN")) {
+        const next_t = lex.next();
+        return next_t.kind == .word and std.ascii.eqlIgnoreCase(next_t.text, "KEY");
+    }
+    if (std.ascii.eqlIgnoreCase(first.text, "CHECK")) {
+        return lex.next().kind == .lparen;
+    }
+    if (std.ascii.eqlIgnoreCase(first.text, "UNIQUE")) {
+        const next_t = lex.next();
+        if (next_t.kind == .lparen) return true;
+        if (next_t.kind == .word and (std.ascii.eqlIgnoreCase(next_t.text, "INDEX") or std.ascii.eqlIgnoreCase(next_t.text, "KEY"))) {
+            return true;
+        }
+        if (next_t.kind == .word or next_t.kind == .quoted_ident) {
+            return followsIndexTarget(lex);
+        }
+        return false;
+    }
+    if (std.ascii.eqlIgnoreCase(first.text, "FULLTEXT") or std.ascii.eqlIgnoreCase(first.text, "SPATIAL")) {
+        _ = lex.eatKeyword("INDEX") or lex.eatKeyword("KEY");
+        const next_t = lex.next();
+        if (next_t.kind == .lparen) return true;
+        if (next_t.kind == .word or next_t.kind == .quoted_ident) {
+            return followsIndexTarget(lex);
+        }
+        return false;
+    }
+    if (std.ascii.eqlIgnoreCase(first.text, "INDEX") or std.ascii.eqlIgnoreCase(first.text, "KEY")) {
+        const next_t = lex.next();
+        if (next_t.kind == .lparen) return true;
+        if (next_t.kind == .word or next_t.kind == .quoted_ident) {
+            return followsIndexTarget(lex);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn isPostConstraintKeyword(w: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(w, "PRIMARY") or
         std.ascii.eqlIgnoreCase(w, "UNIQUE") or
         std.ascii.eqlIgnoreCase(w, "FOREIGN") or
         std.ascii.eqlIgnoreCase(w, "CHECK") or
-        std.ascii.eqlIgnoreCase(w, "INDEX") or
-        std.ascii.eqlIgnoreCase(w, "KEY") or
-        std.ascii.eqlIgnoreCase(w, "FULLTEXT") or
-        std.ascii.eqlIgnoreCase(w, "SPATIAL");
+        std.ascii.eqlIgnoreCase(w, "EXCLUDE");
+}
+
+/// True when the tokens after an index name look like `(<col>, ...)` or
+/// `USING <method> (...)`, and NOT a column type like `VARCHAR(64)`.
+fn followsIndexTarget(lex: *Lexer) bool {
+    const after = lex.next();
+    if (after.kind == .word and std.ascii.eqlIgnoreCase(after.text, "USING")) return true;
+    if (after.kind != .lparen) return false;
+    const inner = lex.next();
+    return inner.kind == .word or inner.kind == .quoted_ident;
 }
 
 fn skipToCommaOrClose(lex: *Lexer) void {
@@ -848,7 +983,7 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
                     try type_buf.appendSlice(allocator, ", ");
                 } else if (inner.kind == .string) {
                     if (is_enum and depth == 1) {
-                        const ev = try allocator.dupe(u8, inner.text);
+                        const ev = try unescapeSqlStringAlloc(allocator, inner.text);
                         {
                             errdefer allocator.free(ev);
                             try enum_vals.append(allocator, ev);
@@ -864,6 +999,10 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
             continue;
         }
         if (tok.kind == .lbracket or tok.kind == .rbracket) {
+            try type_buf.appendSlice(allocator, tok.text);
+            continue;
+        }
+        if (tok.kind == .number and type_buf.items.len > 0 and type_buf.items[type_buf.items.len - 1] == '[') {
             try type_buf.appendSlice(allocator, tok.text);
             continue;
         }
@@ -926,9 +1065,13 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
             var ref_col: []const u8 = "id";
             if (lex.peek().kind == .lparen) {
                 _ = lex.next();
-                const rt = lex.next();
-                if (rt.kind == .word or rt.kind == .quoted_ident) ref_col = rt.text;
-                lex.skipBalancedParens();
+                if (lex.peek().kind == .rparen) {
+                    _ = lex.next();
+                } else {
+                    const rt = lex.next();
+                    if (rt.kind == .word or rt.kind == .quoted_ident) ref_col = rt.text;
+                    lex.skipBalancedParens();
+                }
             }
             const col_copy = try allocator.dupe(u8, col.name);
             errdefer allocator.free(col_copy);
@@ -969,6 +1112,35 @@ fn parseColumnDef(allocator: std.mem.Allocator, lex: *Lexer, tbl: *ParsedTable, 
     try tbl.columns.append(allocator, col);
 }
 
+fn unescapeSqlStringAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\'' and i + 1 < raw.len and raw[i + 1] == '\'') {
+            out.appendAssumeCapacity('\'');
+            i += 2;
+        } else if (raw[i] == '\\' and i + 1 < raw.len) {
+            const next_ch = raw[i + 1];
+            const decoded: u8 = switch (next_ch) {
+                '\'' => '\'',
+                '\\' => '\\',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                else => next_ch,
+            };
+            out.appendAssumeCapacity(decoded);
+            i += 2;
+        } else {
+            out.appendAssumeCapacity(raw[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn parseColumnDefaultFromLexer(allocator: std.mem.Allocator, lex: *Lexer) !DefaultVal {
     const tok = lex.next();
     switch (tok.kind) {
@@ -979,15 +1151,10 @@ fn parseColumnDefaultFromLexer(allocator: std.mem.Allocator, lex: *Lexer) !Defau
                 if (lex.peek().kind == .other and std.mem.eql(u8, lex.peek().text, ":")) _ = lex.next();
                 _ = lex.next();
             }
-            return .{ .string = try allocator.dupe(u8, tok.text) };
+            return .{ .string = try unescapeSqlStringAlloc(allocator, tok.text) };
         },
         .number => {
-            if (std.mem.indexOfScalar(u8, tok.text, '.') != null) {
-                if (std.fmt.parseFloat(f64, tok.text)) |f| return .{ .float = f } else |_| {}
-            } else {
-                if (std.fmt.parseInt(i64, tok.text, 10)) |i| return .{ .int = i } else |_| {}
-            }
-            return .{ .expr = try allocator.dupe(u8, tok.text) };
+            return .{ .number = try allocator.dupe(u8, tok.text) };
         },
         .word => {
             if (std.ascii.eqlIgnoreCase(tok.text, "TRUE")) return .{ .bool = true };
@@ -1073,8 +1240,12 @@ fn classifySqlType(col: *const ParsedColumn) MappedField {
     if (col.vector_dims != null) return .vector_;
 
     const raw = std.mem.trim(u8, col.raw_type, " ");
-    // PostgreSQL array types (`integer[]`, `text[]`, `ARRAY`)
-    if (std.mem.endsWith(u8, raw, "[]") or std.ascii.eqlIgnoreCase(raw, "ARRAY")) return .other_;
+    // PostgreSQL array types (`integer[]`, `integer[3]`, `text[]`, `ARRAY`)
+    if ((std.mem.indexOfScalar(u8, raw, '[') != null and std.mem.endsWith(u8, raw, "]")) or
+        std.ascii.eqlIgnoreCase(raw, "ARRAY"))
+    {
+        return .other_;
+    }
 
     // Base type name before `(`
     const head = if (std.mem.indexOfScalar(u8, raw, '(')) |lp|
@@ -1174,7 +1345,8 @@ fn classifySqlType(col: *const ParsedColumn) MappedField {
         std.ascii.eqlIgnoreCase(head, "CIDR") or
         std.ascii.eqlIgnoreCase(head, "TSVECTOR") or
         std.ascii.eqlIgnoreCase(head, "CITEXT") or
-        std.ascii.eqlIgnoreCase(head, "XML"))
+        std.ascii.eqlIgnoreCase(head, "XML") or
+        std.ascii.eqlIgnoreCase(head, "VECTOR"))
     {
         return .other_;
     }
@@ -1187,9 +1359,12 @@ fn toPascalCaseAlloc(allocator: std.mem.Allocator, snake: []const u8) ![]u8 {
     errdefer out.deinit(allocator);
     var cap_next = true;
     for (snake) |ch| {
-        if (ch == '_' or ch == '-' or ch == ' ') {
+        if (!std.ascii.isAlphanumeric(ch)) {
             cap_next = true;
             continue;
+        }
+        if (out.items.len == 0 and std.ascii.isDigit(ch)) {
+            try out.append(allocator, 'T');
         }
         if (cap_next) {
             try out.append(allocator, std.ascii.toUpper(ch));
@@ -1200,6 +1375,43 @@ fn toPascalCaseAlloc(allocator: std.mem.Allocator, snake: []const u8) ![]u8 {
     }
     if (out.items.len == 0) try out.appendSlice(allocator, "Entity");
     return out.toOwnedSlice(allocator);
+}
+
+fn isReservedTopLevelIdent(name: []const u8) bool {
+    return std.mem.eql(u8, name, "zent") or
+        std.mem.eql(u8, name, "field") or
+        std.mem.eql(u8, name, "index") or
+        std.mem.eql(u8, name, "Schema") or
+        std.mem.eql(u8, name, "AllSchemas");
+}
+
+fn hasName(list: []const []u8, candidate: []const u8) bool {
+    for (list) |existing| {
+        if (std.mem.eql(u8, existing, candidate)) return true;
+    }
+    return false;
+}
+
+fn uniqueEntityNameAlloc(
+    allocator: std.mem.Allocator,
+    raw_table_name: []const u8,
+    existing: []const []u8,
+) ![]u8 {
+    var base = try toPascalCaseAlloc(allocator, raw_table_name);
+    if (isReservedTopLevelIdent(base)) {
+        const old = base;
+        defer allocator.free(old);
+        base = try allocator.print("{s}Entity", .{old});
+    }
+    if (!hasName(existing, base)) return base;
+
+    defer allocator.free(base);
+    var suffix: usize = 2;
+    while (true) : (suffix += 1) {
+        const cand = try allocator.print("{s}_{d}", .{ base, suffix });
+        if (!hasName(existing, cand) and !isReservedTopLevelIdent(cand)) return cand;
+        allocator.free(cand);
+    }
 }
 
 fn toSnakeCaseAlloc(allocator: std.mem.Allocator, pascal: []const u8) ![]u8 {
@@ -1263,7 +1475,7 @@ pub fn emitZigSchemas(allocator: std.mem.Allocator, tables: []const ParsedTable,
     }
 
     for (tables) |*tbl| {
-        const entity_name = try toPascalCaseAlloc(allocator, tbl.name);
+        const entity_name = try uniqueEntityNameAlloc(allocator, tbl.name, entity_names.items);
         {
             errdefer allocator.free(entity_name);
             try entity_names.append(allocator, entity_name);
@@ -1465,24 +1677,32 @@ fn emitFieldExpr(
         .bool => |b| if (mapped == .bool_) {
             try out.appendSlice(allocator, if (b) ".Default(true)" else ".Default(false)");
         },
-        .int => |v| switch (mapped) {
+        .number => |raw_num| switch (mapped) {
             .int_ => {
-                const d = try allocator.print(".Default(@as(i64, {d}))", .{v});
-                defer allocator.free(d);
-                try out.appendSlice(allocator, d);
+                if (std.fmt.parseInt(i64, raw_num, 10)) |v| {
+                    const d = try allocator.print(".Default(@as(i64, {d}))", .{v});
+                    defer allocator.free(d);
+                    try out.appendSlice(allocator, d);
+                } else |_| {}
             },
-            .bool_ => try out.appendSlice(allocator, if (v != 0) ".Default(true)" else ".Default(false)"),
+            .bool_ => {
+                if (std.fmt.parseInt(i64, raw_num, 10)) |v| {
+                    try out.appendSlice(allocator, if (v != 0) ".Default(true)" else ".Default(false)");
+                } else |_| {}
+            },
             .float_ => {
-                const d = try allocator.print(".Default(@as(f64, {d}.0))", .{v});
-                defer allocator.free(d);
-                try out.appendSlice(allocator, d);
+                if (std.fmt.parseFloat(f64, raw_num)) |v| {
+                    const d = try allocator.print(".Default(@as(f64, {d}))", .{v});
+                    defer allocator.free(d);
+                    try out.appendSlice(allocator, d);
+                } else |_| {}
+            },
+            .decimal_ => {
+                try out.appendSlice(allocator, ".Default(");
+                try appendEscapedZigString(out, allocator, raw_num);
+                try out.append(allocator, ')');
             },
             else => {},
-        },
-        .float => |v| if (mapped == .float_) {
-            const d = try allocator.print(".Default(@as(f64, {d}))", .{v});
-            defer allocator.free(d);
-            try out.appendSlice(allocator, d);
         },
         .string => |s| switch (mapped) {
             .string_, .enum_, .decimal_ => {
@@ -1595,4 +1815,46 @@ test "reverse: generateFromSql leaks zero memory on any allocation failure" {
             alloc.free(out);
         }
     }.run, .{});
+}
+
+test "reverse: edge cases — keyword column names, escaped defaults, sized PG arrays, unquoted DECIMAL default, reserved/duplicate table names" {
+    const allocator = std.testing.allocator;
+    const ddl =
+        \\CREATE TABLE "schema" (
+        \\  id BIGINT PRIMARY KEY,
+        \\  key VARCHAR(64) NOT NULL UNIQUE DEFAULT 'it''s',
+        \\  index INTEGER NOT NULL DEFAULT 0,
+        \\  check_note TEXT REFERENCES other(),
+        \\  amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+        \\  dims INTEGER[3]
+        \\);
+        \\CREATE TABLE "2025_events" (
+        \\  id INTEGER PRIMARY KEY,
+        \\  name TEXT NOT NULL
+        \\);
+        \\CREATE TABLE user_log (id INTEGER PRIMARY KEY, msg TEXT);
+        \\CREATE TABLE "user-log" (id INTEGER PRIMARY KEY, msg TEXT);
+    ;
+
+    const zig_src = try generateFromSql(allocator, ddl, .{});
+    defer allocator.free(zig_src);
+
+    // Reserved top-level name `Schema` renamed to `SchemaEntity` with `.table_name = "schema"`
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const SchemaEntity = Schema(\"SchemaEntity\", .{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, ".table_name = \"schema\",") != null);
+    // Columns named `key` and `index` preserved (not eaten as MySQL table constraints!)
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.String(\"key\").VarChar(64).Unique().Default(\"it's\"),") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Int(\"index\").Default(@as(i64, 0)),") != null);
+    // Empty `REFERENCES other()` did not swallow remaining columns
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Text(\"check_note\").Optional(),") != null);
+    // Unquoted DECIMAL numeric default keeps exact scale
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Decimal(\"amount\").Default(\"0.00\"),") != null);
+    // PG sized array `INTEGER[3]` mapped to field.Other
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "field.Other(\"dims\", \"INTEGER[3]\").Optional(),") != null);
+    // Leading-digit table prefixed with `T` and duplicate PascalCase names disambiguated
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const T2025Events = Schema(\"T2025Events\", .{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, ".table_name = \"2025_events\",") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const UserLog = Schema(\"UserLog\", .{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const UserLog_2 = Schema(\"UserLog_2\", .{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const AllSchemas = .{ SchemaEntity, T2025Events, UserLog, UserLog_2 };") != null);
 }

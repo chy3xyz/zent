@@ -81,6 +81,10 @@ pub fn run(
         try err.writeAll("gen_schema: run 'gen_schema --help' for usage\n");
         return exit_usage;
     }
+    if (dsn != null and (files.items.len > 0 or inline_sql.items.len > 0)) {
+        try err.writeAll("gen_schema: cannot combine --dsn with SQL files or --sql\n");
+        return exit_usage;
+    }
 
     const zig_src = if (dsn) |uri| blk: {
         var conn = connectFromDsn(gpa, uri) catch |e| {
@@ -173,10 +177,13 @@ fn connectFromDsn(allocator: std.mem.Allocator, dsn: []const u8) !AnyDriver {
 }
 
 fn connectMysqlUri(allocator: std.mem.Allocator, rest: []const u8) !MySQLDriver {
-    // Minimal `user:pass@host:port/dbname` parser.
-    const at_pos = std.mem.lastIndexOfScalar(u8, rest, '@') orelse return error.InvalidDsn;
-    const auth = rest[0..at_pos];
-    const host_db = rest[at_pos + 1 ..];
+    // Minimal `[user[:pass]@]host[:port]/dbname` parser.
+    var auth: []const u8 = "";
+    var host_db: []const u8 = rest;
+    if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at_pos| {
+        auth = rest[0..at_pos];
+        host_db = rest[at_pos + 1 ..];
+    }
     const slash = std.mem.indexOfScalar(u8, host_db, '/') orelse return error.InvalidDsn;
     const host_port = host_db[0..slash];
     const db_part = host_db[slash + 1 ..];

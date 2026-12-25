@@ -5960,11 +5960,14 @@ test "PostgreSQL: COPY FROM STDIN bulk ingestion and streaming CopyIn round-trip
     const inserted = try drv.copyFrom("zent_pg_copy_test", &cols, &batch);
     try testing.expectEqual(@as(usize, 2), inserted);
 
-    // Streaming CopyIn for a third row
+    // Dotted column names are rejected before issuing COPY
+    try testing.expectError(error.QueryFailed, drv.beginCopyIn("zent_pg_copy_test", &.{"zent_pg_copy_test.id"}));
+
+    // Streaming CopyIn for a third row (including an extreme-magnitude float)
     {
         var stream = try drv.beginCopyIn("zent_pg_copy_test", &cols);
         defer stream.deinit();
-        try stream.writeRow(&.{ .{ .int = 3 }, .{ .bool = true }, .{ .float = 1.25 }, .{ .string = "streamed" }, .{ .bytes = "ok" } });
+        try stream.writeRow(&.{ .{ .int = 3 }, .{ .bool = true }, .{ .float = 1e100 }, .{ .string = "streamed" }, .{ .bytes = "ok" } });
         try testing.expectEqual(@as(usize, 1), try stream.finish());
     }
 
@@ -5995,9 +5998,36 @@ test "PostgreSQL: COPY FROM STDIN bulk ingestion and streaming CopyIn round-trip
 
     const row3 = rows.next() orelse return error.NoRow;
     try testing.expectEqual(@as(?i64, 3), row3.getInt(0));
+    try testing.expectApproxEqRel(@as(f64, 1e100), row3.getFloat(2).?, 1e-9);
     try testing.expectEqualStrings("streamed", row3.getText(3).?);
     try testing.expectEqualSlices(u8, "ok", row3.getBlob(4).?);
 
     try testing.expect(rows.next() == null);
     try testing.expect(rows.nextError() == null);
+}
+
+test "PostgreSQL: reverse.generateFromDriver preserves custom PK and PG array types" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+    if (isHeliosDB(&drv)) return error.SkipZigTest;
+
+    _ = try drv.exec("DROP TABLE IF EXISTS zent_rev_orders", &.{});
+    _ = try drv.exec(
+        \\CREATE TABLE zent_rev_orders (
+        \\  order_id UUID PRIMARY KEY,
+        \\  tags TEXT[],
+        \\  total NUMERIC(12, 2) NOT NULL
+        \\)
+    , &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS zent_rev_orders", &.{}) catch {};
+
+    const zig_src = try zent.migrate.reverse.generateFromDriver(allocator, drv.asDriver(), .{});
+    defer allocator.free(zig_src);
+
+    try testing.expect(std.mem.indexOf(u8, zig_src, "pub const ZentRevOrders = Schema(\"ZentRevOrders\", .{") != null);
+    try testing.expect(std.mem.indexOf(u8, zig_src, ".pk = \"order_id\",") != null);
+    try testing.expect(std.mem.indexOf(u8, zig_src, "field.UUID(\"order_id\"),") != null);
+    try testing.expect(std.mem.indexOf(u8, zig_src, "field.Other(\"tags\", \"text[]\").Optional(),") != null);
+    try testing.expect(std.mem.indexOf(u8, zig_src, "field.Decimal(\"total\"),") != null);
 }

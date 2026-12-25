@@ -1074,6 +1074,8 @@ pub const PostgresDriver = struct {
         if (columns.len == 0) return error.QueryFailed;
         sql_ident.validateIdent(table) catch return error.QueryFailed;
         for (columns) |col| {
+            // Column names in `COPY t (col, ...)` must be unqualified single identifiers.
+            if (std.mem.indexOfScalar(u8, col, '.') != null) return error.QueryFailed;
             sql_ident.validateIdent(col) catch return error.QueryFailed;
         }
 
@@ -1670,7 +1672,9 @@ const PostgresRows = struct {
     /// length source stays its own. A `bytea` reaches either one as its text
     /// form and is decoded on top of it (`decodedBytea`).
     fn textOf(self: *PostgresRows, index: usize) ?[]const u8 {
+        if (self.num_fields <= 0 or index >= @as(usize, @intCast(self.num_fields))) return null;
         const row = self.currentRow();
+        if (row < 0 or row >= self.num_rows) return null;
         const col: c_int = @intCast(index);
         if (c.PQgetisnull(self.result, row, col) != 0) return null;
         const val = c.PQgetvalue(self.result, row, col);
@@ -1774,7 +1778,7 @@ const PostgresRows = struct {
             700, 701 => {
                 const v = decodeBinaryFloat(oid, raw) orelse return null;
                 var tmp: [64]u8 = undefined;
-                const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch return null;
+                const s = formatPgFloat(v, &tmp);
                 return self.copyToScratch(index, s);
             },
             2950 => { // UUIDOID
@@ -2512,9 +2516,22 @@ fn civilFromPgDays(pg_days: i64) CivilDate {
     return .{ .year = year, .month = m, .day = d };
 }
 
+fn formatPgFloat(v: f64, buf: *[64]u8) []const u8 {
+    if (std.math.isNan(v)) return "NaN";
+    if (std.math.isPositiveInf(v)) return "Infinity";
+    if (std.math.isNegativeInf(v)) return "-Infinity";
+    const av = @abs(v);
+    if (av != 0 and (av >= 1e15 or av < 1e-4)) {
+        return std.fmt.bufPrint(buf, "{e}", .{v}) catch unreachable;
+    }
+    return std.fmt.bufPrint(buf, "{d}", .{v}) catch std.fmt.bufPrint(buf, "{e}", .{v}) catch unreachable;
+}
+
 fn formatBinaryDate(raw: []const u8, buf: *[16]u8) ?[]const u8 {
     if (raw.len != 4) return null;
     const days = std.mem.readInt(i32, raw[0..4], .big);
+    if (days == std.math.maxInt(i32)) return "infinity";
+    if (days == std.math.minInt(i32)) return "-infinity";
     const dt = civilFromPgDays(@as(i64, days));
     if (dt.year < 0) return null;
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(dt.year)), dt.month, dt.day }) catch null;
@@ -2542,6 +2559,8 @@ fn formatBinaryTime(raw: []const u8, buf: *[24]u8) ?[]const u8 {
 fn formatBinaryTimestamp(raw: []const u8, is_tz: bool, buf: *[40]u8) ?[]const u8 {
     if (raw.len != 8) return null;
     const us = std.mem.readInt(i64, raw[0..8], .big);
+    if (us == std.math.maxInt(i64)) return "infinity";
+    if (us == std.math.minInt(i64)) return "-infinity";
     const us_per_day: i64 = 86_400_000_000;
     const days = @divFloor(us, us_per_day);
     const rem: u64 = @intCast(@mod(us, us_per_day));
@@ -2596,6 +2615,15 @@ fn appendBinaryNumeric(
     }
     if (sign != 0x0000 and sign != 0x4000) return error.InvalidNumeric;
     if (raw.len < 8 + ndigits * 2) return error.InvalidNumeric;
+
+    // Validate all base-10000 groups up front so malformed packets return
+    // `error.InvalidNumeric` instead of overflowing `[4]u8`.
+    for (0..ndigits) |idx| {
+        const off = 8 + idx * 2;
+        if (std.mem.readInt(u16, raw[off..][0..2], .big) >= 10000) {
+            return error.InvalidNumeric;
+        }
+    }
 
     if (sign == 0x4000 and ndigits > 0) try out.append(allocator, '-');
 
@@ -2714,17 +2742,8 @@ pub fn appendCopyTextRow(
                 try buf.appendSlice(allocator, s);
             },
             .float => |v| {
-                if (std.math.isNan(v)) {
-                    try buf.appendSlice(allocator, "NaN");
-                } else if (std.math.isPositiveInf(v)) {
-                    try buf.appendSlice(allocator, "Infinity");
-                } else if (std.math.isNegativeInf(v)) {
-                    try buf.appendSlice(allocator, "-Infinity");
-                } else {
-                    var tmp: [64]u8 = undefined;
-                    const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch unreachable;
-                    try buf.appendSlice(allocator, s);
-                }
+                var tmp: [64]u8 = undefined;
+                try buf.appendSlice(allocator, formatPgFloat(v, &tmp));
             },
             .string => |s| {
                 for (s) |ch| {
@@ -2788,13 +2807,17 @@ test "Postgres binary decoders: bool, int2/4/8/oid, float4/8, uuid, date, time, 
     var uuid_buf: [36]u8 = undefined;
     try std.testing.expectEqualStrings("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", formatBinaryUuid(&uuid_bytes, &uuid_buf).?);
 
-    // date: PG epoch 2000-01-01 = 0; 2025-01-15 = 9146 days
+    // date: PG epoch 2000-01-01 = 0; 2025-01-15 = 9146 days; infinity/-infinity sentinels
     var d_buf: [16]u8 = undefined;
     var d0: [4]u8 = undefined;
     std.mem.writeInt(i32, &d0, 0, .big);
     try std.testing.expectEqualStrings("2000-01-01", formatBinaryDate(&d0, &d_buf).?);
     std.mem.writeInt(i32, &d0, 9146, .big);
     try std.testing.expectEqualStrings("2025-01-15", formatBinaryDate(&d0, &d_buf).?);
+    std.mem.writeInt(i32, &d0, std.math.maxInt(i32), .big);
+    try std.testing.expectEqualStrings("infinity", formatBinaryDate(&d0, &d_buf).?);
+    std.mem.writeInt(i32, &d0, std.math.minInt(i32), .big);
+    try std.testing.expectEqualStrings("-infinity", formatBinaryDate(&d0, &d_buf).?);
 
     // time: 10:30:05.25
     var t_buf: [24]u8 = undefined;
@@ -2802,12 +2825,16 @@ test "Postgres binary decoders: bool, int2/4/8/oid, float4/8, uuid, date, time, 
     std.mem.writeInt(i64, &t0, ((10 * 3600 + 30 * 60 + 5) * 1_000_000) + 250_000, .big);
     try std.testing.expectEqualStrings("10:30:05.25", formatBinaryTime(&t0, &t_buf).?);
 
-    // timestamp & timestamptz (including pre-2000 negative us: 1999-12-31 23:59:59)
+    // timestamp & timestamptz (including pre-2000 negative us and +/-infinity sentinels)
     var ts_buf: [40]u8 = undefined;
     std.mem.writeInt(i64, &t0, -1_000_000, .big);
     try std.testing.expectEqualStrings("1999-12-31 23:59:59+00", formatBinaryTimestamp(&t0, true, &ts_buf).?);
     std.mem.writeInt(i64, &t0, 0, .big);
     try std.testing.expectEqualStrings("2000-01-01 00:00:00", formatBinaryTimestamp(&t0, false, &ts_buf).?);
+    std.mem.writeInt(i64, &t0, std.math.maxInt(i64), .big);
+    try std.testing.expectEqualStrings("infinity", formatBinaryTimestamp(&t0, true, &ts_buf).?);
+    std.mem.writeInt(i64, &t0, std.math.minInt(i64), .big);
+    try std.testing.expectEqualStrings("-infinity", formatBinaryTimestamp(&t0, false, &ts_buf).?);
 
     // numeric: -12345.6700 (ndigits=3, weight=1, sign=0x4000, dscale=4, digits=[1, 2345, 6700])
     var num_wire: [14]u8 = undefined;
@@ -2834,6 +2861,24 @@ test "Postgres binary decoders: bool, int2/4/8/oid, float4/8, uuid, date, time, 
     num_out.clearRetainingCapacity();
     try appendBinaryNumeric(&num_out, std.testing.allocator, &small_wire);
     try std.testing.expectEqualStrings("0.0005", num_out.items);
+
+    // numeric: malformed base-10000 digit >= 10000 returns InvalidNumeric instead of panicking
+    var bad_wire: [10]u8 = undefined;
+    std.mem.writeInt(u16, bad_wire[0..2], 1, .big);
+    std.mem.writeInt(i16, bad_wire[2..4], 0, .big);
+    std.mem.writeInt(u16, bad_wire[4..6], 0, .big);
+    std.mem.writeInt(u16, bad_wire[6..8], 0, .big);
+    std.mem.writeInt(u16, bad_wire[8..10], 10000, .big);
+    num_out.clearRetainingCapacity();
+    try std.testing.expectError(error.InvalidNumeric, appendBinaryNumeric(&num_out, std.testing.allocator, &bad_wire));
+
+    // extreme float formatting never overflows or panics
+    var flt_buf: [64]u8 = undefined;
+    try std.testing.expect(std.mem.indexOfScalar(u8, formatPgFloat(1e100, &flt_buf), 'e') != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, formatPgFloat(-1e-100, &flt_buf), 'e') != null);
+    try std.testing.expectEqualStrings("NaN", formatPgFloat(std.math.nan(f64), &flt_buf));
+    try std.testing.expectEqualStrings("Infinity", formatPgFloat(std.math.inf(f64), &flt_buf));
+    try std.testing.expectEqualStrings("-Infinity", formatPgFloat(-std.math.inf(f64), &flt_buf));
 }
 
 test "Postgres COPY text format: escaping, NULL, scalars, bytea, and COPY SQL builder" {
@@ -2854,4 +2899,13 @@ test "Postgres COPY text format: escaping, NULL, scalars, bytea, and COPY SQL bu
         .{ .bytes = &.{ 0xde, 0xad, 0xbe, 0xef } },
     });
     try std.testing.expectEqualStrings("42\tt\t3.5\t\\N\ta\\tb\\nc\\\\d\\re\t\\\\xdeadbeef\n", row_buf.items);
+
+    // Extreme floats round-trip via scientific notation without panicking
+    row_buf.clearRetainingCapacity();
+    try appendCopyTextRow(&row_buf, alloc, &.{
+        .{ .float = 1e100 },
+        .{ .float = -1e-100 },
+        .{ .float = std.math.nan(f64) },
+    });
+    try std.testing.expect(std.mem.endsWith(u8, row_buf.items, "\tNaN\n"));
 }
