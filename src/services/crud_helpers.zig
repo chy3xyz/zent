@@ -375,7 +375,15 @@ pub fn isValidField(comptime info: graph_mod.TypeInfo, field_name: []const u8) b
 fn parseSortOptions(opts: anytype) !SortOptions {
     const T = @TypeOf(opts);
     if (T == SortOptions) return opts;
-    if (T == []const u8 or T == [:0]const u8) return .{ .sort_col = opts, .desc = false };
+    if (T == []const u8 or T == [:0]const u8 or T == []u8 or T == [:0]u8) {
+        return .{ .sort_col = opts, .desc = false };
+    }
+    if (@typeInfo(T) == .pointer) {
+        const ptr = @typeInfo(T).pointer;
+        if (ptr.size == .one and @typeInfo(ptr.child) == .array and @typeInfo(ptr.child).array.child == u8) {
+            return .{ .sort_col = opts[0..], .desc = false };
+        }
+    }
     if (@typeInfo(T) == .null) return .{};
     if (@typeInfo(T) == .@"struct") {
         var res = SortOptions{};
@@ -2715,4 +2723,10 @@ test "crud_helpers: increment and updateWithVersion quote SQL reserved-word colu
     };
     try withTx(&wrap, Cb{ .ran = &ran });
     try std.testing.expect(ran);
+}
+
+test "Pass 28 crud_helpers: parseSortOptions accepts string literals" {
+    const opts = try parseSortOptions("created_at");
+    try std.testing.expectEqualStrings("created_at", opts.sort_col.?);
+    try std.testing.expect(!opts.desc);
 }

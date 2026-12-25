@@ -602,14 +602,18 @@ fn dupeDeep(comptime T: type, v: T, arena: std.mem.Allocator) std.mem.Allocator.
             for (v, 0..) |item, i| out[i] = try dupeDeep(a.child, item, arena);
             return out;
         },
-        // A `field.JSONValue` document (`std.json.Value`) is a tree of
-        // arena-owned nodes and needs the recursive copy below; every other
-        // tagged union is copied by value, which is correct for an inline
-        // union with no arena-owned payload.
-        else => {
+        .@"union" => |u| {
             if (T == std.json.Value) return try dupeJsonDeep(v, arena);
+            if (u.tag_type != null) {
+                switch (v) {
+                    inline else => |payload, tag| {
+                        return @unionInit(T, @tagName(tag), try dupeDeep(@TypeOf(payload), payload, arena));
+                    },
+                }
+            }
             return v;
         },
+        else => return v,
     }
 }
 
@@ -727,7 +731,6 @@ pub fn dupeJsonInto(
 ) std.mem.Allocator.Error!?*std.heap.ArenaAllocator {
     const T = @TypeOf(self.*);
     if (comptime @hasField(T, "json_arena")) {
-        if (self.json_arena == null) return null;
         const arena = try allocator.create(std.heap.ArenaAllocator);
         errdefer allocator.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(allocator);

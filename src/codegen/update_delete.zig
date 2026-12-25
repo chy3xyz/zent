@@ -803,7 +803,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 const v: sql.Value = if (comptime is_int_pk)
                     .{ .int = row.getInt(0) orelse return error.DriverFailed }
                 else blk: {
-                    const s = row.getString(0) orelse return error.DriverFailed;
+                    const s = row.getText(0) orelse return error.DriverFailed;
                     const duped = try self.allocator.dupe(u8, s);
                     break :blk .{ .string = duped };
                 };
@@ -942,6 +942,10 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
 
             var builder = try sql.UpdateBuilder.initCapacity(self.allocator, self.driver.dialect(), info.table_name);
             defer builder.deinit();
+
+            if (comptime info.soft_delete) {
+                _ = try builder.where(sql.IsNull("deleted_at"));
+            }
 
             if (version_field) |vf| {
                 if (version_locked) {
@@ -1318,9 +1322,21 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
             _ = try builder.where(sql.EQ(pkColumn(info), .{ .int = id }));
             _ = try builder.where(sql.IsNotNull("deleted_at"));
             // The builder's own predicates, plus whatever the two passes above
-            // appended — the same set `execHardDelete` renders.
+            // appended — the same set `execHardDelete` renders, including
+            // scoping any `.has_neighbors_with` subquery against target privacy
+            // and interceptors.
+            var has_scope: HasScopeBuf = .{};
+            defer has_scope.deinit(self.allocator);
             for (self.predicates.items) |pred| {
-                _ = try builder.where(pred);
+                const scoped = try scopeHasNeighborsPred(
+                    infos,
+                    self.allocator,
+                    pred,
+                    &has_scope,
+                    self.privacy_ctx,
+                    self.interceptors,
+                );
+                _ = try builder.where(scoped);
             }
             const q = try builder.query();
             self.ensureDeadline();
@@ -1758,6 +1774,9 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
             }
             try self.runInterceptors(.update);
             if (self.b.rows.items.len == 0) return 0;
+            if (comptime info.soft_delete) {
+                try self.b.where(sql.IsNull("deleted_at"));
+            }
 
             var hook_ctx = HookContext{
                 .op = .update,

@@ -400,14 +400,19 @@ pub fn resolveGraphEdges(comptime infos: []const TypeInfo) []const TypeInfo {
                                 }
                             }
                         }
-                        // Detect M2M: only when this To edge has no explicit From inverse,
-                        // and the target has a To edge pointing back to us that itself has
-                        // no explicit From inverse on us. Without both guards, two entities
-                        // sharing both an O2M edge and an M2M edge overwrite the O2M edge
-                        // into .m2m.
-                        if (!found_from_inverse) {
+                        // Detect M2M: only when this To edge is non-unique and
+                        // has no explicit From inverse, and the target has a
+                        // distinct non-unique To edge pointing back to us that
+                        // itself has no explicit From inverse on us. Without
+                        // these guards, a self-referencing O2M edge matches
+                        // itself into a broken duplicate-column M2M, and a
+                        // `.Unique()` O2O edge gets overwritten into `.m2m`.
+                        if (!found_from_inverse and !e.unique) {
                             for (target_info.edges) |target_edge| {
-                                if (target_edge.kind == .to and std.mem.eql(u8, target_edge.target_name, info.name)) {
+                                if (target_edge.kind == .to and !target_edge.unique and
+                                    std.mem.eql(u8, target_edge.target_name, info.name) and
+                                    !(std.mem.eql(u8, target_info.name, info.name) and std.mem.eql(u8, target_edge.name, e.name)))
+                                {
                                     var target_has_from_inverse = false;
                                     for (info.edges) |my_edge| {
                                         if (my_edge.kind == .from and
@@ -547,7 +552,7 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
                     .sql_type = "INTEGER",
                     .optional = !e.required,
                     .nillable = false,
-                    .unique = e.relation == .o2o or e.unique,
+                    .unique = e.relation == .o2o,
                     .immutable = false,
                     .default = .none,
                     .validators = &.{},
@@ -597,7 +602,7 @@ fn addEdgeFields(comptime info: TypeInfo, comptime incoming: []const IncomingEdg
                         .sql_type = "INTEGER",
                         .optional = false,
                         .nillable = false,
-                        .unique = e.relation == .o2o or e.unique,
+                        .unique = e.relation == .o2o,
                         .immutable = false,
                         .default = .none,
                         .validators = &.{},
@@ -1382,4 +1387,35 @@ test "resolveGraphEdges and getEdgeFKColumn preserve O2M alongside M2M and honor
 
     const post_author_step = comptime buildEdgeStep(post_info.edges[0], post_info, user_info);
     try std.testing.expectEqualStrings("author_col", post_author_step.edge_columns[0]);
+}
+
+test "Pass 28 graph: M2O Unique From FK is non-unique and self-ref To is not M2M" {
+    const Owner = Schema("P28Owner", .{
+        .fields = &.{field_mod.String("name")},
+        .edges = &.{edge_mod.To("cars", "P28Car")},
+    });
+    const Car = Schema("P28Car", .{
+        .fields = &.{field_mod.String("model")},
+        .edges = &.{edge_mod.From("owner", "P28Owner").Ref("cars").Unique()},
+    });
+    const Node = Schema("P28Node", .{
+        .fields = &.{field_mod.String("label")},
+        .edges = &.{edge_mod.To("children", "P28Node")},
+    });
+    const g = comptime buildGraph(.{ Owner, Car, Node });
+    const car_info = g.types[1];
+    const node_info = g.types[2];
+
+    // Car.owner is M2O, so synthesized owner_id must NOT be unique.
+    var found_fk = false;
+    inline for (car_info.fields) |f| {
+        if (std.mem.eql(u8, f.name, "owner_id")) {
+            found_fk = true;
+            try std.testing.expect(!f.unique);
+        }
+    }
+    try std.testing.expect(found_fk);
+
+    // Self-referencing To("children", Node) must stay O2M, not become M2M.
+    try std.testing.expectEqual(edge_mod.Relation.o2m, node_info.edges[0].relation);
 }

@@ -319,7 +319,7 @@ pub fn tableFromTypeInfo(comptime info: TypeInfo) TableDef {
                         .name = fk_col_name,
                         .sql_type = "INTEGER",
                         .not_null = e.required,
-                        .unique = if (e.relation == .o2o) true else e.unique,
+                        .unique = e.relation == .o2o,
                     };
                     columns = columns ++ &[_]ColumnDef{col};
                 }
@@ -1005,7 +1005,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                         .name = fk_col_name,
                         .sql_type = "INTEGER",
                         .not_null = e.required,
-                        .unique = e.relation == .o2o or e.unique,
+                        .unique = e.relation == .o2o,
                     };
                     columns = columns ++ &[_]ColumnDef{col};
                 }
@@ -1081,7 +1081,7 @@ pub fn tableFromTypeInfoCrossRef(comptime info: TypeInfo, comptime all_infos: []
                                 .name = fk_col_name,
                                 .sql_type = "INTEGER",
                                 .not_null = true,
-                                .unique = e.relation == .o2o or e.unique,
+                                .unique = e.relation == .o2o,
                             };
                             columns = columns ++ &[_]ColumnDef{col};
                         }

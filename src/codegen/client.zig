@@ -865,10 +865,13 @@ fn queryTargetsImpl(
         // so the extra `__fk` is ignored; no name-based scan is needed.
         // Use `scanRowWithArena` when the target carries parsed JSON fields
         // (`json_arena`) so their parsed tree is owned and freed by `deinitEntity`.
-        var entity = if (comptime @hasField(TargetEntity, "json_arena"))
-            try sql_scan.scanRowWithArena(TargetEntity, allocator, row)
-        else
-            try sql_scan.scanRow(TargetEntity, allocator, row);
+        var entity = if (comptime @hasField(TargetEntity, "json_arena")) blk: {
+            const arena = try allocator.create(std.heap.ArenaAllocator);
+            errdefer allocator.destroy(arena);
+            arena.* = std.heap.ArenaAllocator.init(allocator);
+            errdefer arena.deinit();
+            break :blk try sql_scan.scanRowWithArena(TargetEntity, allocator, row, arena);
+        } else try sql_scan.scanRow(TargetEntity, allocator, row);
         errdefer deinitEntity(infos, target_info, &entity, allocator);
         try result.append(entity);
     }
