@@ -1390,19 +1390,27 @@ test "resolveGraphEdges and getEdgeFKColumn preserve O2M alongside M2M and honor
 }
 
 test "Pass 28 graph: M2O Unique From FK is non-unique and self-ref To is not M2M" {
-    const Owner = Schema("P28Owner", .{
-        .fields = &.{field_mod.String("name")},
-        .edges = &.{edge_mod.To("cars", "P28Car")},
-    });
-    const Car = Schema("P28Car", .{
-        .fields = &.{field_mod.String("model")},
-        .edges = &.{edge_mod.From("owner", "P28Owner").Ref("cars").Unique()},
-    });
-    const Node = Schema("P28Node", .{
-        .fields = &.{field_mod.String("label")},
-        .edges = &.{edge_mod.To("children", "P28Node")},
-    });
-    const g = comptime buildGraph(.{ Owner, Car, Node });
+    const S = struct {
+        const P28Owner = struct {
+            pub const schema_name = "P28Owner";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("name")};
+            pub const edges: []const edge_mod.Edge = &.{edge_mod.To("cars", P28Car)};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const P28Car = struct {
+            pub const schema_name = "P28Car";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("model")};
+            pub const edges: []const edge_mod.Edge = &.{edge_mod.From("owner", P28Owner).Ref("cars").Unique()};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+        const P28Node = struct {
+            pub const schema_name = "P28Node";
+            pub const fields: []const field_mod.Field = &.{field_mod.String("label")};
+            pub const edges: []const edge_mod.Edge = &.{edge_mod.To("children", @This())};
+            pub const indexes: []const index_mod.Index = &.{};
+        };
+    };
+    const g = comptime buildGraph(&.{ S.P28Owner, S.P28Car, S.P28Node });
     const car_info = g.types[1];
     const node_info = g.types[2];
 
