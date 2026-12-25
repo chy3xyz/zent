@@ -650,14 +650,15 @@ pub fn zigType(comptime field_type: FieldType, comptime custom_type: ?type) type
 /// A vector's text form is not a value: a malformed one is a `TypeMismatch`,
 /// the same member the scanner already uses for a column it cannot read.
 /// Elements are formatted with `{d}` — the shortest decimal that round-trips
-/// through `f32`. pgvector's element type is `float4`, so the round trip is
-/// exact for every finite `f32`; `inf`/`nan` are printed as `inf`/`nan`, which
-/// `strtof` (what `vector_in` parses with) reads back the same way.
-pub fn encodeVector(allocator: std.mem.Allocator, values: []const f32) error{OutOfMemory}![]u8 {
+/// through `f32`. pgvector's `vector_in` and `parseVectorAlloc` both reject
+/// non-finite floats (`NaN`, `+/-Inf`), so `encodeVector` fails closed with
+/// `error.InvalidVector` rather than emitting an unparseable literal.
+pub fn encodeVector(allocator: std.mem.Allocator, values: []const f32) error{ OutOfMemory, InvalidVector }![]u8 {
     var buf = std.array_list.Managed(u8).init(allocator);
     errdefer buf.deinit();
     try buf.append('[');
     for (values, 0..) |v, i| {
+        if (!std.math.isFinite(v)) return error.InvalidVector;
         if (i > 0) try buf.append(',');
         try buf.print("{d}", .{v});
     }

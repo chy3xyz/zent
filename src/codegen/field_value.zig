@@ -190,7 +190,10 @@ pub fn vectorTextAlloc(allocator: std.mem.Allocator, v: anytype, dims: usize) er
             if (ptr.size == .slice and ptr.child == f32) {
                 if (v.len != dims) return error.ValidationFailed;
                 for (v) |elem| if (!std.math.isFinite(elem)) return error.ValidationFailed;
-                return try field_mod.encodeVector(allocator, v);
+                return field_mod.encodeVector(allocator, v) catch |err| switch (err) {
+                    error.InvalidVector => return error.ValidationFailed,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
             }
             if (ptr.size == .one) {
                 if (@typeInfo(ptr.child) == .array) {
@@ -198,7 +201,10 @@ pub fn vectorTextAlloc(allocator: std.mem.Allocator, v: anytype, dims: usize) er
                         const values: []const f32 = v;
                         if (values.len != dims) return error.ValidationFailed;
                         for (values) |elem| if (!std.math.isFinite(elem)) return error.ValidationFailed;
-                        return try field_mod.encodeVector(allocator, values);
+                        return field_mod.encodeVector(allocator, values) catch |err| switch (err) {
+                            error.InvalidVector => return error.ValidationFailed,
+                            error.OutOfMemory => return error.OutOfMemory,
+                        };
                     }
                 }
             }

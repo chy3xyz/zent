@@ -1123,7 +1123,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             const step = comptime buildEdgeStep(edge, info, target_info);
             const order = sql.OrderExpr(struct {
                 fn gen(b: *sql.Builder) anyerror!void {
-                    try graph_neighbors.appendEdgeCount(b, step);
+                    try graph_neighbors.appendEdgeCountScoped(b, step, target_info.soft_delete);
                 }
             }.gen, desc);
             try self.order_terms.append(order);

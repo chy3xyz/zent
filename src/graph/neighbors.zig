@@ -427,6 +427,10 @@ pub fn appendHasNeighborsWith(b: *sql.Builder, step: Step, preds: []const sql.Pr
 /// `step.from_column`, so it must be used in a query where the source
 /// table is in scope (typically the same FROM clause).
 pub fn appendEdgeCount(b: *sql.Builder, step: Step) !void {
+    return appendEdgeCountScoped(b, step, false);
+}
+
+pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !void {
     const self_ref = std.mem.eql(u8, step.from_table, step.to_table);
     try b.writeString("(SELECT COUNT(*) FROM ");
     if (step.toEdgeOwner()) {
@@ -440,6 +444,7 @@ pub fn appendEdgeCount(b: *sql.Builder, step: Step) !void {
         try b.ident(step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
+        if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
     } else if (step.fromEdgeOwner()) {
         // FK lives in source table: COUNT(*) FROM target WHERE target.pk = source.fk
         try b.ident(step.to_table);
@@ -456,9 +461,28 @@ pub fn appendEdgeCount(b: *sql.Builder, step: Step) !void {
         try b.ident(step.from_table);
         try b.writeByte('.');
         try b.ident(step.edge_columns[0]);
+        if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
     } else {
-        // Via junction: COUNT(*) FROM junction WHERE junction.source_pk = source.pk
+        // Via junction: join target table when soft_delete is enabled so
+        // trashed neighbors are excluded from the count.
         try b.ident(step.edge_table);
+        if (soft_delete) {
+            try b.writeString(" INNER JOIN ");
+            try b.ident(step.to_table);
+            if (self_ref) try b.writeString(" __t");
+            try b.writeString(" ON ");
+            if (self_ref) {
+                try b.writeString("__t.");
+            } else {
+                try b.ident(step.to_table);
+                try b.writeByte('.');
+            }
+            try b.ident(step.to_column);
+            try b.writeString(" = ");
+            try b.ident(step.edge_table);
+            try b.writeByte('.');
+            try b.ident(step.targetPK());
+        }
         try b.writeString(" WHERE ");
         try b.ident(step.edge_table);
         try b.writeByte('.');
@@ -467,6 +491,7 @@ pub fn appendEdgeCount(b: *sql.Builder, step: Step) !void {
         try b.ident(step.from_table);
         try b.writeByte('.');
         try b.ident(step.from_column);
+        if (soft_delete) try writeHasSoftDelete(b, step, self_ref);
     }
     try b.writeByte(')');
 }

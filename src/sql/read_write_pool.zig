@@ -153,6 +153,26 @@ pub fn ReadWritePool(comptime D: type) type {
             _ = self.sticky_until_ms.rmw(.Max, until, .release);
         }
 
+        /// True when both `candidate` and `current` are single-UUID MySQL GTID
+        /// ranges for the same server UUID (`uuid:1-N` or `uuid:N`) and
+        /// `candidate`'s upper bound is `<= current`'s upper bound.
+        fn isOlderSingleUuidGtid(candidate: []const u8, current: []const u8) bool {
+            if (std.mem.indexOfScalar(u8, candidate, ',') != null) return false;
+            if (std.mem.indexOfScalar(u8, current, ',') != null) return false;
+            const c_colon = std.mem.indexOfScalar(u8, candidate, ':') orelse return false;
+            const k_colon = std.mem.indexOfScalar(u8, current, ':') orelse return false;
+            if (!std.mem.eql(u8, std.mem.trim(u8, candidate[0..c_colon], " \t\r\n"), std.mem.trim(u8, current[0..k_colon], " \t\r\n"))) return false;
+            const c_rest = std.mem.trim(u8, candidate[c_colon + 1 ..], " \t\r\n");
+            const k_rest = std.mem.trim(u8, current[k_colon + 1 ..], " \t\r\n");
+            if (std.mem.indexOfScalar(u8, c_rest, ':') != null) return false;
+            if (std.mem.indexOfScalar(u8, k_rest, ':') != null) return false;
+            const c_end_str = if (std.mem.indexOfScalar(u8, c_rest, '-')) |d| c_rest[d + 1 ..] else c_rest;
+            const k_end_str = if (std.mem.indexOfScalar(u8, k_rest, '-')) |d| k_rest[d + 1 ..] else k_rest;
+            const c_end = std.fmt.parseInt(u64, c_end_str, 10) catch return false;
+            const k_end = std.fmt.parseInt(u64, k_end_str, 10) catch return false;
+            return c_end <= k_end;
+        }
+
         fn parsePgLsn(s: []const u8) ?u64 {
             const slash = std.mem.indexOfScalar(u8, s, '/') orelse return null;
             const hi_s = s[0..slash];
@@ -227,6 +247,12 @@ pub fn ReadWritePool(comptime D: type) type {
                     }
                     self.lockWritePos();
                     defer self.unlockWritePos();
+                    // Monotonicity guard for single-source MySQL GTID sets
+                    // (`uuid:1-N`): do not let a slower concurrent writer
+                    // regress `write_pos` to an earlier transaction number.
+                    if (self.write_pos_len > 0 and isOlderSingleUuidGtid(text, self.write_pos[0..self.write_pos_len])) {
+                        return;
+                    }
                     @memcpy(self.write_pos[0..text.len], text);
                     self.write_pos_len = text.len;
                 },

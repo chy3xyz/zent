@@ -23,9 +23,25 @@ const use_libc_getrandom = builtin.link_libc and @TypeOf(std.c.getrandom) != voi
 
 /// Per-thread CSPRNG. Thread-local on purpose: the instance mutates on every
 /// draw, so one shared static would be a data race between threads.
+/// Also tracks the owning PID on POSIX so a `fork()` child re-seeds from OS
+/// entropy instead of duplicating the parent's UUID stream.
 threadlocal var csprng: ?std.Random.DefaultCsprng = null;
+threadlocal var csprng_pid: if (builtin.target.os.tag == .windows) void else std.c.pid_t =
+    if (builtin.target.os.tag == .windows) {} else 0;
 
 fn getRandom() std.Random {
+    if (comptime builtin.target.os.tag != .windows) {
+        const pid = std.c.getpid();
+        if (csprng != null and csprng_pid != pid) {
+            csprng = null;
+        }
+        if (csprng) |*c| return c.random();
+        var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+        fillEntropy(&seed);
+        csprng = .init(seed);
+        csprng_pid = pid;
+        return csprng.?.random();
+    }
     if (csprng) |*c| return c.random();
     var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
     fillEntropy(&seed);
