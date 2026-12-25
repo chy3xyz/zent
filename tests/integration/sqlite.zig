@@ -337,11 +337,15 @@ test "SQLite: Max/Min Rows deinit on numeric and empty paths" {
         var q2 = client.product.Query();
         defer q2.deinit();
         const min_price = try q2.Min("price");
-        // With type-permissive SQLite getters MIN(price) is coerced to int
-        // before the float path is tried; the important property is that the
-        // Rows are deinitialized and no leak is reported.
-        try testing.expect(min_price == .int);
-        try testing.expectEqual(@as(i64, 1), min_price.int);
+        try testing.expect(min_price == .float);
+        try testing.expectApproxEqAbs(@as(f64, 1.50), min_price.float, 1e-9);
+
+        var q3 = client.product.Query();
+        defer q3.deinit();
+        const max_name = try q3.Max("name");
+        defer if (max_name == .string) allocator.free(max_name.string);
+        try testing.expect(max_name == .string);
+        try testing.expectEqualStrings("charlie", max_name.string);
     }
 
     // Empty aggregate returns null.

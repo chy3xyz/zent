@@ -28,6 +28,16 @@ fn nowMonoMs() i64 {
     return @max(@as(i64, 0), @divTrunc(driver.monotonicNs(), std.time.ns_per_ms));
 }
 
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 /// What `read()` does when every replica is in an open circuit (or there are
 /// none healthy mid-selection).
 pub const OnReplicaError = enum {
@@ -85,6 +95,8 @@ pub fn ReadWritePool(comptime D: type) type {
         write_pos: [4096]u8 = undefined,
         write_pos_len: usize = 0,
         write_pos_lock: std.atomic.Mutex = .unlocked,
+        /// Cached MySQL server flavor for GTID queries: 0 = unknown, 1 = mysql, 2 = mariadb.
+        mysql_flavor: std.atomic.Value(u8) = .init(0),
         allocator: std.mem.Allocator,
 
         pub fn init(allocator: std.mem.Allocator, write_pool: *Pool, read_pools: []const *Pool, options: Options) !Self {
@@ -183,6 +195,19 @@ pub fn ReadWritePool(comptime D: type) type {
             return (@as(u64, hi) << 32) | @as(u64, lo);
         }
 
+        fn detectMysqlFlavor(self: *Self, drv: driver.Driver) u8 {
+            const cached = self.mysql_flavor.load(.acquire);
+            if (cached != 0) return cached;
+            var rows = drv.query("SELECT VERSION()", &.{}) catch return 1;
+            defer rows.deinit();
+            const row = rows.next() orelse return 1;
+            if (rows.nextError() != null) return 1;
+            const version = row.getText(0) orelse return 1;
+            const flavor: u8 = if (containsAsciiIgnoreCase(version, "MariaDB")) 2 else 1;
+            self.mysql_flavor.store(flavor, .release);
+            return flavor;
+        }
+
         fn captureWritePosition(self: *Self) void {
             const drv = self.write_pool.asDriver();
             switch (drv.dialect().kind()) {
@@ -224,7 +249,12 @@ pub fn ReadWritePool(comptime D: type) type {
                     self.write_pos_len = text.len;
                 },
                 .mysql => {
-                    var rows = drv.query("SELECT @@GLOBAL.gtid_executed", &.{}) catch {
+                    const is_mariadb = self.detectMysqlFlavor(drv) == 2;
+                    const pos_sql = if (is_mariadb)
+                        "SELECT @@GLOBAL.gtid_current_pos"
+                    else
+                        "SELECT @@GLOBAL.gtid_executed";
+                    var rows = drv.query(pos_sql, &.{}) catch {
                         self.failClosedSticky();
                         return;
                     };
@@ -285,7 +315,7 @@ pub fn ReadWritePool(comptime D: type) type {
             const drv = self.read_pools[index].asDriver();
             return switch (drv.dialect().kind()) {
                 .postgres => pgCaughtUp(drv, pos),
-                .mysql => mysqlCaughtUp(drv, pos),
+                .mysql => mysqlCaughtUp(drv, pos, self.detectMysqlFlavor(drv) == 2),
                 .sqlite, .unknown => .caught_up,
             };
         }
@@ -305,7 +335,22 @@ pub fn ReadWritePool(comptime D: type) type {
             return .lagging;
         }
 
-        fn mysqlCaughtUp(drv: driver.Driver, pos: []const u8) CatchUpStatus {
+        fn mysqlCaughtUp(drv: driver.Driver, pos: []const u8, is_mariadb: bool) CatchUpStatus {
+            if (is_mariadb) {
+                var rows = drv.query(
+                    "SELECT MASTER_GTID_WAIT(?, 0)",
+                    &.{.{ .string = pos }},
+                ) catch return .failed;
+                defer rows.deinit();
+                const row = rows.next() orelse return if (rows.nextError() != null) .failed else .lagging;
+                if (rows.nextError() != null) return .failed;
+                if (row.getInt(0)) |n| {
+                    if (n == 0) return .caught_up;
+                    if (n == -1) return .lagging;
+                    return .failed;
+                }
+                return .failed;
+            }
             var rows = drv.query(
                 "SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)",
                 &.{.{ .string = pos }},
@@ -1168,4 +1213,258 @@ test "ReadWritePool retry_other_replica uses remaining lsn_wait_ms budget and ca
     rw_single.noteReplicaFailure(0);
     try testing.expectEqual(@as(u32, 1), rw_single.fail_counts[0].load(.acquire));
     try testing.expect(!rw_single.isReplicaUnhealthy(0));
+}
+
+test "ReadWritePool detects MySQL 8 vs MariaDB 10.11 GTID queries and outcomes" {
+    const Dialect = @import("../base/dialect.zig").Dialect;
+    const Value = @import("../base/value.zig").Value;
+
+    const State = struct {
+        version: []const u8,
+        gtid_pos: []const u8,
+        wait_result: i64 = 0,
+        version_queries: usize = 0,
+        last_pos_sql: []const u8 = "",
+        last_wait_sql: []const u8 = "",
+    };
+
+    const MockMysqlDriver = struct {
+        const Self = @This();
+        state: *State,
+
+        const MockRow = struct {
+            text: ?[]const u8 = null,
+            int_val: ?i64 = null,
+
+            fn getText(ptr: *anyopaque, idx: usize) ?[]const u8 {
+                if (idx != 0) return null;
+                return (@as(*const MockRow, @ptrCast(@alignCast(ptr)))).text;
+            }
+            fn getInt(ptr: *anyopaque, idx: usize) ?i64 {
+                if (idx != 0) return null;
+                return (@as(*const MockRow, @ptrCast(@alignCast(ptr)))).int_val;
+            }
+            fn getBool(_: *anyopaque, _: usize) ?bool {
+                return null;
+            }
+            fn getFloat(_: *anyopaque, _: usize) ?f64 {
+                return null;
+            }
+            fn getBlob(_: *anyopaque, _: usize) ?[]const u8 {
+                return null;
+            }
+            fn isNull(_: *anyopaque, _: usize) bool {
+                return false;
+            }
+            fn columnCount(_: *anyopaque) usize {
+                return 1;
+            }
+            fn columnName(_: *anyopaque, _: usize) []const u8 {
+                return "v";
+            }
+            const vtable = driver.Row.VTable{
+                .getInt = getInt,
+                .getFloat = getFloat,
+                .getText = getText,
+                .getBlob = getBlob,
+                .getBool = getBool,
+                .isNull = isNull,
+                .columnCount = columnCount,
+                .columnName = columnName,
+            };
+        };
+
+        const MockRows = struct {
+            row: MockRow,
+            emitted: bool = false,
+
+            fn next(ptr: *anyopaque) ?driver.Row {
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                if (s.emitted) return null;
+                s.emitted = true;
+                return .{ .ptr = &s.row, .vtable = &MockRow.vtable };
+            }
+            fn deinit(ptr: *anyopaque) void {
+                const s: *@This() = @ptrCast(@alignCast(ptr));
+                testing.allocator.destroy(s);
+            }
+            const vtable = driver.Rows.VTable{
+                .next = next,
+                .deinit = deinit,
+            };
+        };
+
+        pub fn close(_: *Self) void {}
+        pub fn ping(_: *Self) !void {}
+        pub fn inTransaction(_: *Self) bool {
+            return false;
+        }
+        pub fn dialect(_: *Self) Dialect {
+            return Dialect.mysql;
+        }
+        pub fn asDriver(self: *Self) driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn execFn(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+            return .{ .rows_affected = 0, .last_insert_id = null };
+        }
+        fn queryFn(ptr: *anyopaque, _: ?*const driver.ExecutionContext, sql: []const u8, _: []const Value) driver.Error!driver.Rows {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const st = testing.allocator.create(MockRows) catch return error.OutOfMemory;
+            if (std.mem.eql(u8, sql, "SELECT VERSION()")) {
+                self.state.version_queries += 1;
+                st.* = .{ .row = .{ .text = self.state.version } };
+            } else if (std.mem.indexOf(u8, sql, "gtid_executed") != null and std.mem.indexOf(u8, sql, "GTID_SUBSET") == null) {
+                self.state.last_pos_sql = sql;
+                st.* = .{ .row = .{ .text = self.state.gtid_pos } };
+            } else if (std.mem.indexOf(u8, sql, "gtid_current_pos") != null) {
+                self.state.last_pos_sql = sql;
+                st.* = .{ .row = .{ .text = self.state.gtid_pos } };
+            } else {
+                self.state.last_wait_sql = sql;
+                st.* = .{ .row = .{ .int_val = self.state.wait_result } };
+            }
+            return .{ .ptr = st, .vtable = &MockRows.vtable };
+        }
+        fn beginTxFn(_: *anyopaque) driver.Error!driver.Tx {
+            return error.DriverFailed;
+        }
+        fn beginSavepointFn(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+            return error.DriverFailed;
+        }
+        fn closeFn(_: *anyopaque) void {}
+        fn dialectFn(_: *anyopaque) Dialect {
+            return Dialect.mysql;
+        }
+        fn pingFn(_: *anyopaque) driver.Error!void {}
+        fn inTxFn(_: *anyopaque) bool {
+            return false;
+        }
+        const vtable = driver.Driver.VTable{
+            .exec = execFn,
+            .query = queryFn,
+            .beginTx = beginTxFn,
+            .close = closeFn,
+            .dialect = dialectFn,
+            .ping = pingFn,
+            .inTransaction = inTxFn,
+            .beginSavepoint = beginSavepointFn,
+        };
+    };
+
+    const Pool = pool_mod.ConnPool(MockMysqlDriver);
+    const Holder = struct {
+        var primary_state: State = undefined;
+        var replica_state: State = undefined;
+
+        fn openPrimary(_: std.mem.Allocator) !MockMysqlDriver {
+            return .{ .state = &primary_state };
+        }
+        fn openReplica(_: std.mem.Allocator) !MockMysqlDriver {
+            return .{ .state = &replica_state };
+        }
+    };
+
+    // --- Case 1: MySQL 8.0.36 ---
+    Holder.primary_state = .{
+        .version = "8.0.36",
+        .gtid_pos = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-42",
+    };
+    Holder.replica_state = .{
+        .version = "8.0.36",
+        .gtid_pos = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-42",
+        .wait_result = 1, // GTID_SUBSET != 0 => caught_up
+    };
+    {
+        var primary = try Pool.init(testing.allocator, .{
+            .connect = Holder.openPrimary,
+            .min_connections = 1,
+            .max_connections = 1,
+            .max_retries = 0,
+            .health_check_on_borrow = false,
+        });
+        defer primary.deinit();
+        var replica = try Pool.init(testing.allocator, .{
+            .connect = Holder.openReplica,
+            .min_connections = 1,
+            .max_connections = 1,
+            .max_retries = 0,
+            .health_check_on_borrow = false,
+        });
+        defer replica.deinit();
+
+        const replicas = [_]*Pool{&replica};
+        var rw = try ReadWritePool(MockMysqlDriver).init(testing.allocator, &primary, &replicas, .{
+            .sticky_ms = 0,
+            .lsn_wait_ms = 1,
+            .on_replica_error = .fail,
+        });
+        defer rw.deinit();
+
+        rw.noteWrite();
+        try testing.expectEqual(@as(usize, 1), Holder.primary_state.version_queries);
+        try testing.expectEqualStrings("SELECT @@GLOBAL.gtid_executed", Holder.primary_state.last_pos_sql);
+        try testing.expectEqual(@as(u8, 1), rw.mysql_flavor.load(.acquire));
+
+        // Caught up (GTID_SUBSET == 1) -> replica is selected; cached flavor skips SELECT VERSION() on replica.
+        try testing.expect((try rw.read()).ptr == replica.asDriver().ptr);
+        try testing.expectEqual(@as(usize, 0), Holder.replica_state.version_queries);
+        try testing.expectEqualStrings("SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)", Holder.replica_state.last_wait_sql);
+
+        // Lagging (GTID_SUBSET == 0) -> ReplicaUnavailable under .fail.
+        Holder.replica_state.wait_result = 0;
+        try testing.expectError(error.ReplicaUnavailable, rw.read());
+    }
+
+    // --- Case 2: MariaDB 10.11.6-MariaDB ---
+    Holder.primary_state = .{
+        .version = "10.11.6-MariaDB",
+        .gtid_pos = "0-1-42",
+    };
+    Holder.replica_state = .{
+        .version = "10.11.6-MariaDB",
+        .gtid_pos = "0-1-42",
+        .wait_result = 0, // MASTER_GTID_WAIT == 0 => caught_up
+    };
+    {
+        var primary = try Pool.init(testing.allocator, .{
+            .connect = Holder.openPrimary,
+            .min_connections = 1,
+            .max_connections = 1,
+            .max_retries = 0,
+            .health_check_on_borrow = false,
+        });
+        defer primary.deinit();
+        var replica = try Pool.init(testing.allocator, .{
+            .connect = Holder.openReplica,
+            .min_connections = 1,
+            .max_connections = 1,
+            .max_retries = 0,
+            .health_check_on_borrow = false,
+        });
+        defer replica.deinit();
+
+        const replicas = [_]*Pool{&replica};
+        var rw = try ReadWritePool(MockMysqlDriver).init(testing.allocator, &primary, &replicas, .{
+            .sticky_ms = 0,
+            .lsn_wait_ms = 1,
+            .on_replica_error = .fail,
+        });
+        defer rw.deinit();
+
+        rw.noteWrite();
+        try testing.expectEqual(@as(usize, 1), Holder.primary_state.version_queries);
+        try testing.expectEqualStrings("SELECT @@GLOBAL.gtid_current_pos", Holder.primary_state.last_pos_sql);
+        try testing.expectEqual(@as(u8, 2), rw.mysql_flavor.load(.acquire));
+
+        // Caught up (MASTER_GTID_WAIT == 0) -> replica is selected.
+        try testing.expect((try rw.read()).ptr == replica.asDriver().ptr);
+        try testing.expectEqual(@as(usize, 0), Holder.replica_state.version_queries);
+        try testing.expectEqualStrings("SELECT MASTER_GTID_WAIT(?, 0)", Holder.replica_state.last_wait_sql);
+
+        // Lagging (MASTER_GTID_WAIT == -1) -> ReplicaUnavailable under .fail.
+        Holder.replica_state.wait_result = -1;
+        try testing.expectError(error.ReplicaUnavailable, rw.read());
+    }
 }

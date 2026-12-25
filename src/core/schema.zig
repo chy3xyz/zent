@@ -58,13 +58,17 @@ fn mergeMixinPolicies(comptime base: ?@import("../privacy/policy.zig").Policy, c
     comptime {
         // See mergeMixinFields.
         @setEvalBranchQuota(budget.flat);
+        const PolicyT = @import("../privacy/policy.zig").Policy;
         var result = base;
         for (mixins) |M| {
             if (@hasDecl(M, "policy")) {
-                if (result) |*r| {
-                    r.rules = r.rules ++ M.policy.rules;
-                } else {
-                    result = M.policy;
+                const mixin_policy: ?PolicyT = M.policy;
+                if (mixin_policy) |mp| {
+                    if (result) |*r| {
+                        r.rules = r.rules ++ mp.rules;
+                    } else {
+                        result = mp;
+                    }
                 }
             }
         }
@@ -145,4 +149,43 @@ test "Schema definition" {
     try @import("std").testing.expectEqual(@as(usize, 2), User.fields.len);
     try @import("std").testing.expectEqual(@as(usize, 1), User.edges.len);
     try @import("std").testing.expectEqual(@as(usize, 1), User.indexes.len);
+}
+
+test "Schema merges optional mixin policies from Schema() and null policy mixins" {
+    const std = @import("std");
+    const policy_mod = @import("../privacy/policy.zig");
+
+    // (a) A Schema(...) whose `pub const policy` has type `?Policy` used as a mixin
+    // alongside a base policy.
+    const TenantSchemaMixin = Schema("TenantBase", .{
+        .fields = &.{field.Int("tenant_id")},
+        .policy = policy_mod.OnDelete,
+    });
+    const WithSchemaMixin = Schema("Invoice", .{
+        .fields = &.{field.String("code")},
+        .mixins = &.{TenantSchemaMixin},
+        .policy = policy_mod.OnCreate,
+    });
+    try std.testing.expect(WithSchemaMixin.policy != null);
+    const merged = WithSchemaMixin.policy.?;
+    try std.testing.expectEqual(@as(usize, 2), merged.rules.len);
+    try std.testing.expectEqual(policy_mod.Decision.deny, merged.eval(.{ .op = .create }).decision);
+    try std.testing.expectEqual(policy_mod.Decision.deny, merged.eval(.{ .op = .delete }).decision);
+    try std.testing.expectEqual(policy_mod.Decision.allow, merged.eval(.{ .op = .query }).decision);
+
+    // (b) A mixin declaring `pub const policy: ?Policy = null` alongside a base policy.
+    const NullPolicyMixin = struct {
+        pub const fields: []const field.Field = &.{field.String("note")};
+        pub const policy: ?policy_mod.Policy = null;
+    };
+    const WithNullPolicyMixin = Schema("Receipt", .{
+        .fields = &.{field.String("ref")},
+        .mixins = &.{NullPolicyMixin},
+        .policy = policy_mod.OnUpdate,
+    });
+    try std.testing.expect(WithNullPolicyMixin.policy != null);
+    const kept = WithNullPolicyMixin.policy.?;
+    try std.testing.expectEqual(@as(usize, 1), kept.rules.len);
+    try std.testing.expectEqual(policy_mod.Decision.deny, kept.eval(.{ .op = .update }).decision);
+    try std.testing.expectEqual(policy_mod.Decision.allow, kept.eval(.{ .op = .query }).decision);
 }

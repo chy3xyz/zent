@@ -59,9 +59,23 @@ fn isSensitiveField(comptime info: TypeInfo, name: []const u8) bool {
     return false;
 }
 
+/// Count bound parameters emitted inside `UPDATE ... JOIN ... ON ...` before
+/// the `SET` clause on MySQL. PostgreSQL and SQLite render joins in `FROM` and
+/// fold `ON` into `WHERE` (after `SET`), so their `SET` args always start at 0.
+fn countJoinArgs(allocator: std.mem.Allocator, dialect: Dialect, joins: []const sql.Join) !usize {
+    if (dialect.kind() != .mysql or joins.len == 0) return 0;
+    var tmp = try sql.Builder.initCapacity(allocator, 64, 4, dialect);
+    defer tmp.deinit();
+    for (joins) |j| {
+        try j.appendTo(&tmp);
+    }
+    return tmp.args.items.len;
+}
+
 /// Copy `args` and mask values that came from `sensitive` fields (matched by
 /// logical field name or physical column name against `values` and
-/// `expr_values`), so exec/query logs never leak secrets.
+/// `expr_values`), so exec/query logs never leak secrets. `arg_offset` skips
+/// any bound parameters emitted before `SET` (MySQL multi-table `JOIN … ON`).
 fn maskSensitiveArgs(
     allocator: std.mem.Allocator,
     comptime info: TypeInfo,
@@ -69,10 +83,11 @@ fn maskSensitiveArgs(
     expr_values: []const FieldExpr,
     args: []const sql.Value,
     skip_field: ?[]const u8,
+    arg_offset: usize,
 ) ![]sql.Value {
     const out = try allocator.dupe(sql.Value, args);
     errdefer allocator.free(out);
-    var arg_idx: usize = 0;
+    var arg_idx: usize = arg_offset;
     for (values) |fv| {
         if (arg_idx >= out.len) break;
         if (skip_field) |sf| {
@@ -864,6 +879,38 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             return pks;
         }
 
+        /// Count rows matching `builder`'s final WHERE/JOIN scope. Used on
+        /// MySQL when `SaveOne` sees `rows_affected == 0` (MySQL reports
+        /// *changed* rather than *matched* rows, so idempotent updates return 0
+        /// even when the row exists).
+        fn fetchMatchedCount(self: *Self, builder: *const sql.UpdateBuilder) SaveError!usize {
+            var sel = try sql.Select(self.allocator, self.driver.dialect(), &.{sql.SelectExpr("COUNT(*)", null)});
+            defer sel.deinit();
+
+            var tbl = sql.Table(info.table_name);
+            tbl.alias = builder.alias;
+            _ = sel.from(tbl);
+            for (builder.joins.items) |j| _ = try sel.join(j);
+            for (builder.wheres.items) |p| _ = try sel.where(p);
+            for (builder.qualified_wheres.items) |qp| _ = try sel.whereQualified(qp.pred, qp.qualifier);
+
+            var sq = sel.takeQuery() catch |err| return mapBuildError(err);
+            defer sq.deinit();
+
+            self.ensureDeadline();
+            var rows = try self.driver.queryCtx(&self.execution_context, sq.sql, sq.args);
+            defer rows.deinit();
+
+            var count: usize = 0;
+            if (rows.next()) |row| {
+                const n = row.getInt(0) orelse return error.DriverFailed;
+                if (n < 0) return error.DriverFailed;
+                count = @intCast(n);
+            }
+            if (rows.nextError()) |err| return err;
+            return count;
+        }
+
         /// Run the interceptor chain (`.update`). Interceptor errors
         /// collapse to `error.InterceptFailed` to keep explicit error sets.
         fn runInterceptors(self: *Self, op: Op) error{InterceptFailed}!void {
@@ -903,13 +950,18 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
         /// two told apart uses `SaveOne`, which refuses an unknown count rather
         /// than reading it as `NotFound`.
         pub fn Save(self: *Self) SaveError!usize {
-            return (try self.execUpdate()).rows_affected;
+            return (try self.execUpdate(false)).rows_affected;
         }
 
         /// The UPDATE itself. `Save` reports only the count, but the singleton
         /// path also needs the "did the driver obtain one?" flag beside it, and
-        /// `usize` folds that away.
-        fn execUpdate(self: *Self) SaveError!sql_driver.Result {
+        /// `usize` folds that away. When `resolve_mysql_zero` is true (called
+        /// by `SaveOne`), a MySQL `rows_affected == 0` on a non-version-locked
+        /// statement checks the actual matched count (reusing `matched_pks` for
+        /// edge-only updates, or running `COUNT(*)` under the same scope) so
+        /// idempotent and edge-only `SaveOne` calls do not falsely report
+        /// `error.NotFound`.
+        fn execUpdate(self: *Self, comptime resolve_mysql_zero: bool) SaveError!sql_driver.Result {
             if (info.policy) |p| {
                 var ctx = self.privacy_ctx orelse return error.PrivacyDenied;
                 ctx.op = .update;
@@ -1064,7 +1116,29 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             // privacy/interceptor wheres. Empty-SET handling runs *after*
             // Modify so a callback-only `setExpr` is not rejected as
             // `NoFieldsToUpdate`.
+            //
+            // Record `pre_len` before Modify: if Modify turns the statement
+            // into a multi-table JOIN, bare pre-injected root predicates
+            // (`deleted_at`, `tenant_id`, `version`, caller `Where`) would be
+            // ambiguous with joined tables unless qualified with the root
+            // alias / table name.
+            const pre_len = builder.wheres.items.len;
             try self.applyModify(&builder);
+            if (builder.joins.items.len > 0 and pre_len > 0) {
+                const qual = builder.alias orelse info.table_name;
+                try builder.qualified_wheres.ensureUnusedCapacity(pre_len);
+                for (builder.wheres.items[0..pre_len]) |p| {
+                    builder.qualified_wheres.appendAssumeCapacity(.{
+                        .pred = p,
+                        .qualifier = qual,
+                    });
+                }
+                const rem = builder.wheres.items.len - pre_len;
+                if (rem > 0) {
+                    std.mem.copyForwards(sql.Predicate, builder.wheres.items[0..rem], builder.wheres.items[pre_len..]);
+                }
+                builder.wheres.items.len = rem;
+            }
 
             // A SET-less UPDATE is invalid SQL (`UPDATE t WHERE …`), and it used
             // to be exactly what an edge-only update produced — a prepare error
@@ -1150,6 +1224,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             after_hooks_fired = true;
 
             if (self.logger.onExec) |log| {
+                const arg_offset = countJoinArgs(self.allocator, self.driver.dialect(), builder.joins.items) catch |err| return mapBuildError(err);
                 const log_args = try maskSensitiveArgs(
                     self.allocator,
                     info,
@@ -1157,6 +1232,7 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                     self.expr_values.items,
                     q.args,
                     if (version_locked and version_field != null) version_field.?.name else null,
+                    arg_offset,
                 );
                 defer self.allocator.free(log_args);
                 log(.{
@@ -1173,12 +1249,22 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
                 });
             }
 
-            return res;
+            var out_res = res;
+            if (comptime resolve_mysql_zero) {
+                if (self.driver.dialect().kind() == .mysql and res.rows_affected_known and res.rows_affected == 0 and !version_locked) {
+                    out_res.rows_affected = if (self.edge_actions.items.len > 0)
+                        matched_pks.items.len
+                    else
+                        try self.fetchMatchedCount(&builder);
+                }
+            }
+
+            return out_res;
         }
 
         /// Execute the UPDATE and expect exactly one row to be affected.
         pub fn SaveOne(self: *Self) SaveOneError!void {
-            try requireExactlyOne(try self.execUpdate());
+            try requireExactlyOne(try self.execUpdate(true));
         }
     };
 }
@@ -1352,7 +1438,13 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
         /// already-trashed row and the missing id answer the same as before on
         /// every dialect.
         pub fn Restore(self: *Self, id: i64) !bool {
-            if (!info.soft_delete) @compileError("Restore requires soft_delete on the entity");
+            comptime {
+                if (!info.soft_delete) @compileError("Restore requires soft_delete on the entity");
+                const pk_field_info = findField(info, info.pk_field).?;
+                if (pk_field_info.zig_type != i64) {
+                    @compileError("Restore requires an i64 primary key");
+                }
+            }
             // The policy's row filters scope the restore exactly as they scope
             // the delete it undoes: a filter that pins a tenant means a row
             // outside that tenant matches nothing and answers false, rather
@@ -1373,9 +1465,61 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
             // restore the same way they reach every other write — this was the
             // one write path that never ran the chain.
             try self.runInterceptors(.update);
+
+            var hook_ctx = HookContext{
+                .op = .update,
+                .table_name = info.table_name,
+                .privacy = blk: {
+                    var pc = self.privacy_ctx orelse privacy.PrivacyContext{};
+                    pc.op = .update;
+                    break :blk pc;
+                },
+            };
+            try rthook.globalBefore(&hook_ctx);
+            for (self.hooks) |h| {
+                if (h.op == .update) {
+                    if (h.before) |f| try f(&hook_ctx);
+                }
+            }
+            var after_hooks_fired = false;
+            errdefer {
+                if (!after_hooks_fired) {
+                    rthook.globalAfter(&hook_ctx);
+                    for (self.hooks) |h| {
+                        if (h.op == .update) {
+                            if (h.after) |f| f(&hook_ctx) catch |err| {
+                                zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
+                            };
+                        }
+                    }
+                }
+            }
+
+            const version_field: ?FieldInfo = comptime blk: {
+                for (info.fields) |f| {
+                    if (f.is_version) break :blk f;
+                }
+                break :blk null;
+            };
+            const version_locked = version_field != null and self.version_value != null;
+
             var builder = try sql.UpdateBuilder.initCapacity(self.allocator, self.driver.dialect(), info.table_name);
             defer builder.deinit();
             _ = try builder.set("deleted_at", .null);
+
+            if (version_field) |vf| {
+                if (version_locked) {
+                    var qbuf: [128]u8 = undefined;
+                    const qcol = self.driver.dialect().quoteIdent(&qbuf, vf.column_name) catch |err| return mapBuildError(err);
+                    const expr = try self.allocator.print("{s} + 1", .{qcol});
+                    defer self.allocator.free(expr);
+                    _ = try builder.setExpr(vf.column_name, expr);
+                }
+                if (self.version_value) |v| {
+                    _ = try builder.where(sql.EQ(vf.column_name, v));
+                }
+            }
+
             _ = try builder.where(sql.EQ(pkColumn(info), .{ .int = id }));
             _ = try builder.where(sql.IsNotNull("deleted_at"));
             // The builder's own predicates, plus whatever the two passes above
@@ -1395,9 +1539,38 @@ pub fn DeleteBuilderWithGraph(comptime infos: []const TypeInfo, comptime info: T
                 );
                 _ = try builder.where(scoped);
             }
-            const q = try builder.query();
+            const q = builder.query() catch |err| return mapBuildError(err);
             self.ensureDeadline();
+            const start = nowUs();
             const res = try self.driver.execCtx(&self.execution_context, q.sql, q.args);
+            const duration_us: u64 = nowUs() - start;
+
+            if (version_locked and res.rows_affected_known and res.rows_affected == 0) {
+                after_hooks_fired = true;
+                return error.OptimisticLockConflict;
+            }
+
+            rthook.globalAfter(&hook_ctx);
+            for (self.hooks) |h| {
+                if (h.op == .update) {
+                    if (h.after) |f| f(&hook_ctx) catch |err| {
+                        zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
+                    };
+                }
+            }
+            after_hooks_fired = true;
+
+            if (self.logger.onExec) |log| {
+                log(.{
+                    .sql = q.sql,
+                    .args = q.args,
+                    .duration_us = duration_us,
+                    .rows_affected = res.rows_affected,
+                    .rows_affected_known = res.rows_affected_known,
+                    .table_name = info.table_name,
+                });
+            }
+
             // "a row was restored" is a claim about a count the driver has to
             // have; with no count in hand the honest answer is the same false
             // the caller gets when nothing matched.
@@ -1705,6 +1878,12 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
 
         /// Start a new row with the given id.
         pub fn Row(self: *Self, id: i64) !*Self {
+            comptime {
+                const pk_field_info = findField(info, info.pk_field).?;
+                if (pk_field_info.zig_type != i64) {
+                    @compileError("BulkUpdate.Row requires an i64 primary key");
+                }
+            }
             _ = try self.b.row(id);
             return self;
         }
@@ -1860,6 +2039,53 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
                                 zent_log.warn("after-hook failed on table '{s}' ({s}): {s}", .{ hook_ctx.table_name, @tagName(hook_ctx.op), @errorName(err) });
                             };
                         }
+                    }
+                }
+            }
+
+            // Auto-maintain `updated_by` (AuditMixin) and `updated_at`
+            // (TimeMixin) on rows that have caller-specified updates, unless
+            // the caller set those columns explicitly on that row.
+            const updated_by_col: ?[]const u8 = comptime blk: {
+                for (info.fields) |f| {
+                    if (std.mem.eql(u8, f.name, "updated_by")) break :blk f.column_name;
+                }
+                break :blk null;
+            };
+            const updated_at_col: ?[]const u8 = comptime blk: {
+                for (info.fields) |f| {
+                    if (std.mem.eql(u8, f.name, "updated_at") and f.field_type == .time) break :blk f.column_name;
+                }
+                break :blk null;
+            };
+            const audit_user: ?i64 = if (self.privacy_ctx) |ctx| ctx.user_id else null;
+            const now_ts: i64 = if (comptime updated_at_col != null) walltime.nowSecs() else 0;
+            for (self.b.rows.items) |*r| {
+                if (r.sets.items.len == 0) continue;
+                if (comptime updated_by_col) |ub_col| {
+                    if (audit_user) |uid| {
+                        var has_ub = false;
+                        for (r.sets.items) |s| {
+                            if (std.mem.eql(u8, s.column, ub_col)) {
+                                has_ub = true;
+                                break;
+                            }
+                        }
+                        if (!has_ub) {
+                            try r.sets.append(.{ .column = ub_col, .value = .{ .int = uid } });
+                        }
+                    }
+                }
+                if (comptime updated_at_col) |ua_col| {
+                    var has_ua = false;
+                    for (r.sets.items) |s| {
+                        if (std.mem.eql(u8, s.column, ua_col)) {
+                            has_ua = true;
+                            break;
+                        }
+                    }
+                    if (!has_ua) {
+                        try r.sets.append(.{ .column = ua_col, .value = .{ .int = now_ts } });
                     }
                 }
             }
@@ -2668,7 +2894,7 @@ test "maskSensitiveArgs masks sensitive field values in logs" {
         .{ .string = "sk-expr-secret" },
         .{ .int = 7 },
     };
-    const masked = try maskSensitiveArgs(allocator, info, &values, &expr_values, &args, null);
+    const masked = try maskSensitiveArgs(allocator, info, &values, &expr_values, &args, null, 0);
     defer allocator.free(masked);
     try std.testing.expectEqualStrings("***", masked[0].string);
     try std.testing.expectEqualStrings("alice", masked[1].string);
@@ -5092,4 +5318,566 @@ test "Track1 update_delete: SetEdgeIDs multi-parent guard, Immutable FK, PG quot
         const emitted = cap.last_sql orelse return error.TestExpectedEqual;
         try std.testing.expect(std.mem.indexOf(u8, emitted, "\"Version\" = \"Version\" + 1") != null);
     }
+}
+
+test "Track2: MySQL SaveOne resolves rows_affected=0 for edge-only and idempotent updates" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+
+    const IntRows = struct {
+        values: []const i64,
+        idx: usize = 0,
+
+        fn columnCount(_: *anyopaque) usize {
+            return 1;
+        }
+        fn colName(_: *anyopaque, _: usize) []const u8 {
+            return "c";
+        }
+        fn getBool(_: *anyopaque, _: usize) ?bool {
+            return null;
+        }
+        fn getInt(ptr: *anyopaque, _: usize) ?i64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.values[self.idx - 1];
+        }
+        fn getFloat(_: *anyopaque, _: usize) ?f64 {
+            return null;
+        }
+        fn getText(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn getBlob(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn isNull(_: *anyopaque, _: usize) bool {
+            return false;
+        }
+        const row_vtable: sql_driver.Row.VTable = .{
+            .columnCount = columnCount,
+            .columnName = colName,
+            .getBool = getBool,
+            .getInt = getInt,
+            .getFloat = getFloat,
+            .getText = getText,
+            .getBlob = getBlob,
+            .isNull = isNull,
+        };
+        fn next(ptr: *anyopaque) ?sql_driver.Row {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.idx >= self.values.len) return null;
+            self.idx += 1;
+            return .{ .ptr = ptr, .vtable = &row_vtable };
+        }
+        fn deinit(_: *anyopaque) void {}
+        const rows_vtable: sql_driver.Rows.VTable = .{
+            .next = next,
+            .deinit = deinit,
+        };
+    };
+
+    const MockMysqlZero = struct {
+        pk_values: []const i64 = &.{1},
+        count_val: [1]i64 = .{1},
+        count_queries: usize = 0,
+        row_state: IntRows = .{ .values = &.{} },
+
+        fn exec(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            return .{ .rows_affected = 0, .rows_affected_known = true, .last_insert_id = null };
+        }
+        fn query(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, s: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.indexOf(u8, s, "COUNT(*)") != null) {
+                self.count_queries += 1;
+                self.row_state = .{ .values = &self.count_val, .idx = 0 };
+            } else {
+                self.row_state = .{ .values = self.pk_values, .idx = 0 };
+            }
+            return .{ .ptr = &self.row_state, .vtable = &IntRows.rows_vtable };
+        }
+        fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        fn dialect(_: *anyopaque) Dialect {
+            return Dialect.mysql;
+        }
+        fn close(_: *anyopaque) void {}
+        fn ping(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransaction(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        const vtable: sql_driver.Driver.VTable = .{
+            .exec = exec,
+            .query = query,
+            .beginTx = beginTx,
+            .dialect = dialect,
+            .close = close,
+            .ping = ping,
+            .inTransaction = inTransaction,
+            .beginSavepoint = beginSavepoint,
+        };
+    };
+
+    const S = struct {
+        const index = @import("../core/index.zig");
+        const Tag = struct {
+            pub const schema_name = "T2MysqlSaveOneTag";
+            pub const fields: []const field.Field = &.{field.String("label")};
+            pub const edges: []const edge.Edge = &.{edge.To("posts", Post)};
+            pub const indexes: []const index.Index = &.{};
+        };
+        const Post = struct {
+            pub const schema_name = "T2MysqlSaveOnePost";
+            pub const fields: []const field.Field = &.{field.String("title")};
+            pub const edges: []const edge.Edge = &.{edge.To("tags", Tag)};
+            pub const indexes: []const index.Index = &.{};
+        };
+    };
+    const g = comptime buildGraph(&.{ S.Tag, S.Post });
+
+    var mock = MockMysqlZero{};
+    const drv = sql_driver.Driver{ .ptr = &mock, .vtable = &MockMysqlZero.vtable };
+    const cli = client_mod.EntityClient(g.types, g.types[1]).init(allocator, drv);
+
+    // Edge-only SaveOne reuses matched_pks (no extra COUNT(*) query): 1 -> ok, 0 -> NotFound, 2 -> NotSingular.
+    {
+        mock.pk_values = &.{1};
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .int = 1 }));
+        _ = try u.AddEdgeIDs("tags", &.{10});
+        try u.SaveOne();
+        try std.testing.expectEqual(@as(usize, 0), mock.count_queries);
+    }
+    {
+        mock.pk_values = &.{};
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .int = 999 }));
+        _ = try u.AddEdgeIDs("tags", &.{10});
+        try std.testing.expectError(error.NotFound, u.SaveOne());
+        try std.testing.expectEqual(@as(usize, 0), mock.count_queries);
+    }
+    {
+        mock.pk_values = &.{ 1, 2 };
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.AddEdgeIDs("tags", &.{10});
+        try std.testing.expectError(error.NotSingular, u.SaveOne());
+        try std.testing.expectEqual(@as(usize, 0), mock.count_queries);
+    }
+
+    // Idempotent SaveOne (no edge actions) falls back to COUNT(*): 1 -> ok, 0 -> NotFound, 2 -> NotSingular.
+    {
+        mock.count_val = .{1};
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .int = 1 }));
+        _ = try u.setFieldValue("title", "same");
+        try u.SaveOne();
+        try std.testing.expectEqual(@as(usize, 1), mock.count_queries);
+    }
+    {
+        mock.count_val = .{0};
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.Where(sql.EQ("id", .{ .int = 999 }));
+        _ = try u.setFieldValue("title", "same");
+        try std.testing.expectError(error.NotFound, u.SaveOne());
+        try std.testing.expectEqual(@as(usize, 2), mock.count_queries);
+    }
+    {
+        mock.count_val = .{2};
+        var u = cli.Update();
+        defer u.deinit();
+        _ = try u.setFieldValue("title", "same");
+        try std.testing.expectError(error.NotSingular, u.SaveOne());
+        try std.testing.expectEqual(@as(usize, 3), mock.count_queries);
+    }
+}
+
+test "Track2: Update.Modify JOIN qualifies pre-injected root predicates (soft_delete + tenant)" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    // Both tables carry `deleted_at` AND `tenant_id` so unqualified root
+    // predicates fail SQLite with `ambiguous column name`.
+    const Customer = Schema("T2QualCustomer", .{
+        .fields = &.{ field.Int("tenant_id"), field.String("name") },
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const Order = Schema("T2QualOrder", .{
+        .fields = &.{ field.Int("tenant_id"), field.Int("buyer_id"), field.String("status") },
+        .edges = &.{edge.From("buyer", Customer).Field("buyer_id")},
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const g = comptime buildGraph(&.{ Customer, Order });
+
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    var chain = intercept.InterceptorChain.init(allocator);
+    defer chain.deinit();
+    var tenant_id: i64 = 7;
+    try chain.use(.{
+        .ctx = @ptrCast(&tenant_id),
+        .intercept = struct {
+            fn f(ctx: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+                const tid: *const i64 = @ptrCast(@alignCast(ctx.?));
+                try view.whereEq("tenant_id", .{ .int = tid.* });
+            }
+        }.f,
+    });
+
+    const LogCapture = struct {
+        var last_sql: ?[]u8 = null;
+        var alloc: std.mem.Allocator = undefined;
+        fn onExec(ctx: LogContext) void {
+            if (last_sql) |old| alloc.free(old);
+            last_sql = alloc.dupe(u8, ctx.sql) catch null;
+        }
+    };
+    LogCapture.last_sql = null;
+    LogCapture.alloc = allocator;
+    defer if (LogCapture.last_sql) |s| allocator.free(s);
+
+    const root = client_mod.makeClient(g.types, allocator, drv.asDriver());
+    var cust_cli = root.t2_qual_customer;
+    cust_cli.interceptors = &chain;
+    var order_cli = root.t2_qual_order;
+    order_cli.interceptors = &chain;
+    order_cli.logger = .{ .onExec = LogCapture.onExec };
+
+    var cb = try cust_cli.Create();
+    defer cb.deinit();
+    _ = try cb.setFieldValue("name", "alice");
+    var cust = try cb.Save();
+    defer cust_cli.deinitRow(&cust);
+
+    var ob = try order_cli.Create();
+    defer ob.deinit();
+    _ = try ob.setFieldValue("buyer_id", cust.id);
+    _ = try ob.setFieldValue("status", "open");
+    var ord = try ob.Save();
+    defer order_cli.deinitRow(&ord);
+
+    var u = order_cli.Update();
+    defer u.deinit();
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+            _ = b.as("o");
+            _ = try b.join(.{
+                .kind = .inner,
+                .table = .{ .name = "t2_qual_customer", .alias = "c" },
+                .on_columns = .{
+                    .left = "buyer_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+            });
+            _ = try b.set("o.status", .{ .string = "closed" });
+            _ = try b.where(sql.EQ("c.name", .{ .string = "alice" }));
+        }
+    }.modify);
+    try std.testing.expectEqual(@as(usize, 1), try u.Save());
+
+    const emitted = LogCapture.last_sql orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "\"o\".\"deleted_at\" IS NULL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "\"o\".\"tenant_id\" = ?") != null);
+}
+
+test "Track2: DeleteBuilder.Restore runs update hooks, logs, and enforces optimistic locking" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const Doc = Schema("T2RestoreDoc", .{
+        .fields = &.{
+            field.String("title"),
+            field.Version("version"),
+        },
+        .mixins = &.{mixin.SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const g = comptime buildGraph(&.{Doc});
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const Tracker = struct {
+        var before_update: usize = 0;
+        var after_update: usize = 0;
+        var log_calls: usize = 0;
+        fn before(_: *HookContext) HookError!void {
+            before_update += 1;
+        }
+        fn after(_: *HookContext) HookError!void {
+            after_update += 1;
+        }
+        fn onExec(_: LogContext) void {
+            log_calls += 1;
+        }
+    };
+    Tracker.before_update = 0;
+    Tracker.after_update = 0;
+    Tracker.log_calls = 0;
+
+    const hooks = [_]Hook{.{ .op = .update, .before = Tracker.before, .after = Tracker.after }};
+    var cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+    cli.hooks = &hooks;
+    cli.logger = .{ .onExec = Tracker.onExec };
+
+    var cb = try cli.Create();
+    defer cb.deinit();
+    _ = try cb.setFieldValue("title", "hello");
+    _ = try cb.setFieldValue("version", 1);
+    var doc = try cb.Save();
+    defer cli.deinitRow(&doc);
+
+    // Soft delete with version 1 -> bumps version to 2.
+    {
+        var d = cli.Delete();
+        defer d.deinit();
+        _ = d.setVersion(1);
+        _ = try d.Where(sql.EQ("id", .{ .int = doc.id }));
+        try std.testing.expectEqual(@as(usize, 1), try d.Exec());
+    }
+
+    // Stale version on Restore fails with OptimisticLockConflict and does not run after-hook.
+    {
+        var d = cli.Delete();
+        defer d.deinit();
+        _ = d.setVersion(1);
+        try std.testing.expectError(error.OptimisticLockConflict, d.Restore(doc.id));
+        try std.testing.expectEqual(@as(usize, 1), Tracker.before_update);
+        try std.testing.expectEqual(@as(usize, 0), Tracker.after_update);
+    }
+
+    // Matching version (2) restores the row, bumps version to 3, fires hooks, and logs.
+    {
+        const logs_before = Tracker.log_calls;
+        var d = cli.Delete();
+        defer d.deinit();
+        _ = d.setVersion(2);
+        try std.testing.expect(try d.Restore(doc.id));
+        try std.testing.expectEqual(@as(usize, 2), Tracker.before_update);
+        try std.testing.expectEqual(@as(usize, 1), Tracker.after_update);
+        try std.testing.expectEqual(logs_before + 1, Tracker.log_calls);
+    }
+
+    var q = cli.Query();
+    defer q.deinit();
+    _ = try q.Where(sql.EQ("id", .{ .int = doc.id }));
+    var restored = try q.Only();
+    defer cli.deinitRow(&restored);
+    try std.testing.expectEqual(@as(i64, 3), restored.version);
+    try std.testing.expectEqual(@as(?i64, null), restored.deleted_at);
+}
+
+test "Track2: BulkUpdateBuilder.Save auto-fills updated_by and updated_at unless explicitly set" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const mixin = @import("../core/mixin.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+
+    const AuditRow = Schema("T2BulkAuditRow", .{
+        .fields = &.{field.String("name")},
+        .mixins = &.{ mixin.AuditMixin, mixin.TimeMixin },
+    });
+    const g = comptime buildGraph(&.{AuditRow});
+    var drv = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+    const scoped = cli.withContext(.{ .user_id = 77 });
+
+    var id1: i64 = 0;
+    var id2: i64 = 0;
+    {
+        var c1 = try cli.Create();
+        defer c1.deinit();
+        _ = try c1.setFieldValue("name", "one");
+        var e1 = try c1.Save();
+        id1 = e1.id;
+        defer cli.deinitRow(&e1);
+
+        var c2 = try cli.Create();
+        defer c2.deinit();
+        _ = try c2.setFieldValue("name", "two");
+        var e2 = try c2.Save();
+        id2 = e2.id;
+        defer cli.deinitRow(&e2);
+    }
+
+    // Row 1 omits updated_by/updated_at (auto-filled); Row 2 sets them explicitly (preserved).
+    {
+        var bu = scoped.BulkUpdate();
+        defer bu.deinit();
+        _ = try (try bu.Row(id1)).setFieldValue("name", "one-edited");
+        _ = try (try (try (try bu.Row(id2)).setFieldValue("name", "two-edited")).setFieldValue("updated_by", 99)).setFieldValue("updated_at", 123456);
+        try std.testing.expectEqual(@as(usize, 2), try bu.Save());
+    }
+
+    {
+        var q = cli.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = id1 }));
+        var e1 = try q.Only();
+        defer cli.deinitRow(&e1);
+        try std.testing.expectEqual(@as(?i64, 77), e1.updated_by);
+        try std.testing.expect(e1.updated_at != null and e1.updated_at.? > 0);
+    }
+    {
+        var q = cli.Query();
+        defer q.deinit();
+        _ = try q.Where(sql.EQ("id", .{ .int = id2 }));
+        var e2 = try q.Only();
+        defer cli.deinitRow(&e2);
+        try std.testing.expectEqual(@as(?i64, 99), e2.updated_by);
+        try std.testing.expectEqual(@as(?i64, 123456), e2.updated_at);
+    }
+}
+
+test "Track2: MySQL multi-table Update.Modify offsets maskSensitiveArgs past JOIN ON params" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+
+    const MockMysql = struct {
+        fn exec(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+            return .{ .rows_affected = 1, .rows_affected_known = true, .last_insert_id = null };
+        }
+        fn query(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+            return error.DriverFailed;
+        }
+        fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        fn dialect(_: *anyopaque) Dialect {
+            return Dialect.mysql;
+        }
+        fn close(_: *anyopaque) void {}
+        fn ping(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransaction(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            return error.DriverFailed;
+        }
+        const vtable: sql_driver.Driver.VTable = .{
+            .exec = exec,
+            .query = query,
+            .beginTx = beginTx,
+            .dialect = dialect,
+            .close = close,
+            .ping = ping,
+            .inTransaction = inTransaction,
+            .beginSavepoint = beginSavepoint,
+        };
+    };
+
+    const Cred = Schema("T2MysqlJoinMaskCred", .{
+        .fields = &.{
+            field.String("api_key").Sensitive(),
+            field.String("label"),
+            field.Int("owner_id"),
+        },
+    });
+    const g = comptime buildGraph(&.{Cred});
+
+    const Capture = struct {
+        var join_arg_ok: bool = false;
+        var secret_masked: bool = false;
+        var label_intact: bool = false;
+        var where_arg_ok: bool = false;
+        var saw_plaintext: bool = false;
+
+        fn onExec(ctx: LogContext) void {
+            const args = ctx.args orelse return;
+            // Expected MySQL arg layout:
+            // [0] JOIN ON c.region = "us-east"
+            // [1] SET api_key = "***" (masked)
+            // [2] SET label = "prod"
+            // [3] WHERE o.id = 42
+            for (args) |a| {
+                if (a == .string and std.mem.eql(u8, a.string, "sk-live-secret")) {
+                    saw_plaintext = true;
+                }
+            }
+            if (args.len == 4) {
+                join_arg_ok = args[0] == .string and std.mem.eql(u8, args[0].string, "us-east");
+                secret_masked = args[1] == .string and std.mem.eql(u8, args[1].string, "***");
+                label_intact = args[2] == .string and std.mem.eql(u8, args[2].string, "prod");
+                where_arg_ok = args[3] == .int and args[3].int == 42;
+            }
+        }
+    };
+    Capture.join_arg_ok = false;
+    Capture.secret_masked = false;
+    Capture.label_intact = false;
+    Capture.where_arg_ok = false;
+    Capture.saw_plaintext = false;
+
+    var dummy: u8 = 0;
+    const drv = sql_driver.Driver{ .ptr = &dummy, .vtable = &MockMysql.vtable };
+    var cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv);
+    cli.logger = .{ .onExec = Capture.onExec };
+
+    var u = cli.Update();
+    defer u.deinit();
+    _ = try u.setFieldValue("api_key", "sk-live-secret");
+    _ = try u.setFieldValue("label", "prod");
+    _ = try u.Where(sql.EQ("id", .{ .int = 42 }));
+    _ = u.Modify(null, struct {
+        fn modify(_: ?*anyopaque, b: *sql.UpdateBuilder) anyerror!void {
+            _ = b.as("o");
+            _ = try b.join(.{
+                .kind = .inner,
+                .table = .{ .name = "owners", .alias = "c" },
+                .on_columns = .{
+                    .left = "owner_id",
+                    .left_qualifier = "o",
+                    .right = "id",
+                    .right_qualifier = "c",
+                },
+                .on = sql.EQ("c.region", .{ .string = "us-east" }),
+            });
+        }
+    }.modify);
+    _ = try u.Save();
+
+    try std.testing.expect(!Capture.saw_plaintext);
+    try std.testing.expect(Capture.join_arg_ok);
+    try std.testing.expect(Capture.secret_masked);
+    try std.testing.expect(Capture.label_intact);
+    try std.testing.expect(Capture.where_arg_ok);
 }

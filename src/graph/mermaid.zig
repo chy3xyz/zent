@@ -1,9 +1,11 @@
 const std = @import("std");
+const budget = @import("../base/budget.zig");
 const TypeInfo = @import("../ir.zig").TypeInfo;
 
 /// Generates a Mermaid.js ER diagram string (`erDiagram`) for the given schemas.
 /// Caller owns the returned string memory and must free it with `allocator.free()`.
 pub fn toMermaid(allocator: std.mem.Allocator, comptime infos: []const TypeInfo) ![]const u8 {
+    @setEvalBranchQuota(comptime budget.graph(infos.len));
     var buf = try std.array_list.Managed(u8).initCapacity(allocator, 512);
     defer buf.deinit();
 
@@ -132,4 +134,33 @@ test "Mermaid ER diagram renders M2M and M2O relation symbols accurately" {
     try std.testing.expect(std.mem.indexOf(u8, diagram, "Author ||--o{ Book : \"books\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diagram, "Book }o--|| Author : \"author\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diagram, "Book }o--o{ Tag : \"tags\"") != null);
+}
+
+test "Mermaid ER diagram handles 64-table graph without exceeding eval branch quota" {
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const infos = comptime blk: {
+        @setEvalBranchQuota(budget.graph(64));
+        var arr: [64]TypeInfo = undefined;
+        for (0..64) |i| {
+            const name = std.fmt.comptimePrint("Entity{d}", .{i});
+            const S = schema(name, .{
+                .fields = &.{
+                    field.String("name"),
+                    field.Int("count"),
+                },
+            });
+            arr[i] = fromSchema(S);
+        }
+        const final = arr;
+        break :blk &final;
+    };
+
+    const diagram = try toMermaid(std.testing.allocator, infos);
+    defer std.testing.allocator.free(diagram);
+
+    try std.testing.expect(std.mem.indexOf(u8, diagram, "Entity0 {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagram, "Entity63 {") != null);
 }

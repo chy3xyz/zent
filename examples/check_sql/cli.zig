@@ -591,20 +591,61 @@ pub fn redactDsn(allocator: std.mem.Allocator, dsn: []const u8) ![]u8 {
         errdefer out.deinit();
 
         // Find the `@` separating userinfo from host. An unencoded password can
-        // itself contain `@`, `/`, `?`, or `=` (e.g. base64 passwords), so scan
-        // backwards from the end for the last `@` whose left side contains `:`
-        // and whose right side up to `/` or `?` looks like a host[:port] (non-
-        // empty, no whitespace or `=`).
+        // itself contain `@`, `/`, `?`, or `=` (e.g. base64 passwords), while
+        // the path or query string can also contain `@` (e.g.
+        // `?application_name=ops@prod`).
         const at_opt: ?usize = blk: {
+            const first_delim = std.mem.indexOfAnyPos(u8, dsn, after_scheme, "/?") orelse dsn.len;
+            const auth_at = std.mem.lastIndexOfScalar(u8, dsn[after_scheme..first_delim], '@');
+
+            // If an `@` appears before the first `/` or `?` and has no `:` before
+            // it, the userinfo carries no password (`scheme://user@host/...`).
+            // Do not scan past `/` or `?` into path/query `@` characters.
+            if (auth_at) |rel_auth| {
+                const abs_auth = after_scheme + rel_auth;
+                if (std.mem.indexOfScalar(u8, dsn[after_scheme..abs_auth], ':') == null) {
+                    break :blk abs_auth;
+                }
+            }
+
             var pos: usize = dsn.len;
             while (pos > after_scheme) {
                 const rel = std.mem.lastIndexOfScalar(u8, dsn[after_scheme..pos], '@') orelse break;
                 const cand = after_scheme + rel;
-                const host_end = std.mem.indexOfAnyPos(u8, dsn, cand + 1, "/?") orelse dsn.len;
+                const host_end = std.mem.indexOfAnyPos(u8, dsn, cand + 1, "/?#") orelse dsn.len;
                 const host_part = dsn[cand + 1 .. host_end];
-                const host_ok = host_part.len > 0 and
-                    std.mem.indexOfAny(u8, host_part, " \t\r\n=") == null;
-                if (host_ok and std.mem.indexOfScalar(u8, dsn[after_scheme..cand], ':') != null) {
+                const host_ok = if (host_part.len == 0)
+                    // PostgreSQL Unix-socket URI with empty host:
+                    // `postgresql://user:pass@/db?host=/var/run/postgresql` or
+                    // `postgresql://user:pass@?host=/tmp&dbname=db`.
+                    (cand + 1 == dsn.len or dsn[cand + 1] == '/' or dsn[cand + 1] == '?')
+                else
+                    std.mem.indexOfAny(u8, host_part, " \t\r\n=&#") == null;
+
+                // Reject candidates that sit inside a `?key=val` query parameter.
+                const in_query_param = if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..cand], '?')) |q_rel| qblk: {
+                    const q_abs = after_scheme + q_rel;
+                    const has_eq = std.mem.indexOfScalar(u8, dsn[q_abs + 1 .. cand], '=') != null;
+                    if (!has_eq) break :qblk false;
+                    const no_slash_after = std.mem.indexOfScalarPos(u8, dsn, cand + 1, '/') == null;
+                    const slash_before_q = std.mem.indexOfScalar(u8, dsn[after_scheme..q_abs], '/') != null;
+                    break :qblk no_slash_after or slash_before_q;
+                } else false;
+
+                // If a valid `@` already exists before the first `/` or `?`, only
+                // let a later `@` override it when the later candidate looks like
+                // a real authority boundary (followed by `/` or `?`, e.g. a
+                // password containing `/` or `?` before `@host/db`), rather than
+                // an `@` inside the trailing path segment.
+                const overridden_by_path_at = if (auth_at) |rel_auth|
+                    (cand > after_scheme + rel_auth and
+                        std.mem.indexOfAnyPos(u8, dsn, cand + 1, "/?") == null)
+                else
+                    false;
+
+                if (host_ok and !in_query_param and !overridden_by_path_at and
+                    std.mem.indexOfScalar(u8, dsn[after_scheme..cand], ':') != null)
+                {
                     break :blk cand;
                 }
                 pos = cand;
@@ -844,3 +885,60 @@ const help_text =
     \\     connection, a check that errored — or no statement found at all
     \\
 ;
+
+test "redactDsn handles PG Unix-socket empty host and @ in query or path" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        // PG Unix-socket empty host forms
+        .{
+            .input = "postgresql://admin:s3cr3t@/mydb?host=/var/run/postgresql",
+            .expected = "postgresql://admin:***@/mydb?host=/var/run/postgresql",
+        },
+        .{
+            .input = "postgres://admin:s3cr3t@/mydb",
+            .expected = "postgres://admin:***@/mydb",
+        },
+        .{
+            .input = "postgresql://admin:s3cr3t@?host=/tmp&dbname=mydb",
+            .expected = "postgresql://admin:***@?host=/tmp&dbname=mydb",
+        },
+        // `@` inside query params must not hijack userinfo parsing
+        .{
+            .input = "postgres://admin@db.example.com:5432/prod?application_name=ops@prod",
+            .expected = "postgres://admin@db.example.com:5432/prod?application_name=ops@prod",
+        },
+        .{
+            .input = "postgres://admin:secret@db.example.com:5432/prod?application_name=ops@prod",
+            .expected = "postgres://admin:***@db.example.com:5432/prod?application_name=ops@prod",
+        },
+        .{
+            .input = "postgres://admin:secret@db.example.com:5432/prod?application_name=ops@prod&sslmode=require",
+            .expected = "postgres://admin:***@db.example.com:5432/prod?application_name=ops@prod&sslmode=require",
+        },
+        // `@` inside path must not corrupt host:port
+        .{
+            .input = "postgres://admin@db.example.com:5432/prod/user@domain",
+            .expected = "postgres://admin@db.example.com:5432/prod/user@domain",
+        },
+        .{
+            .input = "postgres://admin:secret@db.example.com:5432/prod/user@domain",
+            .expected = "postgres://admin:***@db.example.com:5432/prod/user@domain",
+        },
+        // Unencoded password containing `@`, `/`, and `?`
+        .{
+            .input = "postgres://admin:p@ss/w?rd@db.example.com:5432/prod",
+            .expected = "postgres://admin:***@db.example.com:5432/prod",
+        },
+        // Query `?password=...` still redacted when userinfo has no password
+        .{
+            .input = "postgres://admin@db.example.com:5432/prod?application_name=ops@prod&password=secret",
+            .expected = "postgres://admin@db.example.com:5432/prod?application_name=ops@prod&password=***",
+        },
+    };
+
+    for (cases) |c| {
+        const actual = try redactDsn(allocator, c.input);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(c.expected, actual);
+    }
+}

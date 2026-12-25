@@ -477,11 +477,26 @@ pub fn appendHasNeighborsWith(b: *sql.Builder, step: Step, preds: []const sql.Pr
 /// `step.from_column`, so it must be used in a query where the source
 /// table is in scope (typically the same FROM clause).
 pub fn appendEdgeCount(b: *sql.Builder, step: Step) !void {
-    return appendEdgeCountScoped(b, step, false);
+    return appendEdgeCountFiltered(b, step, false, &.{});
 }
 
 pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !void {
+    return appendEdgeCountFiltered(b, step, soft_delete, &.{});
+}
+
+/// Like `appendEdgeCountScoped`, additionally ANDing `extra_preds` into the
+/// COUNT subquery WHERE clause, qualified with the target table (or `__t` on
+/// self-referencing edges). On M2M edges, joins the target table whenever
+/// `soft_delete` is true or `extra_preds` is non-empty so target-table
+/// predicates (soft-delete, privacy filters, tenant interceptors) are enforced.
+pub fn appendEdgeCountFiltered(
+    b: *sql.Builder,
+    step: Step,
+    soft_delete: bool,
+    extra_preds: []const sql.Predicate,
+) !void {
     const self_ref = std.mem.eql(u8, step.from_table, step.to_table);
+    const pred_qual: []const u8 = if (self_ref) "__t" else step.to_table;
     try b.writeString("(SELECT COUNT(*) FROM ");
     if (step.toEdgeOwner()) {
         // FK lives in target table: COUNT(*) FROM target WHERE fk = source.pk
@@ -513,10 +528,10 @@ pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !vo
         try b.ident(step.edge_columns[0]);
         if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
     } else {
-        // Via junction: join target table when soft_delete is enabled so
-        // trashed neighbors are excluded from the count.
+        // Via junction: join target table when soft_delete or extra_preds is
+        // present so trashed / unscoped neighbors are excluded from the count.
         try b.ident(step.edge_table);
-        if (soft_delete) {
+        if (soft_delete or extra_preds.len > 0) {
             try b.writeString(" INNER JOIN ");
             try b.ident(step.to_table);
             if (self_ref) try b.writeString(" __t");
@@ -542,6 +557,10 @@ pub fn appendEdgeCountScoped(b: *sql.Builder, step: Step, soft_delete: bool) !vo
         try b.writeByte('.');
         try b.ident(step.from_column);
         if (soft_delete) try writeHasSoftDelete(b, step, if (self_ref) "__t" else null);
+    }
+    for (extra_preds) |pred| {
+        try b.writeString(" AND ");
+        try sql.appendQualifiedPred(b, pred, pred_qual);
     }
     try b.writeByte(')');
 }
@@ -1204,5 +1223,94 @@ test "nested self-ref has_neighbors_with preserves outer qualifiers and avoids _
             b.query().sql,
         );
         try testing.expect(b.parent_qual == null);
+    }
+}
+
+test "appendEdgeCountFiltered qualifies extra_preds on O2M, M2O, M2M, and self-ref" {
+    const extra = [_]sql.Predicate{sql.EQ("tenant_id", .{ .int = 7 })};
+
+    // O2M
+    {
+        const step = Step{
+            .from_table = "user",
+            .from_column = "id",
+            .to_table = "car",
+            .to_column = "id",
+            .edge_rel = .o2m,
+            .edge_table = "car",
+            .edge_columns = &[_][]const u8{"owner_id"},
+            .inverse = false,
+        };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendEdgeCountFiltered(&b, step, false, &extra);
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"car\" WHERE \"owner_id\" = \"user\".\"id\" AND \"car\".\"tenant_id\" = ?)",
+            b.query().sql,
+        );
+        try testing.expectEqual(@as(usize, 1), b.query().args.len);
+    }
+
+    // M2O
+    {
+        const step = Step{
+            .from_table = "car",
+            .from_column = "id",
+            .to_table = "user",
+            .to_column = "id",
+            .edge_rel = .m2o,
+            .edge_table = "car",
+            .edge_columns = &[_][]const u8{"owner_id"},
+            .inverse = false,
+        };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendEdgeCountFiltered(&b, step, false, &extra);
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"user\" WHERE \"user\".\"id\" = \"car\".\"owner_id\" AND \"user\".\"tenant_id\" = ?)",
+            b.query().sql,
+        );
+    }
+
+    // M2M: extra_preds triggers INNER JOIN target table even when soft_delete=false.
+    {
+        const step = Step{
+            .from_table = "user",
+            .from_column = "id",
+            .to_table = "group",
+            .to_column = "id",
+            .edge_rel = .m2m,
+            .edge_table = "user_group",
+            .edge_columns = &[_][]const u8{ "group_id", "user_id" },
+            .inverse = false,
+        };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendEdgeCountFiltered(&b, step, false, &extra);
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"user_group\" INNER JOIN \"group\" ON \"group\".\"id\" = \"user_group\".\"group_id\" WHERE \"user_group\".\"user_id\" = \"user\".\"id\" AND \"group\".\"tenant_id\" = ?)",
+            b.query().sql,
+        );
+    }
+
+    // Self-ref M2M: aliases inner target as __t and qualifies extra_preds with __t.
+    {
+        const step = Step{
+            .from_table = "user",
+            .from_column = "id",
+            .to_table = "user",
+            .to_column = "id",
+            .edge_rel = .m2m,
+            .edge_table = "user_friend",
+            .edge_columns = &[_][]const u8{ "friend_id", "user_id" },
+            .inverse = false,
+        };
+        var b = sql.Builder.init(testing.allocator, Dialect.sqlite);
+        defer b.deinit();
+        try appendEdgeCountFiltered(&b, step, false, &extra);
+        try testing.expectEqualStrings(
+            "(SELECT COUNT(*) FROM \"user_friend\" INNER JOIN \"user\" __t ON __t.\"id\" = \"user_friend\".\"friend_id\" WHERE \"user_friend\".\"user_id\" = \"user\".\"id\" AND \"__t\".\"tenant_id\" = ?)",
+            b.query().sql,
+        );
     }
 }

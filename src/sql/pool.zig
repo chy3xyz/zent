@@ -521,6 +521,18 @@ pub fn ConnPool(comptime D: type) type {
                     }
                 }
 
+                // Max-lifetime eviction: an idle connection whose age exceeds
+                // `max_lifetime_secs` is retired on borrow even if it was never
+                // released after expiring.
+                if (self.options.max_lifetime_secs > 0) {
+                    const age_secs = unixTimestamp() - entry.created_at;
+                    if (age_secs > self.options.max_lifetime_secs) {
+                        self.unlinkForDestroy(entry, doomed);
+                        self.cond.signal(self.io);
+                        continue;
+                    }
+                }
+
                 // Mark as borrowed (no longer idle) and stamp borrow time so
                 // `oldestBorrowMsNoLock` and exhaustion diagnostics observe
                 // warm-up and reused connections as well as newly-opened ones.
@@ -840,7 +852,7 @@ pub fn ConnPool(comptime D: type) type {
         pub fn borrowCtx(self: *Self, ctx: ?*const driver.ExecutionContext) !*D {
             if (ctx) |cx| {
                 if (cx.remainingMs()) |rem| {
-                    return self.borrowWithBudget(@min(rem, self.options.max_wait_ms));
+                    return self.borrowWithTimeout(rem);
                 }
             }
             const budget: ?u32 = if (self.options.max_wait_ms > 0) self.options.max_wait_ms else null;
@@ -5537,4 +5549,214 @@ test "ConnPool: PooledTx commit after rollback returns TxFailed and rollback sta
     }
 
     try std.testing.expectEqual(@as(usize, 1), pool.stats().available);
+}
+
+test "ConnPool.borrowCtx with max_wait_ms = 0 and positive deadline retries and reports real errors" {
+    const allocator = std.testing.allocator;
+
+    const FlakyState = struct {
+        var succeed_initial: usize = 0;
+        var fail_remaining: usize = 0;
+        var attempts: usize = 0;
+
+        fn connect(_: std.mem.Allocator) !StubDriver {
+            if (succeed_initial > 0) {
+                succeed_initial -= 1;
+                return .{};
+            }
+            attempts += 1;
+            if (fail_remaining > 0) {
+                fail_remaining -= 1;
+                return error.ConnectionFailed;
+            }
+            return .{};
+        }
+    };
+
+    const positive_ctx = driver.ExecutionContext{
+        .deadline_ns = driver.monotonicNs() + 5_000 * std.time.ns_per_ms,
+    };
+
+    // (a1) Transient connect failure retries and succeeds (not PoolWaitTimeout).
+    FlakyState.succeed_initial = 1;
+    FlakyState.fail_remaining = 1;
+    FlakyState.attempts = 0;
+    {
+        var pool = try ConnPool(StubDriver).init(allocator, .{
+            .connect = FlakyState.connect,
+            .min_connections = 1,
+            .max_connections = 2,
+            .max_wait_ms = 0,
+            .max_retries = 2,
+            .retry_backoff_ms = 1,
+            .health_check_on_borrow = false,
+        });
+        defer pool.deinit();
+
+        const c1 = try pool.borrow();
+        defer pool.release(c1);
+
+        const c2 = try pool.borrowCtx(&positive_ctx);
+        pool.release(c2);
+        try std.testing.expectEqual(@as(usize, 2), FlakyState.attempts);
+    }
+
+    // (a2) Persistent connect failure exhausts retries and surfaces ConnectionFailed (not PoolWaitTimeout).
+    FlakyState.succeed_initial = 1;
+    FlakyState.fail_remaining = 10;
+    FlakyState.attempts = 0;
+    {
+        var pool = try ConnPool(StubDriver).init(allocator, .{
+            .connect = FlakyState.connect,
+            .min_connections = 1,
+            .max_connections = 2,
+            .max_wait_ms = 0,
+            .max_retries = 2,
+            .retry_backoff_ms = 1,
+            .health_check_on_borrow = false,
+        });
+        defer pool.deinit();
+
+        const c1 = try pool.borrow();
+        defer pool.release(c1);
+
+        try std.testing.expectError(error.ConnectionFailed, pool.borrowCtx(&positive_ctx));
+        try std.testing.expectEqual(@as(usize, 3), FlakyState.attempts);
+    }
+
+    // (b) Full pool with max_wait_ms = 0 and positive deadline returns PoolExhausted (not PoolWaitTimeout).
+    {
+        var pool = try ConnPool(StubDriver).init(allocator, .{
+            .connect = stubConnect,
+            .min_connections = 1,
+            .max_connections = 1,
+            .max_wait_ms = 0,
+            .max_retries = 2,
+            .retry_backoff_ms = 1,
+            .health_check_on_borrow = false,
+        });
+        defer pool.deinit();
+
+        const held = try pool.borrow();
+        defer pool.release(held);
+
+        try std.testing.expectError(error.PoolExhausted, pool.borrowCtx(&positive_ctx));
+
+        // (c) Already-expired deadline (remainingMs() == 0) still returns PoolWaitTimeout immediately.
+        const expired_ctx = driver.ExecutionContext{
+            .deadline_ns = driver.monotonicNs() - 10 * std.time.ns_per_ms,
+        };
+        try std.testing.expectEqual(@as(?u32, 0), expired_ctx.remainingMs());
+        try std.testing.expectError(error.PoolWaitTimeout, pool.borrowCtx(&expired_ctx));
+    }
+
+    // (c2) Already-expired deadline performs only a single non-blocking attempt without retrying.
+    FlakyState.succeed_initial = 1;
+    FlakyState.fail_remaining = 10;
+    FlakyState.attempts = 0;
+    {
+        var pool = try ConnPool(StubDriver).init(allocator, .{
+            .connect = FlakyState.connect,
+            .min_connections = 1,
+            .max_connections = 2,
+            .max_wait_ms = 0,
+            .max_retries = 2,
+            .retry_backoff_ms = 1,
+            .health_check_on_borrow = false,
+        });
+        defer pool.deinit();
+
+        const c1 = try pool.borrow();
+        defer pool.release(c1);
+
+        const expired_ctx = driver.ExecutionContext{
+            .deadline_ns = driver.monotonicNs() - 10 * std.time.ns_per_ms,
+        };
+        try std.testing.expectError(error.PoolWaitTimeout, pool.borrowCtx(&expired_ctx));
+        try std.testing.expectEqual(@as(usize, 1), FlakyState.attempts);
+    }
+}
+
+test "ConnPool.selectNoLock evicts idle connection exceeding max_lifetime_secs on borrow" {
+    const MockDriver = struct {
+        pub var opens: usize = 0;
+        pub var closes: usize = 0;
+
+        id: usize = 0,
+
+        pub fn asDriver(self: *@This()) driver.Driver {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        pub fn close(_: *@This()) void {
+            closes += 1;
+        }
+
+        fn mockExec(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Result {
+            unreachable;
+        }
+        fn mockQuery(_: *anyopaque, _: ?*const driver.ExecutionContext, _: []const u8, _: []const Value) driver.Error!driver.Rows {
+            unreachable;
+        }
+        fn mockBeginTx(_: *anyopaque) driver.Error!driver.Tx {
+            unreachable;
+        }
+        fn mockBeginSavepoint(_: *anyopaque, _: []const u8) driver.Error!driver.Tx {
+            unreachable;
+        }
+        fn mockClose(_: *anyopaque) void {
+            unreachable;
+        }
+        fn mockDialect(_: *anyopaque) Dialect {
+            return .sqlite;
+        }
+        fn mockPing(_: *anyopaque) driver.Error!void {}
+        fn mockInTransaction(_: *anyopaque) bool {
+            return false;
+        }
+
+        const vtable = driver.Driver.VTable{
+            .exec = mockExec,
+            .query = mockQuery,
+            .beginTx = mockBeginTx,
+            .close = mockClose,
+            .dialect = mockDialect,
+            .ping = mockPing,
+            .inTransaction = mockInTransaction,
+            .beginSavepoint = mockBeginSavepoint,
+        };
+    };
+
+    MockDriver.opens = 0;
+    MockDriver.closes = 0;
+
+    const allocator = std.testing.allocator;
+    var pool = try ConnPool(MockDriver).init(allocator, .{
+        .connect = struct {
+            fn f(_: std.mem.Allocator) !MockDriver {
+                MockDriver.opens += 1;
+                return MockDriver{ .id = MockDriver.opens };
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_idle_secs = 0,
+        .max_lifetime_secs = 5,
+        .health_check_on_borrow = false,
+        .max_retries = 0,
+    });
+    defer pool.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), MockDriver.opens);
+    try std.testing.expectEqual(@as(usize, 1), pool.available.items.len);
+
+    // Age the idle connection past max_lifetime_secs while max_idle_secs is disabled.
+    pool.available.items[0].created_at = unixTimestamp() - 10;
+
+    const fresh = try pool.borrow();
+    defer pool.release(fresh);
+
+    try std.testing.expectEqual(@as(usize, 1), MockDriver.closes);
+    try std.testing.expectEqual(@as(usize, 2), MockDriver.opens);
+    try std.testing.expectEqual(@as(usize, 2), fresh.id);
 }

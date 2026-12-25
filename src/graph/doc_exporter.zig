@@ -1,4 +1,5 @@
 const std = @import("std");
+const budget = @import("../base/budget.zig");
 const TypeInfo = @import("../ir.zig").TypeInfo;
 const Dialect = @import("../base/dialect.zig").Dialect;
 
@@ -11,6 +12,7 @@ pub const DocOptions = struct {
 /// Generates a comprehensive Markdown Data Dictionary for the given schemas.
 /// Caller owns the returned string and must free it with `allocator.free()`.
 pub fn toMarkdownDoc(allocator: std.mem.Allocator, comptime infos: []const TypeInfo, options: DocOptions) ![]const u8 {
+    @setEvalBranchQuota(comptime budget.graph(infos.len));
     var buf = try std.array_list.Managed(u8).initCapacity(allocator, 1024);
     defer buf.deinit();
 
@@ -153,4 +155,33 @@ test "Markdown data dictionary labels M2O and M2M relations accurately" {
     try std.testing.expect(std.mem.indexOf(u8, doc, "| `books` | `Book` | One-to-Many |") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "| `author` | `Author` | Many-to-One |") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "| `tags` | `Tag` | Many-to-Many |") != null);
+}
+
+test "Markdown data dictionary handles 64-table graph without exceeding eval branch quota" {
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const infos = comptime blk: {
+        @setEvalBranchQuota(budget.graph(64));
+        var arr: [64]TypeInfo = undefined;
+        for (0..64) |i| {
+            const name = std.fmt.comptimePrint("Entity{d}", .{i});
+            const S = schema(name, .{
+                .fields = &.{
+                    field.String("name"),
+                    field.Int("count"),
+                },
+            });
+            arr[i] = fromSchema(S);
+        }
+        const final = arr;
+        break :blk &final;
+    };
+
+    const doc = try toMarkdownDoc(std.testing.allocator, infos, .{});
+    defer std.testing.allocator.free(doc);
+
+    try std.testing.expect(std.mem.indexOf(u8, doc, "## Entity: `Entity0`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "## Entity: `Entity63`") != null);
 }

@@ -27,6 +27,7 @@ const entql = @import("../entql/parser.zig");
 const codegen_client = @import("../codegen/client.zig");
 const migrate = @import("../migrate.zig");
 const sqlite_driver = @import("../sql/sqlite.zig");
+const sql_driver = @import("../sql/driver.zig");
 const TypeInfo = graph_mod.TypeInfo;
 
 /// A pass-through allocator whose `remap` always declines, so a list that
@@ -514,4 +515,57 @@ test "ShardSet.init's client copy unwinds cleanly when the single allocation fai
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, InitSweep.run, .{ router, clients });
+}
+
+// ------------------------------------------------------------------
+// JSON []const f32 CreateBuilder.valueToType OOM + syntax-error unwind
+// ------------------------------------------------------------------
+
+const JsonVecDoc = schema_mod.Schema("CaafJsonVecDoc", .{
+    .table_name = "caaf_json_vec_doc",
+    .fields = &.{
+        field.JSON("vec", []const f32),
+    },
+});
+const json_vec_infos: []const TypeInfo = graph_mod.buildGraph(&.{JsonVecDoc}).types;
+
+test "CreateBuilder.Save on field.JSON([]const f32) unwinds cleanly on OOM and malformed JSON" {
+    const allocator = std.testing.allocator;
+
+    var db = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer db.close();
+    try migrate.migrateSchema(allocator, db.asDriver(), json_vec_infos);
+
+    const expected = [_]f32{ 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5 };
+
+    // 1. OOM sweep over Create().setFieldValue("vec", ...).Save():
+    //    `valueToType` parses via `std.json.parseFromSlice` (scoped arena)
+    //    and dupes the `[]f32` onto the entity allocator so an OOM mid-parse
+    //    never leaks intermediate ArrayList buffers.
+    const Sweep = struct {
+        fn run(child: std.mem.Allocator, drv: sql_driver.Driver) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const a = no_remap.asAllocator();
+            const cli = codegen_client.EntityClient(json_vec_infos, json_vec_infos[0]).init(a, drv);
+
+            var cb = try cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("vec", &[_]f32{ 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5 });
+            var saved = try cb.Save();
+            defer cli.deinitRow(&saved);
+
+            try std.testing.expectEqualSlices(f32, &expected, saved.vec);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Sweep.run, .{db.asDriver()});
+
+    // 2. Non-OOM malformed JSON (`[1.0, "bad"]`) must return error.TypeMismatch
+    //    with 0 leaked bytes (old `parseFromSliceLeaky` leaked the parsed prefix).
+    {
+        const cli = codegen_client.EntityClient(json_vec_infos, json_vec_infos[0]).init(allocator, db.asDriver());
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setValue("vec", .{ .string = "[1.0, \"bad\"]" });
+        try std.testing.expectError(error.TypeMismatch, cb.Save());
+    }
 }

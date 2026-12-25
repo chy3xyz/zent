@@ -71,6 +71,9 @@ pub fn accepts(comptime Expected: type, comptime Actual: type) bool {
     if (Actual == @TypeOf(null)) return @typeInfo(Expected) == .optional;
 
     if (Expected == Actual) return true;
+    if (@typeInfo(Expected) == .optional and @typeInfo(Actual) == .optional) {
+        return accepts(Unwrapped, @typeInfo(Actual).optional.child);
+    }
     if (Unwrapped == Actual) return true; // optional field accepts a bare value
     if (Unwrapped == i64 and Actual == comptime_int) return true;
     if (Unwrapped == f64 and Actual == comptime_float) return true;
@@ -275,6 +278,14 @@ test "field_value.accepts pins the accepted shapes" {
     try testing.expect(accepts(?i64, @TypeOf(7)));
     try testing.expect(accepts(?[]const u8, *const [4:0]u8));
     try testing.expect(!accepts(?[]const u8, [4:0]u8));
+    // Optional actual slice / string-literal shapes unwrap one level only.
+    try testing.expect(accepts(?[]const u8, ?[]u8));
+    try testing.expect(accepts(?[]const u8, ?[:0]const u8));
+    try testing.expect(accepts(?[]const u8, ?*const [5:0]u8));
+    try testing.expect(accepts(?[]const f32, ?[]f32));
+    try testing.expect(!accepts(?[]const u8, ??[]const u8));
+    try testing.expect(!accepts(?i64, ?i32));
+    try testing.expect(!accepts(?[]const u8, ?[4]u8));
     // A bare `null` literal, for optional fields only.
     try testing.expect(accepts(?i64, @TypeOf(null)));
     try testing.expect(accepts(?[]const u8, @TypeOf(null)));
@@ -309,6 +320,13 @@ test "field_value.toSqlValue converts every accepted shape" {
     try testing.expectEqualStrings("literal", toSqlValue(.string, "literal").string);
     try testing.expectEqualStrings("slice", toSqlValue(.text, a).string);
     try testing.expectEqualStrings("owned", toSqlValue(.string, @as(?[]const u8, "owned")).string);
+    var mut_buf = [_]u8{ 'm', 'u', 't' };
+    const opt_mut: ?[]u8 = &mut_buf;
+    try testing.expectEqualStrings("mut", toSqlValue(.string, opt_mut).string);
+    const opt_z: ?[:0]const u8 = "zstr";
+    try testing.expectEqualStrings("zstr", toSqlValue(.string, opt_z).string);
+    const opt_lit: ?*const [5:0]u8 = "hello";
+    try testing.expectEqualStrings("hello", toSqlValue(.string, opt_lit).string);
     const null_int: ?i64 = null;
     try testing.expect(toSqlValue(.int, null_int) == .null);
     try testing.expect(toSqlValue(.string, null) == .null);
@@ -371,6 +389,13 @@ test "field_value.vectorTextAlloc: the same bytes a scalar write produces, and t
         try testing.expectEqualStrings("[]", text);
     }
 
+    {
+        var mut_vec = [_]f32{ 1.5, 2.5 };
+        const opt_mut_vec: ?[]f32 = &mut_vec;
+        const text = (try vectorTextAlloc(a, opt_mut_vec, 2)).?;
+        defer a.free(text);
+        try testing.expectEqualStrings("[1.5,2.5]", text);
+    }
     // A failure part-way through allocates nothing that is not released: the
     // testing allocator is the ledger.
     try testing.expectError(error.ValidationFailed, vectorTextAlloc(a, &[_]f32{ 1, 2 }, 3));

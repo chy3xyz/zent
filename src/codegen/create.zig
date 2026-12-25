@@ -318,6 +318,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
         /// the arena dies. `Save` passes `self.allocator` (unchanged
         /// behaviour), `SaveIn` passes the caller's arena.
         fn saveInternal(self: *Self, comptime or_replace: bool, comptime ignore_conflicts: bool, conflict_columns: ?[]const []const u8, entity_alloc: std.mem.Allocator) SaveError!Entity {
+            if (conflict_columns) |cc| if (cc.len == 0) return error.ValidationFailed;
             if (info.policy) |p| {
                 var ctx = self.privacy_ctx orelse return error.PrivacyDenied;
                 ctx.op = .create;
@@ -597,6 +598,52 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     // case leave the pk at its zero value just like SQLite/PG.
                     if (ignore_conflicts and res.rows_affected_known and res.rows_affected == 0) {
                         row_inserted = false;
+                    } else if (or_replace and mapped_conflict != null and (!res.rows_affected_known or res.rows_affected != 1)) {
+                        // On MySQL, `ON DUPLICATE KEY UPDATE` keeps the existing
+                        // row's textual PK (`id=id`) and reports `rows_affected`
+                        // as 2 (updated) or 0 (matched unchanged) rather than 1
+                        // (inserted). Look up the real DB primary key by the
+                        // conflict columns so both the returned entity and any
+                        // subsequent `AddEdge` junction inserts use the true key.
+                        var sel = try sql.Select(self.allocator, dialect, &.{.{ .table = null, .name = pk_col }});
+                        defer sel.deinit();
+                        _ = sel.from(sql.Table(info.table_name));
+                        var all_conflict_vals = true;
+                        for (conflict_columns.?, mapped_conflict.?) |cf_name, cf_col| {
+                            var val: ?sql.Value = null;
+                            for (self.values.items) |fv| {
+                                if (std.mem.eql(u8, fv.name, cf_name) or std.mem.eql(u8, columnName(info, fv.name), cf_col)) {
+                                    val = fv.value;
+                                }
+                            }
+                            if (val) |v| {
+                                if (v == .null) {
+                                    _ = try sel.where(sql.IsNull(cf_col));
+                                } else {
+                                    _ = try sel.where(sql.EQ(cf_col, v));
+                                }
+                            } else {
+                                all_conflict_vals = false;
+                                break;
+                            }
+                        }
+                        if (all_conflict_vals) {
+                            var sq = sel.takeQuery() catch |err| return mapBuildError(err);
+                            defer sq.deinit();
+                            self.ensureDeadline();
+                            var pk_rows = try self.driver.queryCtx(&self.execution_context, sq.sql, sq.args);
+                            defer pk_rows.deinit();
+                            if (pk_rows.next()) |pk_row| {
+                                const existing_pk = pk_row.getText(0) orelse return error.TypeMismatch;
+                                @field(entity, info.pk_field) = try entity_alloc.dupe(u8, existing_pk);
+                            } else {
+                                if (pk_rows.nextError()) |e| return e;
+                                return error.NotFound;
+                            }
+                            if (pk_rows.nextError()) |e| return e;
+                        } else {
+                            @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
+                        }
                     } else {
                         @field(entity, info.pk_field) = try entity_alloc.dupe(u8, textPrimaryKeyFrom(self.values.items, info.pk_field) orelse return error.MissingPrimaryKey);
                     }
@@ -737,7 +784,15 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     .string => |s| s,
                     else => return error.TypeMismatch,
                 };
-                if (comptime T != []const f32 and T != []f32 and @hasField(Entity, "json_arena")) {
+                if (comptime T == []const f32 or T == []f32) {
+                    const parsed = std.json.parseFromSlice(T, allocator, json_text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.TypeMismatch,
+                    };
+                    defer parsed.deinit();
+                    return try allocator.dupe(f32, parsed.value);
+                }
+                if (comptime @hasField(Entity, "json_arena")) {
                     const arena = if (entity.json_arena) |a| a else blk: {
                         const a = try allocator.create(std.heap.ArenaAllocator);
                         a.* = std.heap.ArenaAllocator.init(allocator);
@@ -750,10 +805,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                         else => error.TypeMismatch,
                     };
                 }
-                return std.json.parseFromSliceLeaky(T, allocator, json_text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    else => error.TypeMismatch,
-                };
+                return error.TypeMismatch;
             }
             return switch (@typeInfo(T)) {
                 .int => switch (value) {
@@ -785,7 +837,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             else => return error.TypeMismatch,
                         });
                     }
-                    if (T == []const f32) {
+                    if (T == []const f32 or T == []f32) {
                         // `field.Vector`: the column carries pgvector's text
                         // form, and the returned entity owns the parsed slice
                         // (`deinitEntity` frees it, like any other slice field).
@@ -816,10 +868,7 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                             else => error.TypeMismatch,
                         };
                     }
-                    return std.json.parseFromSliceLeaky(T, allocator, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        else => error.TypeMismatch,
-                    };
+                    return error.TypeMismatch;
                 },
             };
         }
@@ -1473,9 +1522,7 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                 for (row.items) |fv| {
                     inline for (info.fields) |f| {
                         if (std.mem.eql(u8, f.name, fv.name)) {
-                            for (f.validators) |v| {
-                                if (!v.validate(fv.value)) return error.ValidationFailed;
-                            }
+                            try validateSqlValue(f, fv.value);
                         }
                     }
                 }
@@ -1520,16 +1567,16 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                 const res = try self.driver.execCtx(&self.execution_context, query.sql, query.args);
                 total_affected += if (res.rows_affected_known) res.rows_affected else rows_in_chunk;
 
-                if (self.logger.onExec) |log| {
-                    log(.{
-                        .sql = query.sql,
-                        .args = query.args,
-                        .duration_us = nowUs() - start,
-                        .rows_affected = res.rows_affected,
-                        .rows_affected_known = res.rows_affected_known,
-                        .table_name = info.table_name,
-                    });
-                }
+                try self.logBulkExec(
+                    first_row.items,
+                    cols_per_row,
+                    rows_in_chunk,
+                    query.sql,
+                    query.args,
+                    nowUs() - start,
+                    res.rows_affected,
+                    res.rows_affected_known,
+                );
 
                 start_row = end_row;
             }
@@ -1546,10 +1593,64 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             return total_affected;
         }
 
+        fn logBulkExec(
+            self: *Self,
+            first_row_items: []const FieldValue,
+            cols_per_row: usize,
+            rows_in_chunk: usize,
+            sql_text: []const u8,
+            query_args: []const sql.Value,
+            duration_us: u64,
+            rows_affected: usize,
+            rows_affected_known: bool,
+        ) error{OutOfMemory}!void {
+            const log = self.logger.onExec orelse return;
+            const has_sensitive = comptime blk: {
+                for (info.fields) |f| {
+                    if (f.sensitive) break :blk true;
+                }
+                break :blk false;
+            };
+            if (has_sensitive) {
+                const log_args = try self.allocator.alloc(sql.Value, query_args.len);
+                defer self.allocator.free(log_args);
+                @memcpy(log_args, query_args);
+                for (first_row_items, 0..) |fv, ci| {
+                    inline for (info.fields) |f| {
+                        if ((std.mem.eql(u8, f.name, fv.name) or std.mem.eql(u8, f.column_name, fv.name)) and f.sensitive) {
+                            var ri: usize = 0;
+                            while (ri < rows_in_chunk) : (ri += 1) {
+                                const idx = ri * cols_per_row + ci;
+                                if (idx < log_args.len) log_args[idx] = .{ .string = "***" };
+                            }
+                        }
+                    }
+                }
+                log(.{
+                    .sql = sql_text,
+                    .args = log_args,
+                    .duration_us = duration_us,
+                    .rows_affected = rows_affected,
+                    .rows_affected_known = rows_affected_known,
+                    .table_name = info.table_name,
+                });
+            } else {
+                log(.{
+                    .sql = sql_text,
+                    .args = query_args,
+                    .duration_us = duration_us,
+                    .rows_affected = rows_affected,
+                    .rows_affected_known = rows_affected_known,
+                    .table_name = info.table_name,
+                });
+            }
+        }
+
         fn saveInternal(self: *Self, comptime or_replace: bool, conflict_columns: ?[]const []const u8) SaveError!std.array_list.Managed(i64) {
             if (comptime @FieldType(Entity, info.pk_field) != i64) {
                 @compileError("BulkInsert.Save requires an i64 primary key; use SaveExec for non-integer primary keys");
             }
+            if (conflict_columns) |cc| if (cc.len == 0) return error.ValidationFailed;
             if (info.policy) |p| {
                 var ctx = self.privacy_ctx orelse return error.PrivacyDenied;
                 ctx.op = .create;
@@ -1728,47 +1829,16 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         chunk_ids += 1;
                     }
                     if (rows.nextError()) |e| return e;
-                    if (self.logger.onExec) |log| {
-                        const has_sensitive = comptime blk: {
-                            for (info.fields) |f| {
-                                if (f.sensitive) break :blk true;
-                            }
-                            break :blk false;
-                        };
-                        if (has_sensitive) {
-                            const log_args = try self.allocator.alloc(sql.Value, query.args.len);
-                            defer self.allocator.free(log_args);
-                            @memcpy(log_args, query.args);
-                            for (first_row.items, 0..) |fv, ci| {
-                                inline for (info.fields) |f| {
-                                    if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
-                                        var ri: usize = 0;
-                                        while (ri < rows_in_chunk) : (ri += 1) {
-                                            const idx = ri * cols_per_row + ci;
-                                            if (idx < log_args.len) log_args[idx] = .{ .string = "***" };
-                                        }
-                                    }
-                                }
-                            }
-                            log(.{
-                                .sql = full_sql,
-                                .args = log_args,
-                                .duration_us = nowUs() - start,
-                                .rows_affected = chunk_ids,
-                                .rows_affected_known = true,
-                                .table_name = info.table_name,
-                            });
-                        } else {
-                            log(.{
-                                .sql = full_sql,
-                                .args = query.args,
-                                .duration_us = nowUs() - start,
-                                .rows_affected = chunk_ids,
-                                .rows_affected_known = true,
-                                .table_name = info.table_name,
-                            });
-                        }
-                    }
+                    try self.logBulkExec(
+                        first_row.items,
+                        cols_per_row,
+                        rows_in_chunk,
+                        full_sql,
+                        query.args,
+                        nowUs() - start,
+                        chunk_ids,
+                        true,
+                    );
                 } else {
                     // MySQL has no RETURNING, and one statement cannot answer a
                     // per-row id either: `LAST_INSERT_ID()` answers the
@@ -1797,44 +1867,20 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                         self.ensureDeadline();
                         const start = nowUs();
                         const res = try self.driver.execCtx(&self.execution_context, full_sql, query.args);
-                        if (self.logger.onExec) |log| {
-                            const has_sensitive = comptime blk: {
-                                for (info.fields) |f| {
-                                    if (f.sensitive) break :blk true;
-                                }
-                                break :blk false;
-                            };
-                            if (has_sensitive) {
-                                const log_args = try self.allocator.alloc(sql.Value, query.args.len);
-                                defer self.allocator.free(log_args);
-                                @memcpy(log_args, query.args);
-                                for (first_row.items, 0..) |fv, ci| {
-                                    inline for (info.fields) |f| {
-                                        if (std.mem.eql(u8, f.name, fv.name) and f.sensitive) {
-                                            if (ci < log_args.len) log_args[ci] = .{ .string = "***" };
-                                        }
-                                    }
-                                }
-                                log(.{
-                                    .sql = full_sql,
-                                    .args = log_args,
-                                    .duration_us = nowUs() - start,
-                                    .rows_affected = res.rows_affected,
-                                    .rows_affected_known = res.rows_affected_known,
-                                    .table_name = info.table_name,
-                                });
-                            } else {
-                                log(.{
-                                    .sql = full_sql,
-                                    .args = query.args,
-                                    .duration_us = nowUs() - start,
-                                    .rows_affected = res.rows_affected,
-                                    .rows_affected_known = res.rows_affected_known,
-                                    .table_name = info.table_name,
-                                });
-                            }
-                        }
-                        try ids.append(res.last_insert_id orelse return error.MissingLastInsertId);
+                        try self.logBulkExec(
+                            first_row.items,
+                            cols_per_row,
+                            1,
+                            full_sql,
+                            query.args,
+                            nowUs() - start,
+                            res.rows_affected,
+                            res.rows_affected_known,
+                        );
+                        const row_id = res.last_insert_id orelse
+                            intPrimaryKeyFrom(self.rows.items[start_row + ri].items, info.pk_field) orelse
+                            return error.MissingLastInsertId;
+                        try ids.append(row_id);
                     }
                 }
 
@@ -3783,4 +3829,390 @@ test "Track1 create: MySQL explicit non-zero i64 PK fallback, ODKU text PK prese
     _ = try bi.setFieldValue("name", "two");
     const count = try bi.SaveExec();
     try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "Track2: BulkInsert.SaveExec validates .NotEmpty/.Positive/.VarChar and masks .Sensitive in logger" {
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+
+    const ValidatedUuid = Schema("T2BulkExecValidated", .{
+        .fields = &.{
+            field.UUID("id"),
+            field.String("name").NotEmpty(),
+            field.Int("score").Positive(),
+            field.String("code").VarChar(5),
+            field.String("secret").Sensitive(),
+        },
+    });
+    const g = comptime buildGraph(&.{ValidatedUuid});
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+
+    const LogCapture = struct {
+        var calls: usize = 0;
+        var saw_plaintext: bool = false;
+        var masked_count: usize = 0;
+        var saw_name: bool = false;
+
+        fn onExec(ctx: LogContext) void {
+            calls += 1;
+            for (ctx.args orelse &.{}) |arg| {
+                if (arg == .string) {
+                    if (std.mem.eql(u8, arg.string, "top-secret-1") or std.mem.eql(u8, arg.string, "top-secret-2")) {
+                        saw_plaintext = true;
+                    }
+                    if (std.mem.eql(u8, arg.string, "***")) {
+                        masked_count += 1;
+                    }
+                    if (std.mem.eql(u8, arg.string, "alice")) {
+                        saw_name = true;
+                    }
+                }
+            }
+        }
+    };
+    LogCapture.calls = 0;
+    LogCapture.saw_plaintext = false;
+    LogCapture.masked_count = 0;
+    LogCapture.saw_name = false;
+
+    var cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+    cli.logger = .{ .onExec = LogCapture.onExec };
+
+    // Valid batch succeeds and redacts every row's .Sensitive() argument.
+    {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("id", "uuid-1");
+        _ = try bi.setFieldValue("name", "alice");
+        _ = try bi.setFieldValue("score", 10);
+        _ = try bi.setFieldValue("code", "abc12");
+        _ = try bi.setFieldValue("secret", "top-secret-1");
+        _ = try bi.Next();
+        _ = try bi.setFieldValue("id", "uuid-2");
+        _ = try bi.setFieldValue("name", "bob");
+        _ = try bi.setFieldValue("score", 20);
+        _ = try bi.setFieldValue("code", "xy");
+        _ = try bi.setFieldValue("secret", "top-secret-2");
+        try std.testing.expectEqual(@as(usize, 2), try bi.SaveExec());
+        try std.testing.expectEqual(@as(usize, 1), LogCapture.calls);
+        try std.testing.expect(!LogCapture.saw_plaintext);
+        try std.testing.expectEqual(@as(usize, 2), LogCapture.masked_count);
+        try std.testing.expect(LogCapture.saw_name);
+    }
+
+    // .NotEmpty() rejection
+    {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("id", "uuid-3");
+        _ = try bi.setFieldValue("name", "");
+        _ = try bi.setFieldValue("score", 5);
+        _ = try bi.setFieldValue("code", "ok");
+        _ = try bi.setFieldValue("secret", "s");
+        try std.testing.expectError(error.ValidationFailed, bi.SaveExec());
+    }
+
+    // .Positive() rejection
+    {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("id", "uuid-4");
+        _ = try bi.setFieldValue("name", "carl");
+        _ = try bi.setFieldValue("score", 0);
+        _ = try bi.setFieldValue("code", "ok");
+        _ = try bi.setFieldValue("secret", "s");
+        try std.testing.expectError(error.ValidationFailed, bi.SaveExec());
+    }
+
+    // .VarChar(5) length ceiling rejection
+    {
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("id", "uuid-5");
+        _ = try bi.setFieldValue("name", "dana");
+        _ = try bi.setFieldValue("score", 5);
+        _ = try bi.setFieldValue("code", "toolong");
+        _ = try bi.setFieldValue("secret", "s");
+        try std.testing.expectError(error.ValidationFailed, bi.SaveExec());
+    }
+}
+
+test "Track2: Upsert empty conflict_columns, MySQL UUID conflict lookup + AddEdge, and MySQL bulk explicit PK" {
+    const field = @import("../core/field.zig");
+    const edge = @import("../core/edge.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const client_mod = @import("client.zig");
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+    const migrate = @import("../migrate.zig");
+
+    const allocator = std.testing.allocator;
+
+    // 1. Empty conflict_columns returns error.ValidationFailed on both Create and BulkInsert.
+    {
+        const Item = Schema("T2EmptyConflict", .{
+            .fields = &.{field.String("email").Unique()},
+        });
+        const g = comptime buildGraph(&.{Item});
+        var drv = try SQLiteDriver.open(allocator, ":memory:");
+        defer drv.close();
+        try migrate.migrateSchema(allocator, drv.asDriver(), g.types);
+        const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, drv.asDriver());
+
+        var cb = try cli.Create();
+        defer cb.deinit();
+        _ = try cb.setFieldValue("email", "a@b.com");
+        try std.testing.expectError(error.ValidationFailed, cb.SaveOrUpdateOn(&.{}));
+
+        var bi = try cli.BulkInsert();
+        defer bi.deinit();
+        _ = try bi.setFieldValue("email", "a@b.com");
+        try std.testing.expectError(error.ValidationFailed, bi.SaveOrUpdateOn(&.{}));
+    }
+
+    // 2. MySQL text/UUID PK SaveOrUpdateOn conflict looks up real DB PK for both returned entity and AddEdge.
+    {
+        const SingleTextRow = struct {
+            text: []const u8,
+            yielded: bool = false,
+
+            fn columnCount(_: *anyopaque) usize {
+                return 1;
+            }
+            fn colName(_: *anyopaque, _: usize) []const u8 {
+                return "id";
+            }
+            fn getBool(_: *anyopaque, _: usize) ?bool {
+                return null;
+            }
+            fn getInt(_: *anyopaque, _: usize) ?i64 {
+                return null;
+            }
+            fn getFloat(_: *anyopaque, _: usize) ?f64 {
+                return null;
+            }
+            fn getText(ptr: *anyopaque, _: usize) ?[]const u8 {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                return self.text;
+            }
+            fn getBlob(_: *anyopaque, _: usize) ?[]const u8 {
+                return null;
+            }
+            fn isNull(_: *anyopaque, _: usize) bool {
+                return false;
+            }
+            const row_vtable: sql_driver.Row.VTable = .{
+                .columnCount = columnCount,
+                .columnName = colName,
+                .getBool = getBool,
+                .getInt = getInt,
+                .getFloat = getFloat,
+                .getText = getText,
+                .getBlob = getBlob,
+                .isNull = isNull,
+            };
+
+            fn next(ptr: *anyopaque) ?sql_driver.Row {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (self.yielded) return null;
+                self.yielded = true;
+                return .{ .ptr = ptr, .vtable = &row_vtable };
+            }
+            fn deinit(_: *anyopaque) void {}
+            const rows_vtable: sql_driver.Rows.VTable = .{
+                .next = next,
+                .deinit = deinit,
+            };
+        };
+
+        const MockMysqlUpsert = struct {
+            alloc: std.mem.Allocator,
+            affected: usize = 2,
+            query_calls: usize = 0,
+            last_junction_pk: ?[]u8 = null,
+            row_state: SingleTextRow = .{ .text = "uuid-existing-in-db" },
+
+            fn exec(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, s: []const u8, args: []const sql.Value) sql_driver.Error!sql_driver.Result {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (std.mem.indexOf(u8, s, "t2_mysql_tag_t2_mysql_user") != null and args.len > 0 and args[0] == .string) {
+                    if (self.last_junction_pk) |old| self.alloc.free(old);
+                    self.last_junction_pk = self.alloc.dupe(u8, args[0].string) catch return error.OutOfMemory;
+                }
+                return .{ .rows_affected = self.affected, .rows_affected_known = true, .last_insert_id = null };
+            }
+            fn query(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, s: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (std.mem.indexOf(u8, s, "SELECT `id` FROM `t2_mysql_user` WHERE `email` = ?") == null) {
+                    return error.QueryFailed;
+                }
+                self.query_calls += 1;
+                self.row_state.yielded = false;
+                return .{ .ptr = &self.row_state, .vtable = &SingleTextRow.rows_vtable };
+            }
+            fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+                return error.DriverFailed;
+            }
+            fn dialect(_: *anyopaque) Dialect {
+                return Dialect.mysql;
+            }
+            fn close(_: *anyopaque) void {}
+            fn ping(_: *anyopaque) sql_driver.Error!void {}
+            fn inTransaction(_: *anyopaque) bool {
+                return false;
+            }
+            fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+                return error.DriverFailed;
+            }
+            const vtable: sql_driver.Driver.VTable = .{
+                .exec = exec,
+                .query = query,
+                .beginTx = beginTx,
+                .dialect = dialect,
+                .close = close,
+                .ping = ping,
+                .inTransaction = inTransaction,
+                .beginSavepoint = beginSavepoint,
+            };
+        };
+
+        const S = struct {
+            const index = @import("../core/index.zig");
+            const Tag = struct {
+                pub const schema_name = "T2MysqlTag";
+                pub const fields: []const field.Field = &.{field.String("label")};
+                pub const edges: []const edge.Edge = &.{edge.To("users", User)};
+                pub const indexes: []const index.Index = &.{};
+            };
+            const User = struct {
+                pub const schema_name = "T2MysqlUser";
+                pub const fields: []const field.Field = &.{
+                    field.UUID("id"),
+                    field.String("email").Unique(),
+                    field.String("name"),
+                };
+                pub const edges: []const edge.Edge = &.{edge.To("tags", Tag)};
+                pub const indexes: []const index.Index = &.{};
+            };
+        };
+        const g = comptime buildGraph(&.{ S.Tag, S.User });
+        var mock = MockMysqlUpsert{ .alloc = allocator };
+        defer if (mock.last_junction_pk) |p| allocator.free(p);
+        const drv = sql_driver.Driver{ .ptr = &mock, .vtable = &MockMysqlUpsert.vtable };
+        const cli = client_mod.EntityClient(g.types, g.types[1]).init(allocator, drv);
+
+        // Conflict updated existing row (rows_affected = 2): queries back real DB PK and uses it in AddEdge.
+        {
+            var cb = try cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("id", "uuid-proposed-new");
+            _ = try cb.setFieldValue("email", "alice@example.com");
+            _ = try cb.setFieldValue("name", "Alice v2");
+            _ = try cb.AddEdge("tags", &.{7});
+            var saved = try cb.SaveOrUpdateOn(&.{"email"});
+            defer cli.deinitRow(&saved);
+            try std.testing.expectEqual(@as(usize, 1), mock.query_calls);
+            try std.testing.expectEqualStrings("uuid-existing-in-db", saved.id);
+            try std.testing.expectEqualStrings("uuid-existing-in-db", mock.last_junction_pk.?);
+        }
+
+        // Conflict matched identical row (rows_affected = 0): also queries back real DB PK.
+        {
+            mock.affected = 0;
+            var cb = try cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("id", "uuid-proposed-new-2");
+            _ = try cb.setFieldValue("email", "alice@example.com");
+            _ = try cb.setFieldValue("name", "Alice v2");
+            var saved = try cb.SaveOrUpdateOn(&.{"email"});
+            defer cli.deinitRow(&saved);
+            try std.testing.expectEqual(@as(usize, 2), mock.query_calls);
+            try std.testing.expectEqualStrings("uuid-existing-in-db", saved.id);
+        }
+
+        // Fresh insert (rows_affected = 1): keeps caller's PK without issuing SELECT lookup.
+        {
+            mock.affected = 1;
+            var cb = try cli.Create();
+            defer cb.deinit();
+            _ = try cb.setFieldValue("id", "uuid-brand-new");
+            _ = try cb.setFieldValue("email", "bob@example.com");
+            _ = try cb.setFieldValue("name", "Bob");
+            var saved = try cb.SaveOrUpdateOn(&.{"email"});
+            defer cli.deinitRow(&saved);
+            try std.testing.expectEqual(@as(usize, 2), mock.query_calls);
+            try std.testing.expectEqualStrings("uuid-brand-new", saved.id);
+        }
+    }
+
+    // 3. MySQL BulkInsert.Save falls back to explicit non-zero integer PK when last_insert_id is null.
+    {
+        const MockMysqlNullId = struct {
+            fn exec(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Result {
+                return .{ .rows_affected = 1, .rows_affected_known = true, .last_insert_id = null };
+            }
+            fn query(_: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const sql.Value) sql_driver.Error!sql_driver.Rows {
+                return error.DriverFailed;
+            }
+            fn beginTx(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+                return error.DriverFailed;
+            }
+            fn dialect(_: *anyopaque) Dialect {
+                return Dialect.mysql;
+            }
+            fn close(_: *anyopaque) void {}
+            fn ping(_: *anyopaque) sql_driver.Error!void {}
+            fn inTransaction(_: *anyopaque) bool {
+                return false;
+            }
+            fn beginSavepoint(_: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+                return error.DriverFailed;
+            }
+            const vtable: sql_driver.Driver.VTable = .{
+                .exec = exec,
+                .query = query,
+                .beginTx = beginTx,
+                .dialect = dialect,
+                .close = close,
+                .ping = ping,
+                .inTransaction = inTransaction,
+                .beginSavepoint = beginSavepoint,
+            };
+        };
+        var dummy: u8 = 0;
+        const mysql_drv = sql_driver.Driver{ .ptr = &dummy, .vtable = &MockMysqlNullId.vtable };
+        const BulkInt = Schema("T2MysqlBulkInt", .{
+            .fields = &.{field.String("name")},
+        });
+        const g = comptime buildGraph(&.{BulkInt});
+        const cli = client_mod.EntityClient(g.types, g.types[0]).init(allocator, mysql_drv);
+
+        // Explicit non-zero PKs succeed.
+        {
+            var bi = try cli.BulkInsert();
+            defer bi.deinit();
+            _ = try bi.setFieldValue("id", 101);
+            _ = try bi.setFieldValue("name", "a");
+            _ = try bi.Next();
+            _ = try bi.setFieldValue("id", 102);
+            _ = try bi.setFieldValue("name", "b");
+            var ids = try bi.Save();
+            defer ids.deinit();
+            try std.testing.expectEqualSlices(i64, &.{ 101, 102 }, ids.items);
+        }
+        // Omitted PK still returns MissingLastInsertId.
+        {
+            var bi = try cli.BulkInsert();
+            defer bi.deinit();
+            _ = try bi.setFieldValue("name", "no-pk");
+            try std.testing.expectError(error.MissingLastInsertId, bi.Save());
+        }
+    }
 }

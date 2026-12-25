@@ -2436,11 +2436,15 @@ fn isPgEscapeStringPrefix(sql: []const u8, quote_pos: usize) bool {
     return !(std.ascii.isAlphanumeric(before) or before == '_');
 }
 
-fn skipSqlBlockComment(sql: []const u8, start: usize) usize {
-    var depth: usize = 0;
-    var i = start;
+fn isSqlIdentChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$';
+}
+
+fn skipSqlBlockComment(sql: []const u8, start: usize, nest: bool) usize {
+    var depth: usize = 1;
+    var i = start + 2;
     while (i + 1 < sql.len) {
-        if (sql[i] == '/' and sql[i + 1] == '*') {
+        if (nest and sql[i] == '/' and sql[i + 1] == '*') {
             depth += 1;
             i += 2;
             continue;
@@ -2495,7 +2499,10 @@ fn splitSqlStatementsForDialect(allocator: std.mem.Allocator, sql: []const u8, d
             continue;
         }
         if (c == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
-            i = skipSqlBlockComment(sql, i);
+            if (is_mysql and i + 2 < sql.len and sql[i + 2] == '!') {
+                if (start == null) start = i;
+            }
+            i = skipSqlBlockComment(sql, i, dialect.kind() == .postgres);
             continue;
         }
         if (c == '\'' or c == '"' or c == '`') {
@@ -2504,7 +2511,7 @@ fn splitSqlStatementsForDialect(allocator: std.mem.Allocator, sql: []const u8, d
             i = skipSqlQuoted(sql, i, c, allow_bs);
             continue;
         }
-        if (c == '$') {
+        if (c == '$' and dialect.kind() == .postgres and (i == 0 or !isSqlIdentChar(sql[i - 1]))) {
             if (skipSqlDollarQuoted(sql, i)) |end| {
                 if (start == null) start = i;
                 i = end;
@@ -8850,4 +8857,94 @@ test "planUniqueColumnIndex skips duplicate unique index already declared in tab
         try std.testing.expectEqual(@as(usize, 1), plan.items.len);
         try std.testing.expect(std.mem.indexOf(u8, plan.items[0].sql, "uq_p29_comp_member_code_zent") != null);
     }
+}
+
+test "splitSqlStatementsForDialect gates dollar-quoting to PostgreSQL with lexical boundary" {
+    const allocator = std.testing.allocator;
+
+    // (a) Identifiers containing `$tag$` must not trigger dollar-quoting on any dialect.
+    const ident_sql = "CREATE TABLE a$x$b (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY);";
+    for ([_]Dialect{ Dialect.sqlite, Dialect.postgres, Dialect.mysql }) |dialect| {
+        const stmts = try splitSqlStatementsForDialect(allocator, ident_sql, dialect);
+        defer {
+            for (stmts) |s| allocator.free(s);
+            allocator.free(stmts);
+        }
+        try std.testing.expectEqual(@as(usize, 2), stmts.len);
+        try std.testing.expectEqualStrings("CREATE TABLE a$x$b (id INTEGER PRIMARY KEY)", stmts[0]);
+        try std.testing.expectEqualStrings("CREATE TABLE c (id INTEGER PRIMARY KEY)", stmts[1]);
+    }
+
+    // (b) `$$` in SQLite and MySQL (quoted or unquoted) never swallows subsequent statements.
+    const quoted_dd_sql = "CREATE TABLE t (x TEXT DEFAULT '$$'); SELECT 1;";
+    const bare_dd_sql = "SELECT $$ + 1; SELECT 2;";
+    for ([_]Dialect{ Dialect.sqlite, Dialect.mysql }) |dialect| {
+        const stmts1 = try splitSqlStatementsForDialect(allocator, quoted_dd_sql, dialect);
+        defer {
+            for (stmts1) |s| allocator.free(s);
+            allocator.free(stmts1);
+        }
+        try std.testing.expectEqual(@as(usize, 2), stmts1.len);
+        try std.testing.expectEqualStrings("CREATE TABLE t (x TEXT DEFAULT '$$')", stmts1[0]);
+        try std.testing.expectEqualStrings("SELECT 1", stmts1[1]);
+
+        const stmts2 = try splitSqlStatementsForDialect(allocator, bare_dd_sql, dialect);
+        defer {
+            for (stmts2) |s| allocator.free(s);
+            allocator.free(stmts2);
+        }
+        try std.testing.expectEqual(@as(usize, 2), stmts2.len);
+        try std.testing.expectEqualStrings("SELECT $$ + 1", stmts2[0]);
+        try std.testing.expectEqualStrings("SELECT 2", stmts2[1]);
+    }
+
+    // (c) Valid PostgreSQL dollar-quoted function body splits into 2 statements cleanly.
+    const pg_fn_sql = "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; PERFORM 2; END; $$; SELECT 1;";
+    const pg_stmts = try splitSqlStatementsForDialect(allocator, pg_fn_sql, Dialect.postgres);
+    defer {
+        for (pg_stmts) |s| allocator.free(s);
+        allocator.free(pg_stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 2), pg_stmts.len);
+    try std.testing.expectEqualStrings(
+        "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; PERFORM 2; END; $$",
+        pg_stmts[0],
+    );
+    try std.testing.expectEqualStrings("SELECT 1", pg_stmts[1]);
+}
+
+test "splitSqlStatementsForDialect handles non-nested block comments on MySQL/SQLite and MySQL executable comments" {
+    const allocator = std.testing.allocator;
+
+    // (a) `/* ... /* ... */` does not nest on MySQL or SQLite, while PostgreSQL still supports nesting.
+    const glob_sql = "/* glob: /var/log/* */\nCREATE TABLE audit_logs (id INT);";
+    for ([_]Dialect{ Dialect.mysql, Dialect.sqlite }) |dialect| {
+        const stmts = try splitSqlStatementsForDialect(allocator, glob_sql, dialect);
+        defer {
+            for (stmts) |s| allocator.free(s);
+            allocator.free(stmts);
+        }
+        try std.testing.expectEqual(@as(usize, 1), stmts.len);
+        try std.testing.expectEqualStrings("CREATE TABLE audit_logs (id INT)", stmts[0]);
+    }
+
+    const pg_nested_sql = "/* outer /* inner */ outer */ SELECT 1;";
+    const pg_stmts = try splitSqlStatementsForDialect(allocator, pg_nested_sql, Dialect.postgres);
+    defer {
+        for (pg_stmts) |s| allocator.free(s);
+        allocator.free(pg_stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pg_stmts.len);
+    try std.testing.expectEqualStrings("SELECT 1", pg_stmts[0]);
+
+    // (b) MySQL `/*!...*/` executable comments are preserved as executable SQL statements.
+    const mysql_exec_sql = "/*!40101 SET NAMES utf8mb4 */; /*!50000 CREATE TABLE t (id INT) */;";
+    const mysql_stmts = try splitSqlStatementsForDialect(allocator, mysql_exec_sql, Dialect.mysql);
+    defer {
+        for (mysql_stmts) |s| allocator.free(s);
+        allocator.free(mysql_stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 2), mysql_stmts.len);
+    try std.testing.expectEqualStrings("/*!40101 SET NAMES utf8mb4 */", mysql_stmts[0]);
+    try std.testing.expectEqualStrings("/*!50000 CREATE TABLE t (id INT) */", mysql_stmts[1]);
 }

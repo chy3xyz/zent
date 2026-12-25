@@ -27,14 +27,64 @@
 //! clock itself.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zent_log = @import("../base/log.zig");
 
-/// Read `CLOCK_REALTIME` as nanoseconds since the Unix epoch, or null when the
-/// syscall fails.
+const FILETIME = extern struct {
+    dwLowDateTime: u32,
+    dwHighDateTime: u32,
+};
+
+const win32 = if (builtin.target.os.tag == .windows) struct {
+    extern "kernel32" fn GetSystemTimePreciseAsFileTime(lpSystemTimeAsFileTime: *FILETIME) callconv(.winapi) void;
+} else struct {};
+
+/// 100ns ticks between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+const windows_epoch_ticks: u64 = 116_444_736_000_000_000;
+
+fn timespecToNs(sec: i64, nsec: i64) ?i64 {
+    const sec_ns = std.math.mul(i64, sec, std.time.ns_per_s) catch return null;
+    return std.math.add(i64, sec_ns, nsec) catch return null;
+}
+
+fn filetimeTicksToUnixNs(ticks: u64) ?i64 {
+    const diff_ticks: i128 = @as(i128, ticks) - @as(i128, windows_epoch_ticks);
+    return std.math.cast(i64, diff_ticks * 100);
+}
+
+fn filetimeTicksToUnixSecs(ticks: u64) ?i64 {
+    const diff_ticks: i128 = @as(i128, ticks) - @as(i128, windows_epoch_ticks);
+    return std.math.cast(i64, @divTrunc(diff_ticks, 10_000_000));
+}
+
+/// Read the wall clock as nanoseconds since the Unix epoch, or null when the
+/// syscall fails or the result overflows `i64`.
 fn readRealtimeNs() ?i64 {
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0) return null;
-    return @as(i64, ts.sec) * std.time.ns_per_s + @as(i64, ts.nsec);
+    if (comptime builtin.target.os.tag == .windows) {
+        var ft: FILETIME = undefined;
+        win32.GetSystemTimePreciseAsFileTime(&ft);
+        const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
+        return filetimeTicksToUnixNs(ticks);
+    } else {
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0) return null;
+        return timespecToNs(@as(i64, ts.sec), @as(i64, ts.nsec));
+    }
+}
+
+/// Read the wall clock as whole seconds since the Unix epoch without going
+/// through `sec * 1e9 / 1e9` (which overflows `i64` past year 2262).
+fn readRealtimeSecs() ?i64 {
+    if (comptime builtin.target.os.tag == .windows) {
+        var ft: FILETIME = undefined;
+        win32.GetSystemTimePreciseAsFileTime(&ft);
+        const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
+        return filetimeTicksToUnixSecs(ticks);
+    } else {
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0) return null;
+        return @as(i64, ts.sec);
+    }
 }
 
 /// The one failure path: warn, then answer the epoch.
@@ -85,7 +135,7 @@ pub fn nowMilliChecked() ClockError!i64 {
 /// history's `applied_at` is written in, and the unit zent's `.time` columns
 /// (and the `TimeMixin` audit columns) store.
 pub fn nowSecs() i64 {
-    return @divTrunc(nowNanos(), std.time.ns_per_s);
+    return readRealtimeSecs() orelse failed();
 }
 
 /// True when the reading is where this module expects one: far enough from 0
@@ -149,4 +199,30 @@ test "nowMilliChecked answers in milliseconds, not nanoseconds" {
     // Two reads of the same clock may legitimately differ by a tick, never by
     // a second: an ns-vs-ms mix-up is three orders of magnitude apart.
     try std.testing.expect(delta < 1000);
+}
+
+test "timespecToNs and Windows FILETIME helpers guard against i64 overflow" {
+    // Overflowing seconds must return null instead of panicking in safe builds.
+    try std.testing.expectEqual(@as(?i64, null), timespecToNs(std.math.maxInt(i64), 0));
+    try std.testing.expectEqual(@as(?i64, null), timespecToNs(std.math.minInt(i64), 0));
+    const max_whole_sec = @divTrunc(std.math.maxInt(i64), std.time.ns_per_s);
+    try std.testing.expectEqual(@as(?i64, null), timespecToNs(max_whole_sec, std.time.ns_per_s - 1));
+    try std.testing.expectEqual(@as(?i64, 1_700_000_000 * std.time.ns_per_s + 123), timespecToNs(1_700_000_000, 123));
+
+    // Windows FILETIME at Unix epoch (1970-01-01T00:00:00Z) maps to 0.
+    try std.testing.expectEqual(@as(?i64, 0), filetimeTicksToUnixNs(windows_epoch_ticks));
+    try std.testing.expectEqual(@as(?i64, 0), filetimeTicksToUnixSecs(windows_epoch_ticks));
+
+    // 1.5 seconds after Unix epoch.
+    const t_1_5s = windows_epoch_ticks + 15_000_000;
+    try std.testing.expectEqual(@as(?i64, 1_500_000_000), filetimeTicksToUnixNs(t_1_5s));
+    try std.testing.expectEqual(@as(?i64, 1), filetimeTicksToUnixSecs(t_1_5s));
+
+    // Pre-1970 FILETIME produces negative Unix timestamps without unsigned underflow.
+    try std.testing.expectEqual(@as(?i64, -1_000_000_000), filetimeTicksToUnixNs(windows_epoch_ticks - 10_000_000));
+    try std.testing.expectEqual(@as(?i64, -1), filetimeTicksToUnixSecs(windows_epoch_ticks - 10_000_000));
+
+    // Far-future FILETIME overflows i64 ns (returns null) but still converts cleanly to i64 seconds.
+    try std.testing.expectEqual(@as(?i64, null), filetimeTicksToUnixNs(std.math.maxInt(u64)));
+    try std.testing.expect(filetimeTicksToUnixSecs(std.math.maxInt(u64)) != null);
 }
