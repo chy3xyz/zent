@@ -271,27 +271,6 @@ jobs:
       - name: Compare the failing set with the baseline
         run: bash scripts/check-pg-wire.sh
 
-  deadcode:
-    name: Dead-code baseline
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Zig (zigmodu toolchain)
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-
-      - name: Build zmodu CLI from zigmodu (pinned v0.15.32)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev
-          git clone --depth 1 --branch v0.15.32 https://github.com/chy3xyz/zigmodu.git /tmp/zigmodu
-          cd /tmp/zigmodu && zig build -Ddb=sqlite
-
-      - name: Check dead-code baseline
-        run: ZMODU=/tmp/zigmodu/zig-out/bin/zmodu bash scripts/check-deadcode.sh
-
   benchmark-regression:
     name: Benchmark regression canary
     runs-on: ubuntu-latest

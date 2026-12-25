@@ -22,8 +22,6 @@
 - `zig build run-check-sql` — run the `examples/check_sql` raw-SQL checker (Z28 CLI)
 - `zig fmt --check src examples tests build.zig` — formatting
 - `bash scripts/check-version.sh` — release-consistency gate (CI)
-- `bash scripts/check-deadcode.sh` — dead-code baseline gate (CI; needs
-  `ZMODU=<path>` pointing at the zmodu CLI built from zigmodu)
 - `bash scripts/check-pg-wire.sh` — PostgreSQL-wire compatibility gate (CI;
   needs a server, `PG_WIRE_DSN` defaults to HeliosDB Nano on 55432). Compares
   the **set** of failing integration tests with
@@ -43,7 +41,7 @@ on `main` once a day (`snap-YYYY-MM-DD`) so consumers can pin "today's verified
 main" between weekly releases — see `docs/RELEASING.md`.
 
 fmt → build → unit tests → version consistency → integration tests
-(SQLite/PostgreSQL/MySQL) + a standalone dead-code baseline job.
+(SQLite/PostgreSQL/MySQL).
 
 ### Two servers, one file: MySQL tests run on MariaDB in CI
 

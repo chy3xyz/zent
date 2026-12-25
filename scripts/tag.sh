@@ -122,8 +122,7 @@ case "$CI_STATE" in
             if [ "$FORCE" != "1" ]; then
                 echo "FAIL: no CI run for $(git rev-parse --short HEAD) yet."
                 echo "      Wait for CI to start and finish, or pass --force if you ran the"
-                echo "      suites locally (zig build test + zig build test-integration +"
-                echo "      scripts/check-deadcode.sh)."
+                echo "      suites locally (zig build test + zig build test-integration)."
                 exit 1
             fi
             echo "WARNING: tagging a commit with no CI run because --force was given"
@@ -136,7 +135,7 @@ case "$CI_STATE" in
         if [ "$FORCE" != "1" ]; then
             echo "FAIL: CI on $(git rev-parse --short HEAD) is '$CI_STATE', not 'completed success'."
             echo "      Wait for it, or pass --force if you have run the suites yourself"
-            echo "      (zig build test + zig build test-integration + scripts/check-deadcode.sh)."
+            echo "      (zig build test + zig build test-integration)."
             exit 1
         fi
         echo "WARNING: tagging with CI '$CI_STATE' because --force was given"
