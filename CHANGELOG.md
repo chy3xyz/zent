@@ -4,6 +4,79 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Fail-closed multi-tenant scoping across `scope`, `data_scope`, `Restore`, `OrderByEdgeCount`, and `EntQL`.**
+  `DataScopePolicy` now denies `.create` when `PrivacyContext.extra` is missing,
+  `dept_ids` is empty, or `dept_ids.len > max_dept_ids`; `zent.scope.withClause`
+  parenthesizes top-level `OR` clauses, skips qualified column names (`o.group`,
+  `o.limit`, `o.where`), inserts `\n` after trailing `--` (and MySQL `#`) line
+  comments, and places `AND <scope>` before trailing `ORDER BY`/`LIMIT`/`;`;
+  `DeleteBuilder.Restore` scopes `.has_neighbors_with` subqueries;
+  `OrderByEdgeCount` enforces target `soft_delete` (joining the target table on
+  M2M); `WhereEntQL` escapes `CONTAINS` wildcards (`%`/`_`/`\`) and unescapes
+  backslash quotes via `entql.parseOwned`; `examples/check_sql` `redactDsn`
+  handles unencoded `@`/`/`/`?`/`=` password forms without leaking credentials.
+- **PostgreSQL `resetSession` evicts prepared statements on pool release.**
+  Prevents a pooled connection from serving a named statement bound to a prior
+  borrower's `search_path` or dropped `TEMP TABLE` (cross-tenant access / `0A000`).
+- **Soft-delete enforcement on `Update` and `BulkUpdate`.**
+  Soft-delete entities now automatically filter `deleted_at IS NULL` in
+  `UpdateBuilder.execUpdate` and `BulkUpdateBuilder.Save`.
+
+### Fixed
+
+- **SQL drivers, statement cache, and connection pools.**
+  `ConnPool.driverInTransaction` no longer blocks on `borrow()`; `0ms` / expired
+  `borrowCtx` & `borrowWithTimeout(0)` return `PoolWaitTimeout` immediately
+  instead of sleeping through retry backoff; fair deferral broadcasts to wake
+  parked head waiters; per-call `last_error` eliminates concurrent borrow error
+  races; PostgreSQL skips `SET statement_timeout` during `PQTRANS_INERROR` and
+  `ROLLBACK`/`COMMIT` and invalidates cached timeout state; SQLite
+  `resetSession` drops `TEMP TRIGGER`s and FK-linked temp tables under `temp.`;
+  MySQL `inTransaction()` checks `SERVER_STATUS_IN_TRANS`; `ReadWritePool`
+  enforces monotonic PG LSN and single-UUID MySQL GTID positions and trips
+  `noteReplicaFailure` immediately on failed LSN probes.
+- **SQL builder, scanner, dialect lexing, and core types.**
+  `Selector` emits `LIMIT -1` (SQLite) / `LIMIT 18446744073709551615` (MySQL)
+  for `OFFSET`-only queries; PostgreSQL `E'...'` escape strings and `$` inside
+  identifiers are preserved across `translatePlaceholdersAlloc`, CTE
+  `appendRebasedSql`, and `splitSqlStatements`; `scanRowLenient` yields `null`
+  for SQL `NULL` on optional fields with non-null Zig defaults; `scanRow` checks
+  enum text before int and `zeroInit` handles non-zero-based enums;
+  `hasExecutableSql` skips standalone `;` and tracks nested `/* ... */` depth;
+  `field.encodeVector` rejects `NaN`/`+/-Inf`; `id.uuidv7` clamps timestamps to
+  48-bit milliseconds and `id.getRandom` re-seeds its thread-local CSPRNG after
+  POSIX `fork()`.
+- **Codegen, entity ownership, and services.**
+  Fixed `QueryEdge` (`queryTargetsImpl`) 4-arg `scanRowWithArena` call and
+  per-entity arena allocation; fixed `UpdateBuilder.fetchMatchedPKs` `getText`
+  for UUID/string PKs; fixed M2O `.Unique()` `From` FK wrongly marked `UNIQUE`,
+  O2O `resolveRelation` asymmetry, and self-referencing `edge.To` misclassified
+  as M2M; `execEdgeActions` binds snapshotted `matched_pks` directly (avoiding
+  MySQL error 1093 on self-referencing O2M/O2O); `dupeJsonInto`/`dupeDeep`
+  deep-copy typed JSON and tagged unions even when `json_arena == null`;
+  `deinitEntity` frees allocator-owned `[]f32` JSON slices; `CrudService`
+  `upsertMany` enforces tenant isolation and frees with `client.allocator`;
+  `crud_helpers.parseSortOptions` accepts string literals.
+- **Migrations, DDL, build system, and CI/release scripts.**
+  Views are created/updated after entity tables, M2M junction tables, and
+  `ALTER TABLE ADD COLUMN`; auto-generated FK columns inherit target PK types
+  (UUID/String/BIGINT); self-referencing implicit M2M fails at compile time
+  with a `.Through(...)` hint; PostgreSQL `INT8`/`SMALLINT` PKs preserve
+  `BIGSERIAL`/`SMALLSERIAL`; SQLite `AUTOINCREMENT` is limited to `INTEGER` and
+  non-`INTEGER` PKs emit `NOT NULL`; SQLite view convergence runs even before
+  the history version is recorded; `build.zig` supports relative `-Dxroot`,
+  Homebrew keg-only `postgresql@15..18`, removes transitive `-lsqlite3`, and
+  adds `build-test-integration`; `scripts/{release,tag,check-version,check-deadcode,check-pg-wire}.sh`
+  hardened for Linux GNU `sed`, `SIGPIPE`, remote tags, and leak detection;
+  `bench/pool.zig` joins spawned threads and releases held connections on error.
+
+### Docs
+
+- Added `docs/BEST_PRACTICES.md` §11 covering production and cross-dialect
+  pitfalls distilled from the hardening passes.
+
 ## [0.99.6] - 2026-12-24
 
 ### Changed
