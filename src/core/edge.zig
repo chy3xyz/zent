@@ -123,19 +123,17 @@ pub fn resolveRelation(edge: Edge, comptime inverse: ?Edge) Relation {
 
     if (edge.kind == .from) {
         // From edge: this entity has a FK column pointing to the target.
-        // unique=true → O2O or M2O (each entity points to at most one target)
-        // unique=false → M2O (many current entities can point to one target)
-        if (is_unique and inverse_unique) return .o2o;
-        if (is_unique) return .m2o; // Many cars → one user (Car.owner is unique per car)
-        return .m2o; // Non-unique From = M2O (many current entities → one target)
+        // If the inverse To edge is unique, the pair is O2O (and the FK column
+        // carries UNIQUE) even when the From side omitted `.Unique()`.
+        if (inverse_unique) return .o2o;
+        return .m2o;
     }
 
     // To edge: target has FK column pointing back to us.
     // unique=false → target can have many of us → O2M (one user → many cars)
     // unique=true → target has unique FK → O2O (one user → one card)
-    if (is_unique and inverse_unique) return .o2o;
-    if (is_unique) return .o2o; // To with unique = O2O (one user has one card)
-    return .o2m; // To without unique = O2M (one user has many cars)
+    if (is_unique) return .o2o;
+    return .o2m;
 }
 
 // ------------------------------------------------------------------

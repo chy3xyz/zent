@@ -1382,12 +1382,19 @@ fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
         const ch = sql[i];
         if (ch == '\'' or ch == '"') {
             const quote = ch;
+            const pg_escape = quote == '\'' and i > 0 and (sql[i - 1] == 'E' or sql[i - 1] == 'e') and
+                (i == 1 or !isSqlIdentChar(sql[i - 2]));
             try b.writeByte(ch);
             i += 1;
             while (i < sql.len) {
                 const c = sql[i];
                 try b.writeByte(c);
                 i += 1;
+                if (pg_escape and c == '\\' and i < sql.len) {
+                    try b.writeByte(sql[i]);
+                    i += 1;
+                    continue;
+                }
                 if (c == quote) {
                     if (i < sql.len and sql[i] == quote) {
                         try b.writeByte(sql[i]);
@@ -1769,6 +1776,13 @@ pub const Selector = struct {
             var num_buf: [32]u8 = undefined;
             const num_str = try std.fmt.bufPrint(&num_buf, "{d}", .{n});
             try s.b.writeString(num_str);
+        } else if (s.offset_val != null) {
+            // SQLite and MySQL/MariaDB reject a bare `OFFSET` without `LIMIT`.
+            switch (s.b.dialect.kind()) {
+                .sqlite => try s.b.writeString(" LIMIT -1"),
+                .mysql => try s.b.writeString(" LIMIT 18446744073709551615"),
+                .postgres, .unknown => {},
+            }
         }
         if (s.offset_val) |n| {
             try s.b.writeString(" OFFSET ");

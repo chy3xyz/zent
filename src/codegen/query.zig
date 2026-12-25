@@ -849,6 +849,9 @@ fn joinEdgePredOffender(comptime target: TypeInfo, pred: sql.Predicate) ?[]const
             if (joinEdgePredOffender(target, op.right.*)) |column| return column;
         },
         .not_ => |inner| return joinEdgePredOffender(target, inner.*),
+        .in_select => |op| {
+            if (!joinEdgeColumnKnown(target, op.column)) return op.column;
+        },
         .not_has_edge,
         .raw,
         .raw_args,
@@ -856,7 +859,6 @@ fn joinEdgePredOffender(comptime target: TypeInfo, pred: sql.Predicate) ?[]const
         .exists_fn,
         .not_exists_fn,
         .has_neighbors_with,
-        .in_select,
         .has_edge,
         => {},
     }

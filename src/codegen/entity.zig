@@ -399,9 +399,12 @@ pub fn deinitEntity(comptime infos: []const TypeInfo, comptime info: TypeInfo, s
     inline for (info.fields) |f| {
         // `.json` payloads (including slice-typed JSON like `field.JSON("tags", []const []const u8)`)
         // live in `json_arena` and were already released above — never free them
-        // a second time through the entity allocator. A raw `[]const u8` JSON
-        // column is scanned as an owned string on the entity allocator instead.
-        if (f.field_type == .json and f.zig_type != []const u8) continue;
+        // a second time through the entity allocator. Raw `[]const u8`/`[]u8`
+        // and `[]const f32`/`[]f32` columns are scanned onto the entity
+        // allocator by `scanColumn` instead, so free them here.
+        if (f.field_type == .json and
+            f.zig_type != []const u8 and f.zig_type != []u8 and
+            f.zig_type != []const f32 and f.zig_type != []f32) continue;
         if (!comptime isOwningField(f.zig_type)) continue;
         const field_type = if (f.optional) ?f.zig_type else f.zig_type;
         const fp: *field_type = &@field(self, f.name);

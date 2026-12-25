@@ -90,8 +90,11 @@ pub fn uuidv7(now_ms: i64) Uuid {
     const rng = getRandom();
     const val = rng.int(u128);
     std.mem.writeInt(u128, &b, val, .little);
-    // Clamp pre-epoch / negative clocks to 0 rather than panicking on @intCast.
-    const ms: u64 = if (now_ms > 0) @intCast(now_ms) else 0;
+    // Clamp to the RFC 9562 48-bit millisecond range [0, 2^48 - 1] so neither
+    // negative clocks nor >48-bit timestamps (e.g. accidental microseconds)
+    // panic or wrap modulo 2^48.
+    const max_u48: i64 = std.math.maxInt(u48);
+    const ms: u64 = if (now_ms <= 0) 0 else @intCast(@min(now_ms, max_u48));
     b[0] = @truncate(ms >> 40);
     b[1] = @truncate(ms >> 32);
     b[2] = @truncate(ms >> 24);

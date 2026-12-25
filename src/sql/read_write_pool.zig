@@ -250,44 +250,46 @@ pub fn ReadWritePool(comptime D: type) type {
             _ = std.c.nanosleep(&req, null);
         }
 
-        /// True when replica `index` has applied the last captured write, or
-        /// when there is nothing to wait for (SQLite, empty position, wait off).
-        fn replicaCaughtUp(self: *Self, index: usize) bool {
-            if (index >= self.read_pools.len) return false;
+        /// Report whether replica `index` has applied the last captured write,
+        /// is still lagging, or failed the probe query.
+        fn replicaCaughtUpStatus(self: *Self, index: usize) CatchUpStatus {
+            if (index >= self.read_pools.len) return .failed;
             var pos_buf: [4096]u8 = undefined;
-            const pos = self.copyWritePos(&pos_buf) orelse return true;
+            const pos = self.copyWritePos(&pos_buf) orelse return .caught_up;
             const drv = self.read_pools[index].asDriver();
             return switch (drv.dialect().kind()) {
                 .postgres => pgCaughtUp(drv, pos),
                 .mysql => mysqlCaughtUp(drv, pos),
-                .sqlite, .unknown => true,
+                .sqlite, .unknown => .caught_up,
             };
         }
 
-        fn pgCaughtUp(drv: driver.Driver, pos: []const u8) bool {
+        const CatchUpStatus = enum { caught_up, lagging, failed };
+
+        fn pgCaughtUp(drv: driver.Driver, pos: []const u8) CatchUpStatus {
             var rows = drv.query(
                 "SELECT pg_last_wal_replay_lsn() IS NOT NULL AND pg_last_wal_replay_lsn() >= $1::pg_lsn",
                 &.{.{ .string = pos }},
-            ) catch return false;
+            ) catch return .failed;
             defer rows.deinit();
-            const row = rows.next() orelse return false;
-            if (rows.nextError() != null) return false;
-            if (row.getBool(0)) |b| return b;
-            if (row.getText(0)) |t| return std.mem.eql(u8, t, "t") or std.mem.eql(u8, t, "true");
-            return false;
+            const row = rows.next() orelse return if (rows.nextError() != null) .failed else .lagging;
+            if (rows.nextError() != null) return .failed;
+            if (row.getBool(0)) |b| return if (b) .caught_up else .lagging;
+            if (row.getText(0)) |t| return if (std.mem.eql(u8, t, "t") or std.mem.eql(u8, t, "true")) .caught_up else .lagging;
+            return .lagging;
         }
 
-        fn mysqlCaughtUp(drv: driver.Driver, pos: []const u8) bool {
+        fn mysqlCaughtUp(drv: driver.Driver, pos: []const u8) CatchUpStatus {
             var rows = drv.query(
                 "SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)",
                 &.{.{ .string = pos }},
-            ) catch return false;
+            ) catch return .failed;
             defer rows.deinit();
-            const row = rows.next() orelse return false;
-            if (rows.nextError() != null) return false;
-            if (row.getInt(0)) |n| return n != 0;
-            if (row.getBool(0)) |b| return b;
-            return false;
+            const row = rows.next() orelse return if (rows.nextError() != null) .failed else .lagging;
+            if (rows.nextError() != null) return .failed;
+            if (row.getInt(0)) |n| return if (n != 0) .caught_up else .lagging;
+            if (row.getBool(0)) |b| return if (b) .caught_up else .lagging;
+            return .lagging;
         }
 
         fn waitForReplica(self: *Self, index: usize) bool {
@@ -297,7 +299,14 @@ pub fn ReadWritePool(comptime D: type) type {
             // the polling loop.
             const deadline_ns = driver.monotonicNs() +| (@as(i64, @intCast(budget)) * std.time.ns_per_ms);
             while (true) {
-                if (self.replicaCaughtUp(index)) return true;
+                switch (self.replicaCaughtUpStatus(index)) {
+                    .caught_up => return true,
+                    .failed => {
+                        self.noteReplicaFailure(index);
+                        return false;
+                    },
+                    .lagging => {},
+                }
                 if (driver.monotonicNs() >= deadline_ns) return false;
                 sleepMs(5);
             }
@@ -401,8 +410,10 @@ pub fn ReadWritePool(comptime D: type) type {
                                 _ = self.replica_unhealthy_total.fetchAdd(1, .monotonic);
                                 continue;
                             }
-                            if (self.replicaCaughtUp(peer)) {
-                                break :blk peer;
+                            switch (self.replicaCaughtUpStatus(peer)) {
+                                .caught_up => break :blk peer,
+                                .failed => self.noteReplicaFailure(peer),
+                                .lagging => {},
                             }
                         }
                         break :blk error.ReplicaUnavailable;

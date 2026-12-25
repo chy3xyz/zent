@@ -221,7 +221,11 @@ pub fn scanRowLenientWithArena(comptime T: type, allocator: std.mem.Allocator, r
                     @field(value, field_name) = .{};
                 } else {
                     if (row.isNull(col_idx)) {
-                        @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));
+                        if (comptime @typeInfo(field_type) == .optional) {
+                            @field(value, field_name) = null;
+                        } else {
+                            @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));
+                        }
                     } else {
                         // An ill-fitting value leaves the field at (an owned
                         // copy of) its default; anything else — OutOfMemory in
@@ -494,7 +498,11 @@ pub fn scanRowWithPlan(
             if (plan.indices[fi]) |idx| {
                 if (row.isNull(idx)) {
                     if (lenient) {
-                        @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));
+                        if (comptime @typeInfo(field_type) == .optional) {
+                            @field(value, field_name) = null;
+                        } else {
+                            @field(value, field_name) = try ownDefault(field_type, allocator, @field(value, field_name));
+                        }
                     } else {
                         @field(value, field_name) = try scanColumn(field_type, allocator, row, idx, json_arena);
                     }
