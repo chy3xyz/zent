@@ -1617,6 +1617,7 @@ test "MySQL: dry-run previews an incremental migration without applying it" {
     // MySQL and MariaDB: the assertions below are existence-only, which both
     // servers answer identically.
     _ = try drv.exec("DROP TABLE IF EXISTS my_dr_inc", &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS my_dr_inc", &.{}) catch {};
     _ = try drv.exec("CREATE TABLE my_dr_inc (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL)", &.{});
     _ = try drv.exec("INSERT INTO my_dr_inc (name) VALUES ('a')", &.{});
 
@@ -1665,6 +1666,7 @@ test "MySQL: dry-run fails closed on a TEXT DEFAULT in ALTER like the real path"
     // the V2 diff reaches the ALTER ADD COLUMN generator — the guard the
     // BLOB/TEXT restriction lives on for existing tables (errno 1101).
     _ = try drv.exec("DROP TABLE IF EXISTS my_dr_text", &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS my_dr_text", &.{}) catch {};
     const V1 = schema("MyDrText", .{
         .fields = &.{
             field.String("name"),
@@ -2047,7 +2049,7 @@ test "MySQL: file-based migrations" {
     // history would otherwise mark these versions as already applied.
     _ = try drv.exec("DROP TABLE IF EXISTS my_file_items", &.{});
     defer _ = drv.exec("DROP TABLE IF EXISTS my_file_items", &.{}) catch {};
-    _ = try drv.exec("DELETE FROM zent_schema_migrations WHERE version IN (?, ?)", &.{ .{ .int = 900201 }, .{ .int = 900202 } });
+    _ = drv.exec("DELETE FROM zent_schema_migrations WHERE version IN (?, ?)", &.{ .{ .int = 900201 }, .{ .int = 900202 } }) catch {};
     defer _ = drv.exec("DELETE FROM zent_schema_migrations WHERE version IN (?, ?)", &.{ .{ .int = 900201 }, .{ .int = 900202 } }) catch {};
 
     try migrate.migrateFromFiles(io, allocator, drv.asDriver(), dir_name);

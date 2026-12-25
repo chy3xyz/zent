@@ -83,6 +83,6 @@ jobs:
             printf 'Snapshot tag (automated) — not a release; the package version is unchanged.\n\n'
             printf 'Since %s:\n%s\n' "${PREV:-the beginning}" "$BODY"
           } > /tmp/body
-          git tag -a "$NAME" -F /tmp/body
+          git tag -a "$NAME" -F /tmp/body "$SHA"
           git push origin "$NAME"
           echo "tagged $NAME -> ${SHA:0:7}"

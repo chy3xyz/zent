@@ -12,6 +12,14 @@ pub const SQLiteDriver = struct {
     allocator: std.mem.Allocator,
     /// Default busy timeout used when no ExecutionContext deadline is present.
     default_busy_timeout: c_int = 5000,
+    /// Current busy timeout applied on `self.db` (guarded by `self.mutex`).
+    /// Tracked so nested same-thread statements restore the outer active
+    /// timeout instead of clobbering it back to `default_busy_timeout`.
+    active_busy_timeout: c_int = 5000,
+    /// Current ExecutionContext registered with `sqlite3_progress_handler`
+    /// (guarded by `self.mutex`). Restored on nested statement exit so an
+    /// inner exec/query never clears an outer active Rows deadline handler.
+    active_progress_ctx: ?*const driver.ExecutionContext = null,
     /// Optional prepared-statement cache. Set this field after `open()` to
     /// enable caching; null (the default) disables it.
     cache: ?cache.PreparedCache(16, *c.sqlite3_stmt) = null,
@@ -121,6 +129,7 @@ pub const SQLiteDriver = struct {
             .db = db.?,
             .allocator = allocator,
             .default_busy_timeout = default_busy_timeout,
+            .active_busy_timeout = default_busy_timeout,
             .strict_numeric_text = options.strict_numeric_text,
             .enforce_foreign_keys = options.enforce_foreign_keys,
         };
@@ -233,6 +242,9 @@ pub const SQLiteDriver = struct {
             try self.detachExtraDatabasesLocked();
         }
         _ = c.sqlite3_busy_timeout(self.db, self.default_busy_timeout);
+        self.active_busy_timeout = self.default_busy_timeout;
+        c.sqlite3_progress_handler(self.db, 0, null, null);
+        self.active_progress_ctx = null;
         if (self.enforce_foreign_keys) try self.enforceForeignKeysLocked();
         self.session_dirty = false;
     }
@@ -425,16 +437,40 @@ pub const SQLiteDriver = struct {
     }
 
     fn applyDeadline(self: *SQLiteDriver, ctx: ?*const driver.ExecutionContext, saved_timeout: *c_int) void {
-        saved_timeout.* = self.default_busy_timeout;
+        saved_timeout.* = self.active_busy_timeout;
         if (ctx) |cx| {
             if (cx.remainingMs()) |ms| {
-                _ = c.sqlite3_busy_timeout(self.db, @intCast(@min(ms, @as(u32, std.math.maxInt(c_int)))));
+                const next_ms: c_int = @intCast(@min(ms, @as(u32, std.math.maxInt(c_int))));
+                _ = c.sqlite3_busy_timeout(self.db, next_ms);
+                self.active_busy_timeout = next_ms;
             }
         }
     }
 
     fn restoreDeadline(self: *SQLiteDriver, saved_timeout: c_int) void {
-        _ = c.sqlite3_busy_timeout(self.db, saved_timeout);
+        if (self.active_busy_timeout != saved_timeout) {
+            _ = c.sqlite3_busy_timeout(self.db, saved_timeout);
+            self.active_busy_timeout = saved_timeout;
+        }
+    }
+
+    fn pushProgressHandler(self: *SQLiteDriver, ctx: ?*const driver.ExecutionContext) ?*const driver.ExecutionContext {
+        const saved = self.active_progress_ctx;
+        if (ctx) |cx| {
+            c.sqlite3_progress_handler(self.db, 100, progressCallback, @ptrCast(@constCast(cx)));
+            self.active_progress_ctx = cx;
+        }
+        return saved;
+    }
+
+    fn restoreProgressHandler(self: *SQLiteDriver, saved: ?*const driver.ExecutionContext) void {
+        if (self.active_progress_ctx == saved) return;
+        if (saved) |prev| {
+            c.sqlite3_progress_handler(self.db, 100, progressCallback, @ptrCast(@constCast(prev)));
+        } else {
+            c.sqlite3_progress_handler(self.db, 0, null, null);
+        }
+        self.active_progress_ctx = saved;
     }
 
     fn progressCallback(ctx: ?*anyopaque) callconv(.c) c_int {
@@ -453,15 +489,18 @@ pub const SQLiteDriver = struct {
 
     /// Body of exec; assumes `self.mutex` is already held by this thread.
     fn execInner(self: *SQLiteDriver, ctx: ?*const driver.ExecutionContext, sql: []const u8, args: []const Value) !driver.Result {
+        if (ctx) |cx| {
+            if (cx.remainingMs()) |ms| {
+                if (ms == 0) return error.SqliteInterrupt;
+            }
+        }
         self.session_dirty = true;
         var saved_busy: c_int = undefined;
         self.applyDeadline(ctx, &saved_busy);
-        if (ctx) |cx| {
-            c.sqlite3_progress_handler(self.db, 100, progressCallback, @ptrCast(@constCast(cx)));
-        }
+        const saved_progress = self.pushProgressHandler(ctx);
         defer {
             if (ctx != null) {
-                c.sqlite3_progress_handler(self.db, 0, null, null);
+                self.restoreProgressHandler(saved_progress);
             }
             self.restoreDeadline(saved_busy);
         }
@@ -479,6 +518,7 @@ pub const SQLiteDriver = struct {
             owns_stmt = !p.cached;
             break :blk p.stmt;
         } else blk: {
+            if (sql.len > std.math.maxInt(c_int)) return error.SqlitePrepareFailed;
             var out: ?*c.sqlite3_stmt = null;
             const rc = c.sqlite3_prepare_v2(self.db, @ptrCast(sql.ptr), @intCast(sql.len), @ptrCast(&out), null);
             if (rc != c.SQLITE_OK or out == null) {
@@ -526,9 +566,12 @@ pub const SQLiteDriver = struct {
         // inserted and `sqlite3_changes` still says 0; the same statement
         // stepped to SQLITE_DONE says 1.)
         const counts_rows = step_rc == c.SQLITE_DONE and statementReportsRowCount(sql, stmt);
+        const changes: usize = if (counts_rows) @intCast(c.sqlite3_changes(self.db)) else 0;
+        const first_kw = cache.firstKeyword(sql);
+        const is_insert = std.ascii.eqlIgnoreCase(first_kw, "insert") or std.ascii.eqlIgnoreCase(first_kw, "replace");
         return driver.Result{
-            .rows_affected = if (counts_rows) @intCast(c.sqlite3_changes(self.db)) else 0,
-            .last_insert_id = c.sqlite3_last_insert_rowid(self.db),
+            .rows_affected = changes,
+            .last_insert_id = if (counts_rows and changes > 0 and is_insert) c.sqlite3_last_insert_rowid(self.db) else null,
             .rows_affected_known = counts_rows,
         };
     }
@@ -619,6 +662,7 @@ pub const SQLiteDriver = struct {
             cache_slot = t.slot;
             break :blk t.stmt;
         } else blk: {
+            if (query_sql.len > std.math.maxInt(c_int)) return error.SqlitePrepareFailed;
             var out: ?*c.sqlite3_stmt = null;
             const rc = c.sqlite3_prepare_v2(
                 self.db,
@@ -668,7 +712,7 @@ pub const SQLiteDriver = struct {
             .cache_slot = cache_slot,
             .driver = self,
             .saved_busy = saved_busy,
-            .clear_progress = ctx != null,
+            .saved_progress = self.active_progress_ctx,
             .exec_ctx = if (ctx) |cx| cx.* else null,
         };
         // Register the progress handler against the heap-owned `rows_ptr.exec_ctx`
@@ -676,7 +720,7 @@ pub const SQLiteDriver = struct {
         // `queryCtx` returns, and callers like `ConnPool.driverQuery` pass a
         // stack-local merged context that is destroyed as soon as `queryCtx` returns.
         if (rows_ptr.exec_ctx != null) {
-            c.sqlite3_progress_handler(self.db, 100, progressCallback, @ptrCast(&rows_ptr.exec_ctx.?));
+            _ = self.pushProgressHandler(&rows_ptr.exec_ctx.?);
         }
 
         return driver.Rows{
@@ -831,6 +875,7 @@ pub const SQLiteDriver = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        if (sql.len > std.math.maxInt(c_int)) return error.SqlitePrepareFailed;
         var stmt: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v2(self.db, @ptrCast(sql.ptr), @intCast(sql.len), @ptrCast(&stmt), null);
         if (rc != c.SQLITE_OK or stmt == null) {
@@ -945,7 +990,7 @@ const SQLiteSavepoint = struct {
     active: bool,
 
     fn commit(self: *SQLiteSavepoint) !void {
-        if (!self.active) return;
+        if (!self.active) return error.TxNotActive;
         try execSavepointStmt(self.driver, "RELEASE", self.name);
         self.active = false;
     }
@@ -953,6 +998,7 @@ const SQLiteSavepoint = struct {
     fn rollback(self: *SQLiteSavepoint) !void {
         if (!self.active) return;
         try execSavepointStmt(self.driver, "ROLLBACK TO", self.name);
+        try execSavepointStmt(self.driver, "RELEASE", self.name);
         self.active = false;
     }
 
@@ -1016,7 +1062,7 @@ const SQLiteRows = struct {
     /// deadline/progress handler and releases the driver mutex.
     driver: *SQLiteDriver,
     saved_busy: c_int,
-    clear_progress: bool,
+    saved_progress: ?*const driver.ExecutionContext,
     /// Heap-stable copy of the caller's `ExecutionContext` for `progressCallback`.
     exec_ctx: ?driver.ExecutionContext = null,
 
@@ -1034,6 +1080,15 @@ const SQLiteRows = struct {
     fn next(ptr: *anyopaque) ?driver.Row {
         const self: *SQLiteRows = @ptrCast(@alignCast(ptr));
         if (self.done) return null;
+        if (self.exec_ctx) |*cx| {
+            if (cx.remainingMs()) |ms| {
+                if (ms == 0) {
+                    self.done = true;
+                    self.next_error = error.QueryTimeout;
+                    return null;
+                }
+            }
+        }
         const rc = c.sqlite3_step(self.stmt);
         if (rc == c.SQLITE_DONE) {
             self.done = true;
@@ -1086,8 +1141,8 @@ const SQLiteRows = struct {
         } else {
             _ = c.sqlite3_finalize(self.stmt);
         }
-        if (self.clear_progress) {
-            c.sqlite3_progress_handler(self.driver.db, 0, null, null);
+        if (self.exec_ctx != null) {
+            self.driver.restoreProgressHandler(self.saved_progress);
         }
         self.driver.restoreDeadline(self.saved_busy);
         self.driver.mutex.unlock();
@@ -1310,6 +1365,7 @@ pub const RecursiveMutex = struct {
 };
 
 fn prepareStmt(db: *c.sqlite3, sql: []const u8) !*c.sqlite3_stmt {
+    if (sql.len > std.math.maxInt(c_int)) return error.SqlitePrepareFailed;
     var out: ?*c.sqlite3_stmt = null;
     const rc = c.sqlite3_prepare_v2(db, @ptrCast(sql.ptr), @intCast(sql.len), @ptrCast(&out), null);
     if (rc != c.SQLITE_OK or out == null) {
@@ -1320,6 +1376,7 @@ fn prepareStmt(db: *c.sqlite3, sql: []const u8) !*c.sqlite3_stmt {
 }
 
 fn prepareStmtQuery(db: *c.sqlite3, sql: []const u8) !*c.sqlite3_stmt {
+    if (sql.len > std.math.maxInt(c_int)) return error.SqlitePrepareFailed;
     var out: ?*c.sqlite3_stmt = null;
     const rc = c.sqlite3_prepare_v2(db, @ptrCast(sql.ptr), @intCast(sql.len), @ptrCast(&out), null);
     if (rc != c.SQLITE_OK or out == null) {
@@ -1370,10 +1427,14 @@ const sqlite_static: isize = 0;
 const sqlite_transient: isize = -1;
 
 fn bindArgs(stmt: *c.sqlite3_stmt, args: []const Value, transient: bool) !void {
+    if (args.len > std.math.maxInt(c_int)) {
+        return error.SqliteBindFailed;
+    }
     if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(args.len))) {
         return error.SqliteParamCountMismatch;
     }
     const destructor: isize = if (transient) sqlite_transient else sqlite_static;
+    const empty: [:0]const u8 = "";
     for (args, 0..) |arg, i| {
         const idx: c_int = @intCast(i + 1);
         const rc = switch (arg) {
@@ -1381,8 +1442,16 @@ fn bindArgs(stmt: *c.sqlite3_stmt, args: []const Value, transient: bool) !void {
             .bool => |v| c.sqlite3_bind_int64(stmt, idx, if (v) 1 else 0),
             .int => |v| c.sqlite3_bind_int64(stmt, idx, v),
             .float => |v| c.sqlite3_bind_double(stmt, idx, v),
-            .string => |v| sqlite3_bind_text(stmt, idx, v.ptr, @intCast(v.len), destructor),
-            .bytes => |v| sqlite3_bind_blob(stmt, idx, v.ptr, @intCast(v.len), destructor),
+            .string => |v| blk: {
+                if (v.len > std.math.maxInt(c_int)) return error.SqliteBindFailed;
+                const ptr = if (v.len == 0) empty.ptr else v.ptr;
+                break :blk sqlite3_bind_text(stmt, idx, ptr, @intCast(v.len), destructor);
+            },
+            .bytes => |v| blk: {
+                if (v.len > std.math.maxInt(c_int)) return error.SqliteBindFailed;
+                const ptr = if (v.len == 0) empty.ptr else v.ptr;
+                break :blk sqlite3_bind_blob(stmt, idx, ptr, @intCast(v.len), destructor);
+            },
         };
         if (rc != c.SQLITE_OK) {
             // `SQLITE_RANGE` cannot reach here (the count was just compared), so
@@ -2419,4 +2488,146 @@ test "SQLite: execInner maps extended result codes to UniqueViolation/NotNullVio
         error.ForeignKeyViolation,
         drv.asDriver().exec("INSERT INTO ext_child (id, pid) VALUES (1, 999)", &.{}),
     );
+}
+
+test "SQLite: standalone beginSavepoint rollback releases savepoint and subsequent commit fails" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE sp_standalone (id INTEGER PRIMARY KEY)", &.{});
+
+    var sp = try drv.beginSavepoint("s1");
+    defer sp.deinit();
+    try std.testing.expect(drv.inTransaction());
+    _ = try sp.exec("INSERT INTO sp_standalone (id) VALUES (1)", &.{});
+
+    try sp.rollback();
+    // ROLLBACK TO alone leaves the savepoint (and its implicit transaction)
+    // open in SQLite; RELEASE right after must close it.
+    try std.testing.expect(!drv.inTransaction());
+    try std.testing.expectError(error.TxFailed, sp.commit());
+
+    var rows = try drv.query("SELECT COUNT(*) FROM sp_standalone", &.{});
+    defer rows.deinit();
+    try std.testing.expectEqual(@as(i64, 0), rows.next().?.getInt(0).?);
+}
+
+test "SQLite: expired ExecutionContext fails fast with QueryTimeout before stepping" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const d = drv.asDriver();
+
+    _ = try d.exec("CREATE TABLE exp_t (id INTEGER PRIMARY KEY)", &.{});
+    const expired = driver.ExecutionContext{ .deadline_ns = 1 };
+
+    // execCtx must reject before preparing/stepping so no row is written.
+    try std.testing.expectError(
+        error.QueryTimeout,
+        d.execCtx(&expired, "INSERT INTO exp_t (id) VALUES (1)", &.{}),
+    );
+    {
+        var cnt = try d.query("SELECT COUNT(*) FROM exp_t", &.{});
+        defer cnt.deinit();
+        try std.testing.expectEqual(@as(i64, 0), cnt.next().?.getInt(0).?);
+    }
+
+    // Even a trivial SELECT 1 (too short to hit the 100-opcode progress
+    // callback) must fail in SQLiteRows.next() when already expired.
+    var rows = try d.queryCtx(&expired, "SELECT 1", &.{});
+    defer rows.deinit();
+    try std.testing.expect(rows.next() == null);
+    try std.testing.expectEqual(@as(?driver.Error, error.QueryTimeout), rows.nextError());
+}
+
+test "SQLite: nested same-thread exec/query preserves outer Rows progress handler and busy timeout" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    const d = drv.asDriver();
+
+    _ = try d.exec("CREATE TABLE nest_t (id INTEGER PRIMARY KEY)", &.{});
+    _ = try d.exec("INSERT INTO nest_t VALUES (1), (2)", &.{});
+
+    const outer_ctx = driver.ExecutionContext{
+        .deadline_ns = driver.monotonicNs() + 1_500 * std.time.ns_per_ms,
+    };
+    {
+        var outer_rows = try d.queryCtx(&outer_ctx, "SELECT id FROM nest_t ORDER BY id", &.{});
+        defer outer_rows.deinit();
+
+        const first = outer_rows.next() orelse return error.NoRow;
+        try std.testing.expectEqual(@as(i64, 1), first.getInt(0).?);
+
+        const outer_progress = drv.active_progress_ctx;
+        const outer_busy = drv.active_busy_timeout;
+        try std.testing.expect(outer_progress != null);
+        try std.testing.expect(outer_busy > 0 and outer_busy <= 1500);
+
+        // Nested execCtx with a different deadline must restore outer's state.
+        const inner_ctx = driver.ExecutionContext{
+            .deadline_ns = driver.monotonicNs() + 400 * std.time.ns_per_ms,
+        };
+        _ = try d.execCtx(&inner_ctx, "INSERT INTO nest_t VALUES (3)", &.{});
+        try std.testing.expectEqual(outer_progress, drv.active_progress_ctx);
+        try std.testing.expectEqual(outer_busy, drv.active_busy_timeout);
+
+        // Nested queryCtx must also restore outer's state on deinit.
+        {
+            var inner_rows = try d.queryCtx(&inner_ctx, "SELECT 99", &.{});
+            defer inner_rows.deinit();
+            try std.testing.expectEqual(@as(i64, 99), inner_rows.next().?.getInt(0).?);
+            try std.testing.expect(drv.active_progress_ctx != outer_progress);
+        }
+        try std.testing.expectEqual(outer_progress, drv.active_progress_ctx);
+        try std.testing.expectEqual(outer_busy, drv.active_busy_timeout);
+
+        // Nested exec without a deadline leaves outer's state untouched.
+        _ = try d.exec("INSERT INTO nest_t VALUES (4)", &.{});
+        try std.testing.expectEqual(outer_progress, drv.active_progress_ctx);
+        try std.testing.expectEqual(outer_busy, drv.active_busy_timeout);
+
+        const second = outer_rows.next() orelse return error.NoRow;
+        try std.testing.expectEqual(@as(i64, 2), second.getInt(0).?);
+    }
+
+    // After outer_rows.deinit(), both handler and timeout return to defaults.
+    try std.testing.expect(drv.active_progress_ctx == null);
+    try std.testing.expectEqual(drv.default_busy_timeout, drv.active_busy_timeout);
+}
+
+test "SQLite: last_insert_id is returned only on row-inserting INSERT/REPLACE and empty slices bind safely" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE li_t (id INTEGER PRIMARY KEY, name TEXT, raw BLOB)", &.{});
+
+    const empty_slice: []const u8 = &.{};
+    const ins = try drv.exec(
+        "INSERT INTO li_t (name, raw) VALUES (?, ?)",
+        &.{ .{ .string = empty_slice }, .{ .bytes = empty_slice } },
+    );
+    try std.testing.expectEqual(@as(usize, 1), ins.rows_affected);
+    try std.testing.expectEqual(@as(?i64, 1), ins.last_insert_id);
+
+    // INSERT OR IGNORE that writes 0 rows must not return a stale rowid.
+    const ign = try drv.exec("INSERT OR IGNORE INTO li_t (id, name) VALUES (1, 'dup')", &.{});
+    try std.testing.expectEqual(@as(usize, 0), ign.rows_affected);
+    try std.testing.expectEqual(@as(?i64, null), ign.last_insert_id);
+
+    // REPLACE that writes a row returns its rowid.
+    const rep = try drv.exec("REPLACE INTO li_t (id, name) VALUES (1, 'replaced')", &.{});
+    try std.testing.expectEqual(@as(usize, 1), rep.rows_affected);
+    try std.testing.expectEqual(@as(?i64, 1), rep.last_insert_id);
+
+    // UPDATE and DELETE must never return a stale last_insert_rowid.
+    const upd = try drv.exec("UPDATE li_t SET name = 'updated' WHERE id = 1", &.{});
+    try std.testing.expectEqual(@as(usize, 1), upd.rows_affected);
+    try std.testing.expectEqual(@as(?i64, null), upd.last_insert_id);
+
+    const del = try drv.exec("DELETE FROM li_t WHERE id = 1", &.{});
+    try std.testing.expectEqual(@as(usize, 1), del.rows_affected);
+    try std.testing.expectEqual(@as(?i64, null), del.last_insert_id);
 }

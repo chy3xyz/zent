@@ -1744,6 +1744,7 @@ test "Postgres: dry-run previews an incremental migration without applying it" {
     // A legacy table that matches V1 of the schema (created by hand, so the
     // migration history has no create_table version for it).
     _ = try drv.exec("DROP TABLE IF EXISTS pg_dr_inc", &.{});
+    defer _ = drv.exec("DROP TABLE IF EXISTS pg_dr_inc", &.{}) catch {};
     _ = try drv.exec("CREATE TABLE pg_dr_inc (id SERIAL PRIMARY KEY, name TEXT NOT NULL)", &.{});
     _ = try drv.exec("INSERT INTO pg_dr_inc (name) VALUES ('a')", &.{});
 
@@ -2104,7 +2105,7 @@ test "Postgres: file-based migrations" {
     // history would otherwise mark these versions as already applied.
     _ = try drv.exec("DROP TABLE IF EXISTS pg_file_items", &.{});
     defer _ = drv.exec("DROP TABLE IF EXISTS pg_file_items", &.{}) catch {};
-    _ = try drv.exec("DELETE FROM zent_schema_migrations WHERE version IN ($1, $2)", &.{ .{ .int = 900101 }, .{ .int = 900102 } });
+    _ = drv.exec("DELETE FROM zent_schema_migrations WHERE version IN ($1, $2)", &.{ .{ .int = 900101 }, .{ .int = 900102 } }) catch {};
     defer _ = drv.exec("DELETE FROM zent_schema_migrations WHERE version IN ($1, $2)", &.{ .{ .int = 900101 }, .{ .int = 900102 } }) catch {};
 
     try migrate.migrateFromFiles(io, allocator, drv.asDriver(), dir_name);
@@ -4192,8 +4193,8 @@ test "Postgres: checkSchema reports a view the database does not have, and getEx
     // cannot be dropped while a view still selects from it.
     _ = try drv.exec("DROP VIEW IF EXISTS zent_vw_pg_probe", &.{});
     _ = try drv.exec("DROP TABLE IF EXISTS zent_vw_pg_base", &.{});
-    defer _ = drv.exec("DROP VIEW IF EXISTS zent_vw_pg_probe", &.{}) catch {};
     defer _ = drv.exec("DROP TABLE IF EXISTS zent_vw_pg_base", &.{}) catch {};
+    defer _ = drv.exec("DROP VIEW IF EXISTS zent_vw_pg_probe", &.{}) catch {};
 
     const ZentVwPgBase = schema("ZentVwPgBase", .{ .fields = &.{field.String("name")} });
     const ZentVwPgProbe = schema("ZentVwPgProbe", .{

@@ -578,9 +578,214 @@ pub const MysqlDsn = struct {
     db: []const u8,
 };
 
+fn isAsciiDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn isValidPort(s: []const u8) bool {
+    return s.len >= 1 and s.len <= 5 and isAsciiDigits(s);
+}
+
+fn isValidHostChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_' or c == '%';
+}
+
+/// Returns true when `s` is a non-empty RFC 3986 host[:port] (`hostname[:digits]`
+/// or `[ipv6][:digits]`). Rejects whitespace, `=`, `&`, `#`, `@`, `/`, `?`, and
+/// non-numeric ports.
+fn isValidSingleHostPort(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (s[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, s, ']') orelse return false;
+        const inner = s[1..close];
+        if (inner.len == 0) return false;
+        for (inner) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == ':' or c == '.' or c == '%')) return false;
+        }
+        const after = s[close + 1 ..];
+        if (after.len == 0) return true;
+        if (after[0] != ':') return false;
+        return isValidPort(after[1..]);
+    }
+    if (std.mem.indexOfScalar(u8, s, ':')) |colon| {
+        if (std.mem.indexOfScalarPos(u8, s, colon + 1, ':') != null) return false;
+        const host = s[0..colon];
+        const port = s[colon + 1 ..];
+        if (host.len == 0) return false;
+        for (host) |c| {
+            if (!isValidHostChar(c)) return false;
+        }
+        return isValidPort(port);
+    }
+    for (s) |c| {
+        if (!isValidHostChar(c)) return false;
+    }
+    return true;
+}
+
+/// Returns true when `host_port` is a valid URI host[:port] (including libpq
+/// comma-separated multi-host lists), or empty for PostgreSQL Unix-socket URIs
+/// when followed by end-of-string, `/`, or `?`.
+fn isValidHostPort(host_port: []const u8, next_ch: ?u8) bool {
+    if (host_port.len == 0) {
+        return next_ch == null or next_ch.? == '/' or next_ch.? == '?';
+    }
+    var it = std.mem.splitScalar(u8, host_port, ',');
+    while (it.next()) |part| {
+        if (!isValidSingleHostPort(part)) return false;
+    }
+    return true;
+}
+
+fn hasExplicitPort(host_port: []const u8) bool {
+    if (host_port.len == 0) return false;
+    var it = std.mem.splitScalar(u8, host_port, ',');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        if (part[0] == '[') {
+            if (std.mem.indexOfScalar(u8, part, ']')) |close| {
+                if (close + 1 < part.len and part[close + 1] == ':') return true;
+            }
+        } else if (std.mem.indexOfScalar(u8, part, ':') != null) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// True when `cand` sits inside a `?key=val` query parameter after `anchor`
+/// and has no subsequent `/` path delimiter (e.g. `?application_name=ops@prod`).
+fn isInQueryAfter(rest: []const u8, anchor: usize, cand: usize) bool {
+    if (anchor + 1 >= cand) return false;
+    const between = rest[anchor + 1 .. cand];
+    const q_rel = std.mem.lastIndexOfScalar(u8, between, '?') orelse return false;
+    if (std.mem.indexOfScalar(u8, between[q_rel + 1 ..], '=') == null) return false;
+    return std.mem.indexOfScalarPos(u8, rest, cand + 1, '/') == null;
+}
+
+/// Scan `rest[start_pos..]` for an `@` followed by a valid `host[:port]`.
+/// Prefers candidates with a strong host (`host:port` or `[ipv6]`). When
+/// `require_strong_host` is true, bare hostnames without a port are ignored.
+/// When `reject_query_after_slash_at` is non-null, candidates sitting inside
+/// `?key=val` after that `/` position (with no trailing `/`) are skipped.
+fn findLaterAuthorityAt(
+    rest: []const u8,
+    start_pos: usize,
+    require_strong_host: bool,
+    reject_query_after_slash_at: ?usize,
+) ?usize {
+    var best_strong: ?usize = null;
+    var best_weak: ?usize = null;
+    var pos: usize = start_pos;
+    while (pos < rest.len) {
+        const cand = std.mem.indexOfScalarPos(u8, rest, pos, '@') orelse break;
+        pos = cand + 1;
+
+        if (reject_query_after_slash_at) |slash_pos| {
+            if (isInQueryAfter(rest, slash_pos, cand)) continue;
+        }
+
+        const cand_end = std.mem.indexOfAnyPos(u8, rest, cand + 1, "/?#") orelse rest.len;
+        const cand_host = rest[cand + 1 .. cand_end];
+        const cand_next: ?u8 = if (cand_end < rest.len) rest[cand_end] else null;
+        if (!isValidHostPort(cand_host, cand_next)) continue;
+
+        const strong = hasExplicitPort(cand_host) or
+            (cand_host.len > 0 and cand_host[0] == '[');
+        if (strong) {
+            if (best_strong) |prev| {
+                if (!isInQueryAfter(rest, prev, cand)) best_strong = cand;
+            } else {
+                best_strong = cand;
+            }
+        } else if (!require_strong_host and best_strong == null) {
+            if (best_weak) |prev| {
+                if (!isInQueryAfter(rest, prev, cand)) best_weak = cand;
+            } else {
+                best_weak = cand;
+            }
+        }
+    }
+    return best_strong orelse best_weak;
+}
+
+/// Locate the `@` separating userinfo from host[:port] in `rest` (the slice
+/// immediately following `scheme://`), or `null` when the URI has no credentials.
+fn findAuthorityAt(rest: []const u8) ?usize {
+    const first_delim = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const auth = rest[0..first_delim];
+    const auth_next: ?u8 = if (first_delim < rest.len) rest[first_delim] else null;
+
+    // Pass 1: standard RFC 3986 authority (`@` appears before first `/`, `?`, `#`).
+    if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at_in_auth| {
+        const userinfo = auth[0..at_in_auth];
+        const host_part = auth[at_in_auth + 1 ..];
+        const host_valid = isValidHostPort(host_part, auth_next);
+
+        if (host_valid and std.mem.indexOfScalar(u8, userinfo, ':') == null) {
+            // `scheme://user@host[:port]...` — valid authority without password.
+            return at_in_auth;
+        }
+
+        if (host_valid) {
+            const strong_auth_host = hasExplicitPort(host_part) or
+                (host_part.len > 0 and host_part[0] == '[') or
+                host_part.len == 0;
+            if (strong_auth_host) return at_in_auth;
+
+            // `host_part` is a bare hostname (no port): it may be either a real
+            // portless host (`user:pw@host/db/dir@v2`) or the fragment after an
+            // `@` inside a password that also contains `/` or `?`
+            // (`user:p@ss/word@host:5432`). Only override when a later `@` is
+            // followed by a strong host (`host:port` or `[ipv6]`).
+            if (first_delim < rest.len) {
+                if (findLaterAuthorityAt(rest, first_delim + 1, true, null)) |later_at| {
+                    return later_at;
+                }
+            }
+            return at_in_auth;
+        }
+
+        // `host_part` after `at_in_auth` is not a valid host (e.g. password
+        // contains `@` plus non-host chars before `/` or `?`). Scan further.
+        if (first_delim < rest.len) {
+            if (findLaterAuthorityAt(rest, first_delim + 1, false, null)) |later_at| {
+                return later_at;
+            }
+        }
+        return null;
+    }
+
+    // Pass 2: no `@` before the first `/`, `?`, or `#`.
+    // Without `:` in `auth` there is no password to redact (`scheme://host/path@x`).
+    if (std.mem.indexOfScalar(u8, auth, ':') == null) return null;
+    if (first_delim >= rest.len) return null;
+
+    if (isValidSingleHostPort(auth)) {
+        // `auth` itself is a valid `host:port` or `[ipv6][:port]`.
+        // Bracketed IPv6 is never a username.
+        if (auth[0] == '[') return null;
+        // Distinguish credential-less `db.internal:5432/app/ops@prod` from an
+        // all-digit password prefix containing `/` or `?` (`user:1234/56@host:5432`):
+        // require a strong host (`host:port` or `[ipv6]`) after the later `@` and
+        // ignore `@` inside `?key=val` after a `/` path delimiter.
+        const slash_pos: ?usize = if (rest[first_delim] == '/') first_delim else null;
+        return findLaterAuthorityAt(rest, first_delim + 1, true, slash_pos);
+    }
+
+    // `auth` contains `:` and is NOT a valid `host:port` (e.g. `user:p` in
+    // `user:p?a=1@db.example.com:5432` or `user:a` in `user:a/b?c=1@host:5432/db`),
+    // so it must be `user:pass...`.
+    return findLaterAuthorityAt(rest, first_delim + 1, false, null);
+}
+
 /// Redact credentials from a DSN before logging it to stdout/stderr.
 /// Handles URI form (`scheme://user:secret@host/db`, including passwords
-/// containing `/` or `?`, plus `?password=...` query parameters) and
+/// containing `@`, `/`, `?`, or `=`, plus `?password=...` query parameters) and
 /// PostgreSQL keyword/value form (`password=secret`, `password = 'secret'`).
 /// DSNs without passwords (e.g. `sqlite::memory:`, `sqlite:app.db`) are returned verbatim.
 pub fn redactDsn(allocator: std.mem.Allocator, dsn: []const u8) ![]u8 {
@@ -590,68 +795,10 @@ pub fn redactDsn(allocator: std.mem.Allocator, dsn: []const u8) ![]u8 {
         var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
 
-        // Find the `@` separating userinfo from host. An unencoded password can
-        // itself contain `@`, `/`, `?`, or `=` (e.g. base64 passwords), while
-        // the path or query string can also contain `@` (e.g.
-        // `?application_name=ops@prod`).
-        const at_opt: ?usize = blk: {
-            const first_delim = std.mem.indexOfAnyPos(u8, dsn, after_scheme, "/?") orelse dsn.len;
-            const auth_at = std.mem.lastIndexOfScalar(u8, dsn[after_scheme..first_delim], '@');
-
-            // If an `@` appears before the first `/` or `?` and has no `:` before
-            // it, the userinfo carries no password (`scheme://user@host/...`).
-            // Do not scan past `/` or `?` into path/query `@` characters.
-            if (auth_at) |rel_auth| {
-                const abs_auth = after_scheme + rel_auth;
-                if (std.mem.indexOfScalar(u8, dsn[after_scheme..abs_auth], ':') == null) {
-                    break :blk abs_auth;
-                }
-            }
-
-            var pos: usize = dsn.len;
-            while (pos > after_scheme) {
-                const rel = std.mem.lastIndexOfScalar(u8, dsn[after_scheme..pos], '@') orelse break;
-                const cand = after_scheme + rel;
-                const host_end = std.mem.indexOfAnyPos(u8, dsn, cand + 1, "/?#") orelse dsn.len;
-                const host_part = dsn[cand + 1 .. host_end];
-                const host_ok = if (host_part.len == 0)
-                    // PostgreSQL Unix-socket URI with empty host:
-                    // `postgresql://user:pass@/db?host=/var/run/postgresql` or
-                    // `postgresql://user:pass@?host=/tmp&dbname=db`.
-                    (cand + 1 == dsn.len or dsn[cand + 1] == '/' or dsn[cand + 1] == '?')
-                else
-                    std.mem.indexOfAny(u8, host_part, " \t\r\n=&#") == null;
-
-                // Reject candidates that sit inside a `?key=val` query parameter.
-                const in_query_param = if (std.mem.lastIndexOfScalar(u8, dsn[after_scheme..cand], '?')) |q_rel| qblk: {
-                    const q_abs = after_scheme + q_rel;
-                    const has_eq = std.mem.indexOfScalar(u8, dsn[q_abs + 1 .. cand], '=') != null;
-                    if (!has_eq) break :qblk false;
-                    const no_slash_after = std.mem.indexOfScalarPos(u8, dsn, cand + 1, '/') == null;
-                    const slash_before_q = std.mem.indexOfScalar(u8, dsn[after_scheme..q_abs], '/') != null;
-                    break :qblk no_slash_after or slash_before_q;
-                } else false;
-
-                // If a valid `@` already exists before the first `/` or `?`, only
-                // let a later `@` override it when the later candidate looks like
-                // a real authority boundary (followed by `/` or `?`, e.g. a
-                // password containing `/` or `?` before `@host/db`), rather than
-                // an `@` inside the trailing path segment.
-                const overridden_by_path_at = if (auth_at) |rel_auth|
-                    (cand > after_scheme + rel_auth and
-                        std.mem.indexOfAnyPos(u8, dsn, cand + 1, "/?") == null)
-                else
-                    false;
-
-                if (host_ok and !in_query_param and !overridden_by_path_at and
-                    std.mem.indexOfScalar(u8, dsn[after_scheme..cand], ':') != null)
-                {
-                    break :blk cand;
-                }
-                pos = cand;
-            }
-            break :blk null;
-        };
+        const at_opt: ?usize = if (findAuthorityAt(dsn[after_scheme..])) |rel_at|
+            after_scheme + rel_at
+        else
+            null;
 
         var rest_start: usize = after_scheme;
         if (at_opt) |at| {
@@ -933,6 +1080,57 @@ test "redactDsn handles PG Unix-socket empty host and @ in query or path" {
         .{
             .input = "postgres://admin@db.example.com:5432/prod?application_name=ops@prod&password=secret",
             .expected = "postgres://admin@db.example.com:5432/prod?application_name=ops@prod&password=***",
+        },
+        // Unencoded password with `?` and `=`, with or without `/db`
+        .{
+            .input = "postgresql://user:p?a=1@db.example.com:5432",
+            .expected = "postgresql://user:***@db.example.com:5432",
+        },
+        .{
+            .input = "postgresql://user:a/b?c=1@db.example.com:5432/mydb",
+            .expected = "postgresql://user:***@db.example.com:5432/mydb",
+        },
+        // Unencoded password with `@` and `/` without trailing `/db`
+        .{
+            .input = "postgresql://user:p@ss/word@host:5432",
+            .expected = "postgresql://user:***@host:5432",
+        },
+        // Credential-less DSN with `:port` and `@` in path or query must stay unchanged
+        .{
+            .input = "postgresql://db.internal:5432/app/ops@prod",
+            .expected = "postgresql://db.internal:5432/app/ops@prod",
+        },
+        .{
+            .input = "postgresql://db.internal:5432/app?redirect=user@host:8080",
+            .expected = "postgresql://db.internal:5432/app?redirect=user@host:8080",
+        },
+        .{
+            .input = "postgresql://[::1]:5432/app/ops@prod",
+            .expected = "postgresql://[::1]:5432/app/ops@prod",
+        },
+        // Password + `@` inside nested path segments
+        .{
+            .input = "postgresql://user:s3cr3t@host:5432/db/dir@v2/sub",
+            .expected = "postgresql://user:***@host:5432/db/dir@v2/sub",
+        },
+        // Bracketed IPv6 host with password
+        .{
+            .input = "postgresql://user:pass@[::1]:5432/db",
+            .expected = "postgresql://user:***@[::1]:5432/db",
+        },
+        // Portless host with password containing `?`/`=` or `/`
+        .{
+            .input = "postgresql://user:p?a=1@localhost",
+            .expected = "postgresql://user:***@localhost",
+        },
+        .{
+            .input = "postgresql://user:a/b?c=1@db.example.com:5432/mydb?application_name=ops@prod",
+            .expected = "postgresql://user:***@db.example.com:5432/mydb?application_name=ops@prod",
+        },
+        // All-digit password prefix containing `/`
+        .{
+            .input = "postgresql://user:1234/56@host:5432/db",
+            .expected = "postgresql://user:***@host:5432/db",
         },
     };
 

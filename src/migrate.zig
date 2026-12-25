@@ -449,6 +449,31 @@ fn freeAppliedMigrations(allocator: std.mem.Allocator, applied: []AppliedMigrati
     allocator.free(applied);
 }
 
+/// Build the dialect-appropriate UPSERT statement for updating a mutable
+/// history row (used by PostgreSQL / MySQL views so both forward edits and
+/// rollbacks to an earlier `view_sql` overwrite the single per-view checksum).
+fn buildRecordUpsertSQL(dialect: Dialect, buf: []u8) ![]const u8 {
+    return switch (dialect.kind()) {
+        .postgres, .sqlite, .unknown => blk: {
+            const p1 = try dialect.placeholder(buf[0..32], 1);
+            const p2 = try dialect.placeholder(buf[32..64], 2);
+            const p3 = try dialect.placeholder(buf[64..96], 3);
+            break :blk std.fmt.bufPrint(
+                buf[96..],
+                "INSERT INTO zent_schema_migrations (version, applied_at, checksum) VALUES ({s}, {s}, {s})" ++
+                    " ON CONFLICT (version) DO UPDATE SET applied_at = EXCLUDED.applied_at, checksum = EXCLUDED.checksum",
+                .{ p1, p2, p3 },
+            );
+        },
+        .mysql => std.fmt.bufPrint(
+            buf,
+            "INSERT INTO zent_schema_migrations (version, applied_at, checksum) VALUES (?, ?, ?)" ++
+                " ON DUPLICATE KEY UPDATE applied_at = ?, checksum = ?",
+            .{},
+        ),
+    };
+}
+
 /// Insert a row into the migration history table.
 fn recordMigration(drv: sql_driver.Driver, version: i64, checksum: ?[]const u8) !void {
     const now = unixTimestamp();
@@ -464,12 +489,47 @@ fn recordMigration(drv: sql_driver.Driver, version: i64, checksum: ?[]const u8) 
     );
 }
 
+/// Insert or update a row in the migration history table, replacing `applied_at`
+/// and `checksum` when `version` already exists.
+fn upsertMigration(drv: sql_driver.Driver, version: i64, checksum: []const u8) !void {
+    const now = unixTimestamp();
+    var sql_buf: [384]u8 = undefined;
+    const dialect = drv.dialect();
+    const sql = try buildRecordUpsertSQL(dialect, &sql_buf);
+    if (dialect.kind() == .mysql) {
+        _ = try drv.exec(
+            sql,
+            &.{
+                .{ .int = version },
+                .{ .int = now },
+                .{ .string = checksum },
+                .{ .int = now },
+                .{ .string = checksum },
+            },
+        );
+    } else {
+        _ = try drv.exec(
+            sql,
+            &.{
+                .{ .int = version },
+                .{ .int = now },
+                .{ .string = checksum },
+            },
+        );
+    }
+}
+
+/// Return the recorded history entry for `version`, if present.
+fn findAppliedMigration(applied: []const AppliedMigration, version: i64) ?AppliedMigration {
+    for (applied) |m| {
+        if (m.version == version) return m;
+    }
+    return null;
+}
+
 /// True when `version` is already recorded in the history table.
 fn versionContains(applied: []const AppliedMigration, version: i64) bool {
-    for (applied) |m| {
-        if (m.version == version) return true;
-    }
-    return false;
+    return findAppliedMigration(applied, version) != null;
 }
 
 /// Advisory lock key for PostgreSQL cross-process migration exclusion.
@@ -1347,14 +1407,23 @@ test "DROP/ALTER COLUMN SQL doubles embedded quotes in identifiers" {
 pub const PlannedStatement = struct {
     sql: []const u8,
     version: ?i64,
+    /// Optional checksum persisted alongside `version` in `zent_schema_migrations`.
+    /// Non-null for PostgreSQL / MySQL views so both forward edits and rollbacks
+    /// to an earlier `view_sql` overwrite the single per-view history row rather
+    /// than colliding with a stale historical version. Owned by the plan
+    /// (`freePlannedStatements` releases it).
+    checksum: ?[]const u8 = null,
 };
 
-/// Release a plan (its statements' SQL and the list itself).
+/// Release a plan (its statements' SQL, optional checksums, and the list itself).
 ///
 /// `pub` for the same sweep as `planMigrateStatements`, which owns the plan it
 /// gets back and has to free it.
 pub fn freePlannedStatements(allocator: std.mem.Allocator, plan: *std.array_list.Managed(PlannedStatement)) void {
-    for (plan.items) |s| allocator.free(s.sql);
+    for (plan.items) |s| {
+        allocator.free(s.sql);
+        if (s.checksum) |c| allocator.free(c);
+    }
     plan.deinit();
 }
 
@@ -1408,14 +1477,37 @@ fn viewDefinitionMatches(stored: []const u8, rendered: []const u8) bool {
     );
 }
 
+fn viewSqlChecksum(view_sql: []const u8) [64]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(view_sql, &digest, .{});
+    const hex = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0f];
+    }
+    return out;
+}
+
+fn appendPlannedWithChecksum(
+    allocator: std.mem.Allocator,
+    plan: *std.array_list.Managed(PlannedStatement),
+    statement_sql: []const u8,
+    version: ?i64,
+    checksum: ?[]const u8,
+) !void {
+    errdefer allocator.free(statement_sql);
+    errdefer if (checksum) |c| allocator.free(c);
+    try plan.append(.{ .sql = statement_sql, .version = version, .checksum = checksum });
+}
+
 fn appendPlanned(
     allocator: std.mem.Allocator,
     plan: *std.array_list.Managed(PlannedStatement),
     statement_sql: []const u8,
     version: ?i64,
 ) !void {
-    errdefer allocator.free(statement_sql);
-    try plan.append(.{ .sql = statement_sql, .version = version });
+    return appendPlannedWithChecksum(allocator, plan, statement_sql, version, null);
 }
 
 /// Compute the ordered statement list a `migrateSchemaWithOptions` run would
@@ -1741,19 +1833,25 @@ pub fn planMigrateStatements(
     // Step 3: views run after all entity tables, M2M junction tables, and
     // `ALTER TABLE ... ADD COLUMN` statements so PostgreSQL / MySQL eager
     // view validation sees every table and newly added column.
+    //
+    // Every view uses one stable history row keyed by `(table_name, "create_view", "")`:
+    // - SQLite keeps the original DDL text in `sqlite_master.sql`, so we compare
+    //   `getExistingViews` against the rendered SQL and DROP+CREATE on mismatch.
+    // - PostgreSQL and MySQL rewrite stored view definitions, so text comparison
+    //   is unreliable; instead we persist a SHA-256 checksum of `info.view_sql`
+    //   in that single per-view history row (upserted on change). Both forward
+    //   edits (v1 -> v2) and rollbacks (v2 -> v1) mismatch the stored checksum
+    //   and plan `CREATE OR REPLACE VIEW`, while unchanged re-runs / `dryRun`
+    //   match and plan 0 statements.
     inline for (infos) |info| {
         if (!info.is_view) continue;
-        const version = computeMigrationVersion(
-            info.table_name,
-            "create_view",
-            if (dialect.kind() == .sqlite) "" else (info.view_sql orelse ""),
-        );
-        if (!versionContains(applied, version)) {
-            const rendered = try createViewSQLAlloc(allocator, info, dialect);
-            var rendered_in_plan = false;
-            defer if (!rendered_in_plan) allocator.free(rendered);
+        const version = computeMigrationVersion(info.table_name, "create_view", "");
+        if (dialect.kind() == .sqlite) {
+            if (!versionContains(applied, version)) {
+                const rendered = try createViewSQLAlloc(allocator, info, dialect);
+                var rendered_in_plan = false;
+                defer if (!rendered_in_plan) allocator.free(rendered);
 
-            if (dialect.kind() == .sqlite) {
                 var views = try getExistingViews(allocator, driver, info.table_name);
                 defer freeExistingViews(allocator, &views);
                 if (views.items.len > 0 and !viewDefinitionMatches(views.items[0].definition, rendered)) {
@@ -1763,17 +1861,15 @@ pub fn planMigrateStatements(
                     try quoteIdentToBuffer(dialect, &drop_buf, info.table_name);
                     try appendPlanned(allocator, &plan, try drop_buf.toOwnedSlice(), null);
                 }
-            }
-            rendered_in_plan = true;
-            try appendPlanned(allocator, &plan, rendered, version);
-        } else {
-            var existing = try getExistingColumns(allocator, driver, info.table_name);
-            if (existing.items.len == 0) {
-                existing.deinit();
-                try appendPlanned(allocator, &plan, try createViewSQLAlloc(allocator, info, dialect), version);
+                rendered_in_plan = true;
+                try appendPlanned(allocator, &plan, rendered, version);
             } else {
-                freeExistingColumns(allocator, &existing);
-                if (dialect.kind() == .sqlite) {
+                var existing = try getExistingColumns(allocator, driver, info.table_name);
+                if (existing.items.len == 0) {
+                    existing.deinit();
+                    try appendPlanned(allocator, &plan, try createViewSQLAlloc(allocator, info, dialect), version);
+                } else {
+                    freeExistingColumns(allocator, &existing);
                     const rendered = try createViewSQLAlloc(allocator, info, dialect);
                     var rendered_in_plan = false;
                     defer if (!rendered_in_plan) allocator.free(rendered);
@@ -1790,6 +1886,28 @@ pub fn planMigrateStatements(
                         try appendPlanned(allocator, &plan, rendered, version);
                     }
                 }
+            }
+        } else {
+            const expected_checksum = viewSqlChecksum(info.view_sql orelse "");
+            const applied_row = findAppliedMigration(applied, version);
+            const checksum_matches = if (applied_row) |row|
+                if (row.checksum) |stored| std.mem.eql(u8, stored, &expected_checksum) else false
+            else
+                false;
+
+            var needs_apply = !checksum_matches;
+            if (!needs_apply) {
+                var existing = try getExistingColumns(allocator, driver, info.table_name);
+                defer freeExistingColumns(allocator, &existing);
+                if (existing.items.len == 0) needs_apply = true;
+            }
+            if (needs_apply) {
+                const rendered = try createViewSQLAlloc(allocator, info, dialect);
+                const checksum_copy = blk: {
+                    errdefer allocator.free(rendered);
+                    break :blk try allocator.dupe(u8, &expected_checksum);
+                };
+                try appendPlannedWithChecksum(allocator, &plan, rendered, version, checksum_copy);
             }
         }
     }
@@ -2222,7 +2340,13 @@ fn applyMigrationPlan(
 
     for (plan.items) |st| {
         try runPlannedStatement(tx_drv, st.sql);
-        if (st.version) |version| try recordMigration(tx_drv, version, null);
+        if (st.version) |version| {
+            if (st.checksum) |checksum| {
+                try upsertMigration(tx_drv, version, checksum);
+            } else {
+                try recordMigration(tx_drv, version, null);
+            }
+        }
     }
 }
 
@@ -8947,4 +9071,253 @@ test "splitSqlStatementsForDialect handles non-nested block comments on MySQL/SQ
     try std.testing.expectEqual(@as(usize, 2), mysql_stmts.len);
     try std.testing.expectEqualStrings("/*!40101 SET NAMES utf8mb4 */", mysql_stmts[0]);
     try std.testing.expectEqualStrings("/*!50000 CREATE TABLE t (id INT) */", mysql_stmts[1]);
+}
+
+test "PostgreSQL and MySQL view rollback to an earlier view_sql re-applies while unchanged re-runs stay idempotent" {
+    const Schema = @import("./core/schema.zig").Schema;
+    const buildGraph = @import("./codegen/graph.zig").buildGraph;
+    const allocator = std.testing.allocator;
+
+    const ViewV1 = Schema("PgMyRollbackView", .{
+        .table_name = "rb_view",
+        .view = true,
+        .view_sql = "SELECT 1 AS a",
+    });
+    const ViewV2 = Schema("PgMyRollbackView", .{
+        .table_name = "rb_view",
+        .view = true,
+        .view_sql = "SELECT 2 AS a",
+    });
+    const g1 = comptime buildGraph(&.{ViewV1});
+    const g2 = comptime buildGraph(&.{ViewV2});
+
+    const FakeViewDriver = struct {
+        dialect_val: Dialect,
+        view_exists: bool = false,
+        stored_version: ?i64 = null,
+        stored_checksum: [64]u8 = undefined,
+        stored_checksum_len: usize = 0,
+        last_view_ddl_len: usize = 0,
+        last_view_ddl: [256]u8 = undefined,
+        ddl_count: usize = 0,
+        row_served: bool = false,
+
+        fn asDriver(self: *@This()) sql_driver.Driver {
+            return .{ .ptr = self, .vtable = &drv_vtable };
+        }
+
+        fn appliedSlice(self: *@This(), buf: *[1]AppliedMigration) []const AppliedMigration {
+            if (self.stored_version) |v| {
+                buf[0] = .{
+                    .version = v,
+                    .checksum = if (self.stored_checksum_len > 0) self.stored_checksum[0..self.stored_checksum_len] else null,
+                };
+                return buf[0..1];
+            }
+            return &.{};
+        }
+
+        fn execHook(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, sql_text: []const u8, args: []const Value) sql_driver.Error!sql_driver.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.indexOf(u8, sql_text, "zent_schema_migrations") != null) {
+                self.stored_version = args[0].int;
+                switch (args[2]) {
+                    .string => |s| {
+                        @memcpy(self.stored_checksum[0..s.len], s);
+                        self.stored_checksum_len = s.len;
+                    },
+                    else => self.stored_checksum_len = 0,
+                }
+                if (self.dialect_val.kind() == .mysql) {
+                    // MySQL upsert passes (version, now, checksum, now, checksum).
+                    if (args.len != 5) return error.ExecFailed;
+                } else {
+                    if (args.len != 3) return error.ExecFailed;
+                }
+            } else if (std.mem.startsWith(u8, sql_text, "CREATE OR REPLACE VIEW")) {
+                self.view_exists = true;
+                self.ddl_count += 1;
+                @memcpy(self.last_view_ddl[0..sql_text.len], sql_text);
+                self.last_view_ddl_len = sql_text.len;
+            }
+            return .{ .rows_affected = 1, .last_insert_id = null };
+        }
+
+        fn queryHook(ptr: *anyopaque, _: ?*const sql_driver.ExecutionContext, _: []const u8, _: []const Value) sql_driver.Error!sql_driver.Rows {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.row_served = false;
+            return .{ .ptr = self, .vtable = &rows_vtable };
+        }
+
+        fn beginTxHook(_: *anyopaque) sql_driver.Error!sql_driver.Tx {
+            return error.TxFailed;
+        }
+        fn closeHook(_: *anyopaque) void {}
+        fn dialectHook(ptr: *anyopaque) Dialect {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.dialect_val;
+        }
+        fn pingHook(_: *anyopaque) sql_driver.Error!void {}
+        fn inTransactionHook(_: *anyopaque) bool {
+            return false;
+        }
+        fn beginSavepointHook(ptr: *anyopaque, _: []const u8) sql_driver.Error!sql_driver.Tx {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{
+                .inner = self.asDriver(),
+                .commitFn = spNoopErr,
+                .rollbackFn = spNoopErr,
+                .deinitFn = spNoopVoid,
+                .ptr = self,
+            };
+        }
+        fn spNoopErr(_: *anyopaque) sql_driver.Error!void {}
+        fn spNoopVoid(_: *anyopaque) void {}
+
+        fn rowsNext(ptr: *anyopaque) ?sql_driver.Row {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.view_exists or self.row_served) return null;
+            self.row_served = true;
+            return .{ .ptr = self, .vtable = &row_vtable };
+        }
+        fn rowsDeinit(_: *anyopaque) void {}
+
+        fn rowColumnCount(_: *anyopaque) usize {
+            return 3;
+        }
+        fn rowColumnName(_: *anyopaque, idx: usize) []const u8 {
+            return switch (idx) {
+                0 => "column_name",
+                1 => "data_type",
+                else => "is_nullable",
+            };
+        }
+        fn rowGetBool(_: *anyopaque, _: usize) ?bool {
+            return null;
+        }
+        fn rowGetInt(_: *anyopaque, _: usize) ?i64 {
+            return null;
+        }
+        fn rowGetFloat(_: *anyopaque, _: usize) ?f64 {
+            return null;
+        }
+        fn rowGetText(_: *anyopaque, idx: usize) ?[]const u8 {
+            return switch (idx) {
+                0 => "a",
+                1 => "integer",
+                2 => "NO",
+                else => null,
+            };
+        }
+        fn rowGetBlob(_: *anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn rowIsNull(_: *anyopaque, idx: usize) bool {
+            return idx > 2;
+        }
+
+        const drv_vtable = sql_driver.Driver.VTable{
+            .exec = execHook,
+            .query = queryHook,
+            .beginTx = beginTxHook,
+            .close = closeHook,
+            .dialect = dialectHook,
+            .ping = pingHook,
+            .inTransaction = inTransactionHook,
+            .beginSavepoint = beginSavepointHook,
+        };
+        const rows_vtable = sql_driver.Rows.VTable{
+            .next = rowsNext,
+            .deinit = rowsDeinit,
+        };
+        const row_vtable = sql_driver.Row.VTable{
+            .columnCount = rowColumnCount,
+            .columnName = rowColumnName,
+            .getBool = rowGetBool,
+            .getInt = rowGetInt,
+            .getFloat = rowGetFloat,
+            .getText = rowGetText,
+            .getBlob = rowGetBlob,
+            .isNull = rowIsNull,
+        };
+    };
+
+    for ([_]Dialect{ Dialect.postgres, Dialect.mysql }) |dialect| {
+        var fake = FakeViewDriver{ .dialect_val = dialect };
+        var applied_buf: [1]AppliedMigration = undefined;
+
+        // 1. Initial apply of v1 plans and executes CREATE OR REPLACE VIEW.
+        try applyMigrationPlan(allocator, fake.asDriver(), g1.types, .{}, fake.appliedSlice(&applied_buf));
+        try std.testing.expectEqual(@as(usize, 1), fake.ddl_count);
+        try std.testing.expect(std.mem.indexOf(u8, fake.last_view_ddl[0..fake.last_view_ddl_len], "SELECT 1 AS a") != null);
+
+        // 2. Idempotent re-run / dry-run on unchanged v1 plans 0 statements.
+        {
+            var plan = try planMigrateStatements(allocator, fake.asDriver(), g1.types, .{}, fake.appliedSlice(&applied_buf));
+            defer freePlannedStatements(allocator, &plan);
+            try std.testing.expectEqual(@as(usize, 0), plan.items.len);
+        }
+
+        // 3. Forward upgrade v1 -> v2 plans and applies v2, updating stored checksum.
+        try applyMigrationPlan(allocator, fake.asDriver(), g2.types, .{}, fake.appliedSlice(&applied_buf));
+        try std.testing.expectEqual(@as(usize, 2), fake.ddl_count);
+        try std.testing.expect(std.mem.indexOf(u8, fake.last_view_ddl[0..fake.last_view_ddl_len], "SELECT 2 AS a") != null);
+
+        // 4. Rollback v2 -> v1 MUST plan and re-apply CREATE OR REPLACE VIEW for v1.
+        {
+            var rb_plan = try planMigrateStatements(allocator, fake.asDriver(), g1.types, .{}, fake.appliedSlice(&applied_buf));
+            defer freePlannedStatements(allocator, &rb_plan);
+            try std.testing.expectEqual(@as(usize, 1), rb_plan.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, rb_plan.items[0].sql, "SELECT 1 AS a") != null);
+            try std.testing.expect(rb_plan.items[0].checksum != null);
+        }
+        try applyMigrationPlan(allocator, fake.asDriver(), g1.types, .{}, fake.appliedSlice(&applied_buf));
+        try std.testing.expectEqual(@as(usize, 3), fake.ddl_count);
+        try std.testing.expect(std.mem.indexOf(u8, fake.last_view_ddl[0..fake.last_view_ddl_len], "SELECT 1 AS a") != null);
+
+        // 5. Idempotent re-run after rollback to v1 plans 0 statements again.
+        {
+            var settled = try planMigrateStatements(allocator, fake.asDriver(), g1.types, .{}, fake.appliedSlice(&applied_buf));
+            defer freePlannedStatements(allocator, &settled);
+            try std.testing.expectEqual(@as(usize, 0), settled.items.len);
+        }
+
+        // 6. Out-of-band view drop while checksum matches v1 heals the view.
+        fake.view_exists = false;
+        {
+            var heal_plan = try planMigrateStatements(allocator, fake.asDriver(), g1.types, .{}, fake.appliedSlice(&applied_buf));
+            defer freePlannedStatements(allocator, &heal_plan);
+            try std.testing.expectEqual(@as(usize, 1), heal_plan.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, heal_plan.items[0].sql, "SELECT 1 AS a") != null);
+        }
+    }
+}
+
+test "upsertMigration updates stored checksum in place across SQLite round-trip and emits valid dialect SQL" {
+    const SQLiteDriver = @import("./sql/sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pg_buf: [384]u8 = undefined;
+    const pg_sql = try buildRecordUpsertSQL(Dialect.postgres, &pg_buf);
+    try std.testing.expect(std.mem.indexOf(u8, pg_sql, "ON CONFLICT (version) DO UPDATE SET applied_at = EXCLUDED.applied_at, checksum = EXCLUDED.checksum") != null);
+
+    var my_buf: [384]u8 = undefined;
+    const my_sql = try buildRecordUpsertSQL(Dialect.mysql, &my_buf);
+    try std.testing.expect(std.mem.indexOf(u8, my_sql, "ON DUPLICATE KEY UPDATE applied_at = ?, checksum = ?") != null);
+
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+    try ensureMigrationsTable(drv.asDriver());
+
+    const v1_chk = viewSqlChecksum("SELECT 1 AS a");
+    const v2_chk = viewSqlChecksum("SELECT 2 AS a");
+    try upsertMigration(drv.asDriver(), 42, &v1_chk);
+    try upsertMigration(drv.asDriver(), 42, &v2_chk);
+    try upsertMigration(drv.asDriver(), 42, &v1_chk);
+
+    const applied = try appliedMigrations(allocator, drv.asDriver());
+    defer freeAppliedMigrations(allocator, applied);
+    try std.testing.expectEqual(@as(usize, 1), applied.len);
+    try std.testing.expectEqual(@as(i64, 42), applied[0].version);
+    try std.testing.expectEqualStrings(&v1_chk, applied[0].checksum.?);
 }

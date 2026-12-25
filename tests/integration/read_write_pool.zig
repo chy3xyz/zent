@@ -125,6 +125,7 @@ test "RW/PG: write primary, read replica, sticky, readYourWrites" {
     try testing.expect(!(try isInRecovery(write_drv)));
 
     _ = try write_drv.exec("DROP TABLE IF EXISTS rw_e2e", &.{});
+    defer _ = write_drv.exec("DROP TABLE IF EXISTS rw_e2e", &.{}) catch {};
     _ = try write_drv.exec(
         "CREATE TABLE rw_e2e (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL)",
         &.{},
@@ -184,6 +185,7 @@ test "RW/PG: lsn wait lets a replica read see the write" {
 
     const write_drv = rw.write();
     _ = try write_drv.exec("DROP TABLE IF EXISTS rw_lsn_e2e", &.{});
+    defer _ = write_drv.exec("DROP TABLE IF EXISTS rw_lsn_e2e", &.{}) catch {};
     _ = try write_drv.exec(
         "CREATE TABLE rw_lsn_e2e (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL)",
         &.{},
@@ -286,6 +288,17 @@ test "RW/PG: probeReplicas after docker stop postgres-replica (PG_REPLICA_DOWN=1
     switch (term) {
         .exited => |code| if (code != 0) return error.SkipZigTest,
         else => return error.SkipZigTest,
+    }
+    defer {
+        if (std.process.spawn(testing.io, .{
+            .argv = &.{ "docker", "compose", "start", "postgres-replica" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        })) |restart_child| {
+            var rc = restart_child;
+            _ = rc.wait(testing.io) catch {};
+        } else |_| {}
     }
     // Let the kernel drop the sockets; a single ping may still race.
     sleepMs(500);

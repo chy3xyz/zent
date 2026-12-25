@@ -62,17 +62,22 @@ if grep -a -qE '[1-9][0-9]* tests leaked memory\.|[1-9][0-9]* errors were logged
     exit 1
 fi
 
-python3 - "$OUT" "$BASELINE" "$UPDATE" <<'PY'
+python3 - "$OUT" "$BASELINE" "$UPDATE" "$SUMMARY" <<'PY'
 import re
 import sys
 
-out_path, baseline_path, update = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+out_path, baseline_path, update, summary = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3] == "1",
+    sys.argv[4],
+)
 
-# A test's line is `N/M name...` followed by the outcome: `OK` on the same line
-# (`...OK`) or after it, or `FAIL (ErrorName)` possibly several lines later
-# (the run prints warnings in between). A failure without the parenthesised
-# error does not happen in this runner, so the marker keeps a warning that
-# merely contains the word FAIL from being read as one.
+# A test's line is `N/M name...` followed by the outcome: `OK` or `SKIP` on
+# the same line (`...OK`, `...SKIP`) or after it, or `FAIL (ErrorName)`
+# possibly several lines later (the run prints warnings in between). A failure
+# without the parenthesised error does not happen in this runner, so the marker
+# keeps a warning that merely contains the word FAIL from being read as one.
 header = re.compile(r"^\d+/\d+ (.+?)\.\.\.")
 failed = []
 pending = None
@@ -80,7 +85,8 @@ for line in open(out_path, errors="replace"):
     m = header.match(line)
     if m:
         pending = None
-        if line.rstrip().endswith("OK"):
+        tail = line.rstrip()
+        if tail.endswith("OK") or tail.endswith("SKIP"):
             continue
         pending = m.group(1)
         if "FAIL (" in line[m.end():]:
@@ -92,8 +98,24 @@ for line in open(out_path, errors="replace"):
     if "FAIL (" in line:
         failed.append(pending)
         pending = None
-    elif line.rstrip().endswith("OK"):
+    elif line.strip() in ("OK", "SKIP"):
         pending = None
+
+if re.fullmatch(r"All \d+ tests passed\.", summary):
+    expected_failed = 0
+else:
+    sm = re.search(r"(\d+) failed", summary)
+    if not sm:
+        print(f"FAIL: could not parse failure count from summary: {summary!r}", file=sys.stderr)
+        sys.exit(2)
+    expected_failed = int(sm.group(1))
+
+if len(failed) != expected_failed:
+    print(
+        f"FAIL: parsed {len(failed)} failure(s) from output, but summary reported {expected_failed} ({summary})",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
 got = sorted(set(failed))
 print(f"failing tests: {len(got)}")

@@ -55,8 +55,10 @@ pub fn main() !void {
     std.debug.print("inserted two orders (distinct codes)\n", .{});
     if (mk(&client, allocator, "a@x.com", "A1")) |_| {
         std.debug.print("UNEXPECTED: duplicate (user, code) inserted\n", .{});
-    } else |err| {
-        std.debug.print("duplicate (user, code) rejected by UNIQUE index: {s}\n", .{@errorName(err)});
+        return error.UnexpectedDuplicateInsert;
+    } else |err| switch (err) {
+        error.UniqueViolation => std.debug.print("duplicate (user, code) rejected by UNIQUE index: {s}\n", .{@errorName(err)}),
+        else => return err,
     }
 
     // --- 2. Paged listing with total ---

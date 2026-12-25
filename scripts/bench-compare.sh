@@ -49,7 +49,14 @@ run_bench() {
 }
 
 if [ "${1:-}" = "--save" ]; then
-    run_bench > "$BASELINE"
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    run_bench > "$tmp"
+    if [ ! -s "$tmp" ]; then
+        echo "benchmark: no benchmark rows parsed; refusing to overwrite $BASELINE" >&2
+        exit 1
+    fi
+    mv "$tmp" "$BASELINE"
     echo "baseline saved to $BASELINE"
     exit 0
 fi
@@ -64,6 +71,7 @@ trap 'rm -f "$tmp"' EXIT
 run_bench > "$tmp"
 
 fail=0
+compared=0
 while read -r name ns; do
     [ -n "$name" ] || continue
     # Guard: current ns must be a positive integer (parser already filters, but
@@ -79,12 +87,18 @@ while read -r name ns; do
     case "$base" in
         ''|*[!0-9]*|0) continue ;;
     esac
+    compared=$((compared + 1))
     regress="$(awk -v b="$base" -v c="$ns" 'BEGIN { if (b+0 == 0) { print 0; exit } printf "%.0f", (c-b)/b*100 }')"
     if [ "$regress" -gt "$THRESHOLD_PCT" ]; then
         echo "REGRESSION: $name ${base}ns -> ${ns}ns (+${regress}%)"
         fail=1
     fi
 done < "$tmp"
+
+if [ "$compared" -eq 0 ]; then
+    echo "benchmark: 0 benchmarks compared against $BASELINE" >&2
+    exit 1
+fi
 
 if [ "$fail" -ne 0 ]; then
     echo "benchmark regression over ${THRESHOLD_PCT}% threshold" >&2

@@ -55,7 +55,7 @@ echo "release: $OLD -> $VERSION"
 
 # Cadence: releases are the rare lane. Say how long it has been, and where the
 # cheap lane is, without blocking a release that needs to happen now.
-LAST_RELEASE="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1 || true)"
+LAST_RELEASE="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
 if [ -n "$LAST_RELEASE" ]; then
     LAST_EPOCH="$(git log -1 --format=%ct "$LAST_RELEASE" 2>/dev/null || echo 0)"
     NOW_EPOCH="$(date +%s)"
@@ -69,11 +69,20 @@ else
     echo "last release: none"
 fi
 
+TMP_FILES=()
+cleanup() {
+    if (( ${#TMP_FILES[@]} > 0 )); then
+        rm -f "${TMP_FILES[@]}"
+    fi
+}
+trap cleanup EXIT
+
 sed_inplace() {
     local expr="$1"
     local file="$2"
     local tmp
     tmp="$(mktemp)"
+    TMP_FILES+=("$tmp")
     sed "$expr" "$file" > "$tmp"
     mv "$tmp" "$file"
 }
@@ -100,6 +109,7 @@ fi
 sed_inplace "s/^## \[Unreleased\][[:space:]]*$/## [$VERSION] - $(date +%F)/" CHANGELOG.md
 first_section="$(grep -m 1 -n '^## \[' CHANGELOG.md | cut -d: -f1)"
 tmp="$(mktemp)"
+TMP_FILES+=("$tmp")
 head -n "$((first_section - 1))" CHANGELOG.md > "$tmp"
 {
     printf '## [Unreleased]\n\n'
@@ -136,6 +146,7 @@ if [ "$PUSH" = "1" ]; then
     # value, so `\[` would arrive as `[` and turn the heading into a character
     # class (which silently matches nothing).
     notes="$(mktemp)"
+    TMP_FILES+=("$notes")
     awk -v head="## [$VERSION]" '
         !copying && index($0, head) == 1 { copying = 1; next }
         copying && /^## \[/ { exit }

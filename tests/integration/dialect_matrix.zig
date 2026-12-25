@@ -304,6 +304,7 @@ fn observeSqlite(a: std.mem.Allocator, allocator: std.mem.Allocator, c: Case, ob
 }
 
 fn observePg(a: std.mem.Allocator, allocator: std.mem.Allocator, c: Case, obs: *[3]Obs, n: *usize) !void {
+    if (std.process.Environ.getPosix(testing.environ, "SKIP_PG") != null) return;
     if (comptime build_options.have_pg) {
         const PgDriver = zent.sql_postgres.PostgresDriver;
         const conninfo = try pgConninfo(allocator);
@@ -330,6 +331,7 @@ fn mysqlSslModeFromEnv() zent.sql_mysql.MySQLDriver.SslMode {
 }
 
 fn observeMysql(a: std.mem.Allocator, allocator: std.mem.Allocator, c: Case, obs: *[3]Obs, n: *usize) !void {
+    if (std.process.Environ.getPosix(testing.environ, "SKIP_MYSQL") != null) return;
     if (comptime build_options.have_mysql) {
         const MyDriver = zent.sql_mysql.MySQLDriver;
         const d = mysqlEnv();
@@ -355,7 +357,6 @@ fn attempt(a: std.mem.Allocator, c: Case, drv: Driver) ![]const u8 {
 /// `sqlite.zig`/`postgres.zig`/`mysql.zig`'s conventions so one environment runs
 /// all of them.
 fn pgConninfo(allocator: std.mem.Allocator) ![]u8 {
-    if (std.process.Environ.getPosix(testing.environ, "SKIP_PG") != null) return error.SkipZigTest;
     if (std.process.Environ.getPosix(testing.environ, "PG_DSN")) |dsn| return allocator.dupe(u8, dsn);
     const user = std.process.Environ.getPosix(testing.environ, "USER") orelse "n0x";
     return allocator.print("host=localhost dbname=zent_test user={s}", .{user});
@@ -496,7 +497,9 @@ fn caseCrudServiceIdempotentPut(a: std.mem.Allocator, drv: Driver) ![]const u8 {
     const real_change = try svc.update(changed, 1);
 
     const other_tenant = try svc.update(changed, 2);
-    const missing = try svc.update(changed, id + 100_000);
+    var missing_row = got;
+    missing_row.id = id + 100_000;
+    const missing = try svc.update(missing_row, 1);
 
     return a.print("idempotent={}|changed={}|other_tenant={}|missing={}", .{
         idempotent, real_change, other_tenant, missing,
@@ -1043,7 +1046,8 @@ fn physicalColumns(a: std.mem.Allocator, drv: Driver, table: []const u8) ![][]co
     defer rows.deinit();
     var out = std.array_list.Managed([]const u8).init(a);
     while (rows.next()) |row| {
-        try out.append(try a.dupe(u8, row.columnName(name_col)));
+        const col_name = row.getText(name_col) orelse return error.UnexpectedNull;
+        try out.append(try a.dupe(u8, col_name));
     }
     if (rows.nextError()) |e| return e;
     return out.toOwnedSlice();

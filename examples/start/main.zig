@@ -151,6 +151,7 @@ pub fn main() !void {
     _ = try invalid_builder.setFieldValue("settings", UserSettings{ .theme = "red", .notifications = false });
     if (invalid_builder.Save()) |_| {
         std.debug.print("Unexpected success for invalid data\n", .{});
+        return error.ExpectedValidationFailure;
     } else |err| switch (err) {
         error.ValidationFailed => std.debug.print("Validation failed for negative age (expected)\n", .{}),
         else => return err,

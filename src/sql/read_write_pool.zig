@@ -185,6 +185,32 @@ pub fn ReadWritePool(comptime D: type) type {
             return c_end <= k_end;
         }
 
+        /// True when both `candidate` and `current` are single-domain MariaDB
+        /// GTID positions (`domain-server-seq`) for the same domain and server
+        /// id and `candidate`'s sequence number is `<= current`'s.
+        fn isOlderSingleDomainMariaDbGtid(candidate: []const u8, current: []const u8) bool {
+            if (std.mem.indexOfScalar(u8, candidate, ',') != null) return false;
+            if (std.mem.indexOfScalar(u8, current, ',') != null) return false;
+            const c_pos = parseMariaDbGtid(candidate) orelse return false;
+            const k_pos = parseMariaDbGtid(current) orelse return false;
+            if (c_pos.domain != k_pos.domain or c_pos.server != k_pos.server) return false;
+            return c_pos.seq <= k_pos.seq;
+        }
+
+        fn parseMariaDbGtid(s: []const u8) ?struct { domain: u64, server: u64, seq: u64 } {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            var it = std.mem.splitScalar(u8, trimmed, '-');
+            const d_str = it.next() orelse return null;
+            const s_str = it.next() orelse return null;
+            const seq_str = it.next() orelse return null;
+            if (it.next() != null) return null;
+            if (d_str.len == 0 or s_str.len == 0 or seq_str.len == 0) return null;
+            const domain = std.fmt.parseInt(u64, d_str, 10) catch return null;
+            const server = std.fmt.parseInt(u64, s_str, 10) catch return null;
+            const seq = std.fmt.parseInt(u64, seq_str, 10) catch return null;
+            return .{ .domain = domain, .server = server, .seq = seq };
+        }
+
         fn parsePgLsn(s: []const u8) ?u64 {
             const slash = std.mem.indexOfScalar(u8, s, '/') orelse return null;
             const hi_s = s[0..slash];
@@ -278,10 +304,16 @@ pub fn ReadWritePool(comptime D: type) type {
                     self.lockWritePos();
                     defer self.unlockWritePos();
                     // Monotonicity guard for single-source MySQL GTID sets
-                    // (`uuid:1-N`): do not let a slower concurrent writer
-                    // regress `write_pos` to an earlier transaction number.
-                    if (self.write_pos_len > 0 and isOlderSingleUuidGtid(text, self.write_pos[0..self.write_pos_len])) {
-                        return;
+                    // (`uuid:1-N`) and single-domain MariaDB GTID positions
+                    // (`domain-server-seq`): do not let a slower concurrent
+                    // writer regress `write_pos` to an earlier transaction.
+                    if (self.write_pos_len > 0) {
+                        const cur = self.write_pos[0..self.write_pos_len];
+                        const is_older = if (is_mariadb)
+                            isOlderSingleDomainMariaDbGtid(text, cur)
+                        else
+                            isOlderSingleUuidGtid(text, cur);
+                        if (is_older) return;
                     }
                     @memcpy(self.write_pos[0..text.len], text);
                     self.write_pos_len = text.len;
@@ -1466,5 +1498,30 @@ test "ReadWritePool detects MySQL 8 vs MariaDB 10.11 GTID queries and outcomes" 
         // Lagging (MASTER_GTID_WAIT == -1) -> ReplicaUnavailable under .fail.
         Holder.replica_state.wait_result = -1;
         try testing.expectError(error.ReplicaUnavailable, rw.read());
+
+        // Monotonicity guard: an older single-domain MariaDB GTID ("0-1-42")
+        // must not overwrite a newer recorded position ("0-1-43"), while a
+        // newer one ("0-1-44") advances it.
+        const RwType = ReadWritePool(MockMysqlDriver);
+        try testing.expect(RwType.isOlderSingleDomainMariaDbGtid("0-1-42", "0-1-43"));
+        try testing.expect(RwType.isOlderSingleDomainMariaDbGtid("0-1-43", "0-1-43"));
+        try testing.expect(!RwType.isOlderSingleDomainMariaDbGtid("0-1-44", "0-1-43"));
+        try testing.expect(!RwType.isOlderSingleDomainMariaDbGtid("0-2-10", "0-1-43"));
+        try testing.expect(!RwType.isOlderSingleDomainMariaDbGtid("1-1-10", "0-1-43"));
+        try testing.expect(!RwType.isOlderSingleDomainMariaDbGtid("0-1-42,1-2-5", "0-1-43"));
+        try testing.expect(!RwType.isOlderSingleDomainMariaDbGtid("not-a-gtid", "0-1-43"));
+
+        var pos_buf: [64]u8 = undefined;
+        Holder.primary_state.gtid_pos = "0-1-43";
+        rw.noteWrite();
+        try testing.expectEqualStrings("0-1-43", rw.copyWritePos(&pos_buf).?);
+
+        Holder.primary_state.gtid_pos = "0-1-42";
+        rw.noteWrite();
+        try testing.expectEqualStrings("0-1-43", rw.copyWritePos(&pos_buf).?);
+
+        Holder.primary_state.gtid_pos = "0-1-44";
+        rw.noteWrite();
+        try testing.expectEqualStrings("0-1-44", rw.copyWritePos(&pos_buf).?);
     }
 }

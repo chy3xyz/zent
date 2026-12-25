@@ -183,6 +183,11 @@ pub const PostgresDriver = struct {
         /// As returned by `PQprepare` (status `PGRES_COMMAND_OK`); released
         /// with `PQclear`.
         prep: *c.PGresult,
+        /// Set when SQLSTATE `0A000` (`cached plan must not change result type`)
+        /// occurs inside an aborted transaction (`PQTRANS_INERROR`) where
+        /// `DEALLOCATE` cannot run yet. Cleared by evicting (`DEALLOCATE` +
+        /// re-prepare) on the next non-aborted call.
+        stale: bool = false,
 
         /// The NUL-terminated name `PQprepare` / `PQexecPrepared` want.
         pub fn name(self: *const PgStmt) [*:0]const u8 {
@@ -446,6 +451,7 @@ pub const PostgresDriver = struct {
 
         fn init(self: *PgBoundParams, allocator: std.mem.Allocator, args: []const Value) !void {
             if (args.len == 0) return;
+            if (args.len > std.math.maxInt(c_int)) return error.BindFailed;
 
             if (args.len <= stack_cap) {
                 self.values = self.values_s[0..args.len];
@@ -498,6 +504,10 @@ pub const PostgresDriver = struct {
                             try self.putText(allocator, i, s);
                         } else |_| {
                             const s = try allocator.printSentinel("{d}", .{v}, 0);
+                            if (s.len > std.math.maxInt(c_int)) {
+                                allocator.free(s);
+                                return error.BindFailed;
+                            }
                             self.values[i] = s.ptr;
                             self.lengths[i] = @intCast(s.len);
                             self.formats[i] = 0;
@@ -512,6 +522,7 @@ pub const PostgresDriver = struct {
                         // `lengths[i]` bytes and does not require a trailing
                         // NUL. Empty slices still pass a non-null pointer so
                         // libpq treats them as `''::bytea`, not SQL NULL.
+                        if (v.len > std.math.maxInt(c_int)) return error.BindFailed;
                         const empty: [:0]const u8 = "";
                         self.values[i] = if (v.len == 0) empty.ptr else @ptrCast(v.ptr);
                         self.lengths[i] = @intCast(v.len);
@@ -522,6 +533,11 @@ pub const PostgresDriver = struct {
         }
 
         fn putText(self: *PgBoundParams, allocator: std.mem.Allocator, i: usize, s: []const u8) !void {
+            if (s.len > std.math.maxInt(c_int)) return error.BindFailed;
+            // Text format (`format = 0`): libpq treats `paramValues[i]` as a
+            // NUL-terminated C string and ignores `paramLengths[i]`, so an
+            // embedded NUL would silently truncate the parameter value.
+            if (std.mem.indexOfScalar(u8, s, 0) != null) return error.BindFailed;
             const need = s.len + 1;
             if (need <= text_stack_cap - self.text_used) {
                 const start = self.text_used;
@@ -684,8 +700,80 @@ pub const PostgresDriver = struct {
         };
     }
 
+    const PreparedInvalidation = enum {
+        none,
+        /// SQLSTATE `26000` (`invalid_sql_statement_name`): server no longer
+        /// has this prepared statement, so drop the local handle without
+        /// issuing `DEALLOCATE`.
+        drop_local,
+        /// SQLSTATE `0A000` (`cached plan must not change result type`):
+        /// server still holds the prepared statement; `DEALLOCATE` when not in
+        /// an aborted transaction, otherwise mark stale for eviction on the
+        /// next non-aborted call.
+        deallocate_or_mark_stale,
+    };
+
+    fn preparedInvalidationForSqlstate(sqlstate: ?[]const u8) PreparedInvalidation {
+        const code = sqlstate orelse return .none;
+        if (code.len < 5) return .none;
+        if (std.mem.eql(u8, code[0..5], "26000")) return .drop_local;
+        if (std.mem.eql(u8, code[0..5], "0A000")) return .deallocate_or_mark_stale;
+        return .none;
+    }
+
+    fn evictCachedStmt(
+        self: *PostgresDriver,
+        cch: *PreparedCache(16, *PgStmt),
+        target: *PgStmt,
+        deallocate_server: bool,
+    ) void {
+        if (deallocate_server) {
+            _ = evictCacheEntry(PreparedCache(16, *PgStmt), cch, target, self, releaseStmt);
+        } else {
+            _ = evictCacheEntry(PreparedCache(16, *PgStmt), cch, target, self, releaseStmtLocal);
+        }
+    }
+
+    fn invalidatePreparedOnError(
+        self: *PostgresDriver,
+        cch: *PreparedCache(16, *PgStmt),
+        prepared: PreparedCache(16, *PgStmt).Prepared,
+        result: *c.PGresult,
+        uncached_dealloc: *bool,
+        uncached_local_free: *bool,
+    ) void {
+        const field = c.PQresultErrorField(result, c.PG_DIAG_SQLSTATE);
+        const sqlstate: ?[]const u8 = if (field) |f| std.mem.span(f) else null;
+        switch (preparedInvalidationForSqlstate(sqlstate)) {
+            .none => {},
+            .drop_local => {
+                if (prepared.cached) {
+                    self.evictCachedStmt(cch, prepared.stmt, false);
+                } else {
+                    uncached_dealloc.* = false;
+                    uncached_local_free.* = true;
+                }
+            },
+            .deallocate_or_mark_stale => {
+                const in_aborted_tx = c.PQtransactionStatus(self.conn) == c.PQTRANS_INERROR;
+                if (prepared.cached) {
+                    if (!in_aborted_tx) {
+                        self.evictCachedStmt(cch, prepared.stmt, true);
+                    } else {
+                        prepared.stmt.stale = true;
+                    }
+                } else if (in_aborted_tx) {
+                    uncached_dealloc.* = false;
+                    uncached_local_free.* = true;
+                }
+            },
+        }
+    }
+
     pub fn exec(self: *PostgresDriver, sql: []const u8, args: []const Value) driver.Error!driver.Result {
         try self.ensureAlive();
+        if (args.len > std.math.maxInt(c_int)) return error.BindFailed;
+        const n_params: c_int = @intCast(args.len);
         self.session_dirty = true;
         var sql_z: SqlZ = .{};
         try sql_z.init(self.allocator, sql);
@@ -718,22 +806,36 @@ pub const PostgresDriver = struct {
                 .conn = self.conn,
                 .allocator = self.allocator,
                 .sql = sql_z.ptr,
-                .nParams = @intCast(args.len),
+                // Pass 0 so PostgreSQL infers parameter count/types from SQL
+                // instead of locking a wrong caller `args.len` into the plan.
+                .nParams = 0,
                 .hash = std.hash.Wyhash.hash(0, sql),
             };
 
-            const prepared = cch.getOrPrepare(sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
+            var prepared = cch.getOrPrepare(sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
+            if (prepared.cached and prepared.stmt.stale and c.PQtransactionStatus(self.conn) != c.PQTRANS_INERROR) {
+                self.evictCachedStmt(cch, prepared.stmt, true);
+                prepared = cch.getOrPrepare(sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
+            }
 
             // The cache keeps the handle only when it had room for it. A
             // statement it could not keep is ours to release after the call —
             // otherwise the server-side statement outlives it, and the next
             // `PQprepare` under that name is the 42P05 failure.
-            defer if (!prepared.cached) releaseStmt(self, prepared.stmt);
+            var uncached_dealloc = !prepared.cached;
+            var uncached_local_free = false;
+            defer {
+                if (uncached_dealloc) {
+                    releaseStmt(self, prepared.stmt);
+                } else if (uncached_local_free) {
+                    releaseStmtLocal(self, prepared.stmt);
+                }
+            }
 
             const res = c.PQexecPrepared(
                 self.conn,
                 prepared.stmt.name(),
-                @intCast(args.len),
+                n_params,
                 params.valuesPtr(),
                 params.lengthsPtr(),
                 params.formatsPtr(),
@@ -751,8 +853,10 @@ pub const PostgresDriver = struct {
 
             const status = c.PQresultStatus(res);
             if (status != c.PGRES_COMMAND_OK and status != c.PGRES_TUPLES_OK) {
+                const err = self.noteError(sqlstateToError(self.conn, res.?));
                 logPgResultError(self.conn, res, "exec-prepared");
-                return self.noteError(sqlstateToError(self.conn, res.?));
+                self.invalidatePreparedOnError(cch, prepared, res.?, &uncached_dealloc, &uncached_local_free);
+                return err;
             }
 
             const affected = c.PQcmdTuples(res);
@@ -777,7 +881,7 @@ pub const PostgresDriver = struct {
         const res = c.PQexecParams(
             self.conn,
             sql_z.ptr,
-            @intCast(args.len),
+            n_params,
             null, // let libpq infer param types from text
             params.valuesPtr(),
             params.lengthsPtr(),
@@ -817,6 +921,8 @@ pub const PostgresDriver = struct {
 
     pub fn query(self: *PostgresDriver, query_sql: []const u8, args: []const Value) !driver.Rows {
         try self.ensureAlive();
+        if (args.len > std.math.maxInt(c_int)) return error.BindFailed;
+        const n_params: c_int = @intCast(args.len);
         self.session_dirty = true;
         var sql_z: SqlZ = .{};
         try sql_z.init(self.allocator, query_sql);
@@ -843,22 +949,36 @@ pub const PostgresDriver = struct {
                 .conn = self.conn,
                 .allocator = self.allocator,
                 .sql = sql_z.ptr,
-                .nParams = @intCast(args.len),
+                // Pass 0 so PostgreSQL infers parameter count/types from SQL
+                // instead of locking a wrong caller `args.len` into the plan.
+                .nParams = 0,
                 .hash = std.hash.Wyhash.hash(0, query_sql),
             };
 
-            const prepared = cch.getOrPrepare(query_sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
+            var prepared = cch.getOrPrepare(query_sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
+            if (prepared.cached and prepared.stmt.stale and c.PQtransactionStatus(self.conn) != c.PQTRANS_INERROR) {
+                self.evictCachedStmt(cch, prepared.stmt, true);
+                prepared = cch.getOrPrepare(query_sql, pctx, preparePgStmt, self, releaseStmt) catch |err| return self.noteError(driver.asDriverError(err));
+            }
 
             // The cache keeps the handle only when it had room for it. A
             // statement it could not keep is ours to release after the call —
             // otherwise the server-side statement outlives it, and the next
             // `PQprepare` under that name is the 42P05 failure.
-            defer if (!prepared.cached) releaseStmt(self, prepared.stmt);
+            var uncached_dealloc = !prepared.cached;
+            var uncached_local_free = false;
+            defer {
+                if (uncached_dealloc) {
+                    releaseStmt(self, prepared.stmt);
+                } else if (uncached_local_free) {
+                    releaseStmtLocal(self, prepared.stmt);
+                }
+            }
 
             const res = c.PQexecPrepared(
                 self.conn,
                 prepared.stmt.name(),
-                @intCast(args.len),
+                n_params,
                 params.valuesPtr(),
                 params.lengthsPtr(),
                 params.formatsPtr(),
@@ -881,6 +1001,7 @@ pub const PostgresDriver = struct {
                 {
                     logPgResultError(self.conn, res, "query-prepared");
                 }
+                self.invalidatePreparedOnError(cch, prepared, res.?, &uncached_dealloc, &uncached_local_free);
                 return err;
             }
 
@@ -908,7 +1029,7 @@ pub const PostgresDriver = struct {
         const res = c.PQexecParams(
             self.conn,
             sql_z.ptr,
-            @intCast(args.len),
+            n_params,
             null,
             params.valuesPtr(),
             params.lengthsPtr(),
@@ -1202,10 +1323,12 @@ pub const PostgresDriver = struct {
     /// the expected outcome of a check.
     pub fn prepareCheck(self: *PostgresDriver, allocator: std.mem.Allocator, sql: []const u8, args: []const Value, out: *driver.CheckReport) driver.Error!void {
         try self.ensureAlive();
+        if (args.len > std.math.maxInt(c_int)) return error.BindFailed;
+        const n_params_in: c_int = @intCast(args.len);
         const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
         defer self.allocator.free(sql_z);
 
-        const res = c.PQprepare(self.conn, "", sql_z.ptr, @intCast(args.len), null) orelse {
+        const res = c.PQprepare(self.conn, "", sql_z.ptr, n_params_in, null) orelse {
             return self.errorFromNullResult();
         };
         defer c.PQclear(res);
@@ -1346,15 +1469,22 @@ pub const PostgresDriver = struct {
                 // Do not send `SET statement_timeout` when the transaction is
                 // aborted (`PQTRANS_INERROR`): PostgreSQL rejects SET with
                 // 25P02, which would block `ROLLBACK` / `ROLLBACK TO SAVEPOINT`.
+                // Also skip for `ROLLBACK`, which reverts transactional SETs
+                // anyway — but DO run it for a non-aborted `COMMIT` so a prior
+                // short SELECT timeout does not kill a slow COMMIT.
                 const tx_status = c.PQtransactionStatus(self_ptr.conn);
-                const is_rollback_or_commit = blk: {
-                    const kw = cache_mod.firstKeyword(q);
-                    break :blk std.ascii.eqlIgnoreCase(kw, "ROLLBACK") or std.ascii.eqlIgnoreCase(kw, "COMMIT");
-                };
-                if (tx_status != c.PQTRANS_INERROR and !is_rollback_or_commit) {
+                const kw = cache_mod.firstKeyword(q);
+                const is_rollback = std.ascii.eqlIgnoreCase(kw, "ROLLBACK");
+                const is_rollback_or_commit = is_rollback or std.ascii.eqlIgnoreCase(kw, "COMMIT");
+                if (tx_status != c.PQTRANS_INERROR and !is_rollback) {
                     try self_ptr.applyStatementTimeout(ctx);
                 }
-                const res = self_ptr.exec(q, a) catch |err| return toDriverError(err);
+                const res = self_ptr.exec(q, a) catch |err| {
+                    if (tx_status == c.PQTRANS_INERROR or is_rollback_or_commit) {
+                        self_ptr.current_statement_timeout = .unknown;
+                    }
+                    return toDriverError(err);
+                };
                 if (tx_status == c.PQTRANS_INERROR or is_rollback_or_commit) {
                     // ROLLBACK (or COMMIT on an aborted tx) reverts transactional
                     // SET statement_timeout; force the next query to re-sync.
@@ -1453,7 +1583,49 @@ fn preparePgStmt(ctx: PgPrepareCtx, s: []const u8) !*PostgresDriver.PgStmt {
         return err;
     }
     stmt.prep = res;
+    stmt.stale = false;
     return stmt;
+}
+
+/// Remove a single non-taken cache entry matching `target` while preserving
+/// `PreparedCache`'s LRU order permutation, invoking `deinitFn` and counting
+/// the invalidation.
+fn evictCacheEntry(
+    comptime CacheType: type,
+    cch: *CacheType,
+    target: anytype,
+    deinitCtx: anytype,
+    deinitFn: anytype,
+) bool {
+    var found_idx: ?usize = null;
+    for (0..cch.len) |i| {
+        if (!cch.taken[i] and cch.stmts[i] == target) {
+            found_idx = i;
+            break;
+        }
+    }
+    const idx = found_idx orelse return false;
+    const last = cch.len - 1;
+    deinitFn(deinitCtx, cch.stmts[idx]);
+    cch.counts.invalidations += 1;
+
+    if (idx != last) {
+        cch.sql_hashes[idx] = cch.sql_hashes[last];
+        cch.sql_lens[idx] = cch.sql_lens[last];
+        cch.taken[idx] = cch.taken[last];
+        cch.stmts[idx] = cch.stmts[last];
+        @memcpy(cch.sql_bufs[idx][0..cch.sql_lens[last]], cch.sql_bufs[last][0..cch.sql_lens[last]]);
+    }
+
+    var write_i: usize = 0;
+    for (0..cch.len) |read_i| {
+        const slot = cch.order[read_i];
+        if (slot == idx) continue;
+        cch.order[write_i] = if (slot == last) idx else slot;
+        write_i += 1;
+    }
+    cch.len = last;
+    return true;
 }
 
 /// Release a cached statement: drop the server-side prepared statement, then
@@ -1475,6 +1647,13 @@ fn releaseStmt(ctx: *PostgresDriver, s: *PostgresDriver.PgStmt) void {
             c.PQclear(r);
         } else PostgresDriver.logPgError(ctx.conn, "DEALLOCATE");
     } else |_| {}
+    releaseStmtLocal(ctx, s);
+}
+
+/// Release only the client-side `PGresult` and `PgStmt` handle without issuing
+/// `DEALLOCATE` (used on SQLSTATE `26000` where the statement is already absent
+/// on the server, or inside an aborted transaction).
+fn releaseStmtLocal(ctx: *PostgresDriver, s: *PostgresDriver.PgStmt) void {
     c.PQclear(s.prep);
     ctx.allocator.destroy(s);
 }
@@ -1492,15 +1671,16 @@ const PostgresSavepoint = struct {
     active: bool,
 
     fn commit(self: *PostgresSavepoint) !void {
-        if (!self.active) return;
-        try execSavepointStmt(self.driver, "RELEASE", self.name);
+        if (!self.active) return error.TxFailed;
+        try execSavepointStmt(self.driver, "RELEASE SAVEPOINT", self.name);
         self.active = false;
     }
 
     fn rollback(self: *PostgresSavepoint) !void {
         if (!self.active) return;
-        try execSavepointStmt(self.driver, "ROLLBACK TO", self.name);
+        try execSavepointStmt(self.driver, "ROLLBACK TO SAVEPOINT", self.name);
         self.driver.current_statement_timeout = .unknown;
+        try execSavepointStmt(self.driver, "RELEASE SAVEPOINT", self.name);
         self.active = false;
     }
 
@@ -1519,12 +1699,28 @@ const PostgresTx = struct {
 
     fn commit(ptr: *anyopaque) driver.Error!void {
         const self: *PostgresTx = @ptrCast(@alignCast(ptr));
-        if (self.state != .active) return;
+        if (self.state != .active) return error.TxFailed;
         const was_aborted = c.PQtransactionStatus(self.driver.conn) == c.PQTRANS_INERROR;
-        _ = self.driver.exec("COMMIT", &.{}) catch |err| return toDriverError(err);
-        if (was_aborted) {
-            // COMMIT on an aborted tx rolls back transactional SETs.
+        if (!was_aborted) {
+            self.driver.applyStatementTimeout(null) catch |err| {
+                self.driver.current_statement_timeout = .unknown;
+                return toDriverError(err);
+            };
+        }
+        _ = self.driver.exec(if (was_aborted) "ROLLBACK" else "COMMIT", &.{}) catch |err| {
             self.driver.current_statement_timeout = .unknown;
+            if (c.PQtransactionStatus(self.driver.conn) == c.PQTRANS_IDLE) {
+                self.state = .rolled_back;
+            }
+            return toDriverError(err);
+        };
+        if (was_aborted) {
+            // An aborted PostgreSQL transaction cannot commit: `COMMIT` on
+            // `PQTRANS_INERROR` silently rolls back on the server, so issue
+            // `ROLLBACK`, reset timeout tracking, and report `TxFailed`.
+            self.driver.current_statement_timeout = .unknown;
+            self.state = .rolled_back;
+            return error.TxFailed;
         }
         self.state = .committed;
     }
@@ -3263,4 +3459,191 @@ test "Postgres COPY text format: escaping, NULL, scalars, bytea, and COPY SQL bu
     try std.testing.expectError(error.InvalidIdentifier, validateCopyTableIdent("public."));
     try std.testing.expectError(error.InvalidIdentifier, validateCopyTableIdent("a.b.c"));
     try std.testing.expectError(error.InvalidIdentifier, validateCopyTableIdent("public.events;drop"));
+}
+
+test "Postgres PgBoundParams rejects embedded NUL in text strings but allows NUL in binary bytes" {
+    const alloc = std.testing.allocator;
+
+    // Text parameter containing embedded NUL must fail with BindFailed rather
+    // than silently truncating at the NUL byte inside libpq.
+    {
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try std.testing.expectError(
+            error.BindFailed,
+            params.init(alloc, &.{.{ .string = "admin\x00x" }}),
+        );
+    }
+
+    // Heap-overflow text (> text_stack_cap) containing NUL also fails cleanly
+    // without allocating or leaking.
+    {
+        var long_nul: [600]u8 = @splat('a');
+        long_nul[550] = 0;
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try std.testing.expectError(
+            error.BindFailed,
+            params.init(alloc, &.{.{ .string = &long_nul }}),
+        );
+    }
+
+    // Prior heap-allocated string and >16 heap-array args before a NUL string:
+    // deinit frees all prior allocations (0 leaks under testing.allocator).
+    {
+        const long_ok: [600]u8 = @splat('z');
+        var args: [18]Value = @splat(.{ .int = 1 });
+        args[0] = .{ .string = &long_ok };
+        args[17] = .{ .string = "bad\x00tail" };
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try std.testing.expectError(error.BindFailed, params.init(alloc, &args));
+    }
+
+    // Binary `.bytes` uses format = 1 where libpq honors `lengths[i]` and NUL
+    // bytes are completely legal.
+    {
+        const bin = "a\x00b";
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try params.init(alloc, &.{.{ .bytes = bin }});
+        try std.testing.expectEqual(@as(c_int, 1), params.formats[0]);
+        try std.testing.expectEqual(@as(c_int, 3), params.lengths[0]);
+        const ptr: [*]const u8 = @ptrCast(params.values[0].?);
+        try std.testing.expectEqualSlices(u8, bin, ptr[0..3]);
+    }
+}
+
+test "Postgres PgBoundParams rejects lengths exceeding maxInt(c_int)" {
+    if (std.math.maxInt(usize) <= std.math.maxInt(c_int)) return;
+    const alloc = std.testing.allocator;
+    const over_c_int: usize = @as(usize, std.math.maxInt(c_int)) + 1;
+    const fake_bytes: [*]const u8 = @ptrFromInt(0x1000);
+    const huge_slice = fake_bytes[0..over_c_int];
+
+    // Oversized string fails before scanning/copying `huge_slice`.
+    {
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try std.testing.expectError(error.BindFailed, params.init(alloc, &.{.{ .string = huge_slice }}));
+    }
+
+    // Oversized bytes fails before casting length to c_int.
+    {
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try std.testing.expectError(error.BindFailed, params.init(alloc, &.{.{ .bytes = huge_slice }}));
+    }
+
+    // Oversized args slice fails before allocating or casting `args.len`.
+    {
+        const fake_vals: [*]const Value = @ptrFromInt(@alignOf(Value) * 64);
+        var params: PostgresDriver.PgBoundParams = .{};
+        defer params.deinit(alloc);
+        try std.testing.expectError(error.BindFailed, params.init(alloc, fake_vals[0..over_c_int]));
+    }
+}
+
+test "Postgres preparedInvalidationForSqlstate classifies 0A000 and 26000" {
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.drop_local,
+        PostgresDriver.preparedInvalidationForSqlstate("26000"),
+    );
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.deallocate_or_mark_stale,
+        PostgresDriver.preparedInvalidationForSqlstate("0A000"),
+    );
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.none,
+        PostgresDriver.preparedInvalidationForSqlstate("23505"),
+    );
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.none,
+        PostgresDriver.preparedInvalidationForSqlstate("42P01"),
+    );
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.none,
+        PostgresDriver.preparedInvalidationForSqlstate("0A00"),
+    );
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.none,
+        PostgresDriver.preparedInvalidationForSqlstate(""),
+    );
+    try std.testing.expectEqual(
+        PostgresDriver.PreparedInvalidation.none,
+        PostgresDriver.preparedInvalidationForSqlstate(null),
+    );
+}
+
+test "Postgres evictCacheEntry removes a single entry and preserves LRU order" {
+    var cch: PreparedCache(4, *PostgresDriver.PgStmt) = .{};
+    var s1 = PostgresDriver.PgStmt{ .name_buf = std.mem.zeroes([20]u8), .name_len = 0, .prep = @ptrFromInt(0x1) };
+    var s2 = PostgresDriver.PgStmt{ .name_buf = std.mem.zeroes([20]u8), .name_len = 0, .prep = @ptrFromInt(0x2) };
+    var s3 = PostgresDriver.PgStmt{ .name_buf = std.mem.zeroes([20]u8), .name_len = 0, .prep = @ptrFromInt(0x3) };
+
+    const Ctx = struct {
+        next: *PostgresDriver.PgStmt,
+        deinit_calls: usize = 0,
+        last_freed: ?*PostgresDriver.PgStmt = null,
+
+        fn prep(ctx: *@This(), _: []const u8) !*PostgresDriver.PgStmt {
+            return ctx.next;
+        }
+        fn deinit(ctx: *@This(), h: *PostgresDriver.PgStmt) void {
+            ctx.deinit_calls += 1;
+            ctx.last_freed = h;
+        }
+    };
+    var ctx = Ctx{ .next = &s1 };
+    _ = try cch.getOrPrepare("SELECT $1", &ctx, Ctx.prep, &ctx, Ctx.deinit);
+    ctx.next = &s2;
+    _ = try cch.getOrPrepare("SELECT $1 + 1", &ctx, Ctx.prep, &ctx, Ctx.deinit);
+    ctx.next = &s3;
+    _ = try cch.getOrPrepare("SELECT $1 + 2", &ctx, Ctx.prep, &ctx, Ctx.deinit);
+    // LRU order is now [s3 (MRU), s2, s1 (LRU)].
+    try std.testing.expectEqual(@as(usize, 3), cch.len);
+
+    // Evict middle entry (s2): s3 remains MRU, s1 remains LRU.
+    try std.testing.expect(evictCacheEntry(@TypeOf(cch), &cch, &s2, &ctx, Ctx.deinit));
+    try std.testing.expectEqual(@as(usize, 2), cch.len);
+    try std.testing.expectEqual(@as(usize, 1), ctx.deinit_calls);
+    try std.testing.expectEqual(&s2, ctx.last_freed.?);
+    try std.testing.expectEqual(@as(usize, 1), cch.stats().invalidations);
+    try std.testing.expectEqual(&s3, cch.stmts[cch.order[0]]);
+    try std.testing.expectEqual(&s1, cch.stmts[cch.order[1]]);
+
+    // Missing entry is a no-op returning false.
+    try std.testing.expect(!evictCacheEntry(@TypeOf(cch), &cch, &s2, &ctx, Ctx.deinit));
+    try std.testing.expectEqual(@as(usize, 1), ctx.deinit_calls);
+
+    // Surviving entries still hit by SQL without re-preparing.
+    var extra = PostgresDriver.PgStmt{ .name_buf = std.mem.zeroes([20]u8), .name_len = 0, .prep = @ptrFromInt(0x4) };
+    ctx.next = &extra;
+    const hit1 = try cch.getOrPrepare("SELECT $1", &ctx, Ctx.prep, &ctx, Ctx.deinit);
+    try std.testing.expectEqual(&s1, hit1.stmt);
+    const hit3 = try cch.getOrPrepare("SELECT $1 + 2", &ctx, Ctx.prep, &ctx, Ctx.deinit);
+    try std.testing.expectEqual(&s3, hit3.stmt);
+
+    // Evict remaining entries down to empty.
+    try std.testing.expect(evictCacheEntry(@TypeOf(cch), &cch, &s3, &ctx, Ctx.deinit));
+    try std.testing.expectEqual(@as(usize, 1), cch.len);
+    try std.testing.expectEqual(&s1, cch.stmts[cch.order[0]]);
+    try std.testing.expect(evictCacheEntry(@TypeOf(cch), &cch, &s1, &ctx, Ctx.deinit));
+    try std.testing.expectEqual(@as(usize, 0), cch.len);
+    try std.testing.expectEqual(@as(usize, 3), ctx.deinit_calls);
+}
+
+test "PostgresTx.commit and PostgresSavepoint.commit reject inactive state with TxFailed" {
+    var tx_committed = PostgresTx{ .driver = undefined, .state = .committed };
+    try std.testing.expectError(error.TxFailed, PostgresTx.commit(&tx_committed));
+
+    var tx_rolled = PostgresTx{ .driver = undefined, .state = .rolled_back };
+    try std.testing.expectError(error.TxFailed, PostgresTx.commit(&tx_rolled));
+
+    var sp_inactive = PostgresSavepoint{
+        .driver = undefined,
+        .name = @constCast("sp1"),
+        .active = false,
+    };
+    try std.testing.expectError(error.TxFailed, sp_inactive.commit());
 }

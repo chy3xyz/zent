@@ -105,7 +105,7 @@ fn applySslConfig(conn: *c.MYSQL, cfg: MySQLDriver.SslConfig) !void {
     switch (cfg.mode) {
         .required => {
             _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
-            const enforce: c_uint = 1;
+            const enforce: c.my_bool = 1;
             try requireOpt("ssl_enforce(required)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
         },
         .preferred => {
@@ -115,24 +115,24 @@ fn applySslConfig(conn: *c.MYSQL, cfg: MySQLDriver.SslConfig) !void {
                 // No material: do not force peer verification (see block
                 // comment above). With material, mysql_ssl_set already
                 // implied TLS; leave verify at the connector default.
-                const verify: c_uint = 0;
+                const verify: c.my_bool = 0;
                 checkOpt("ssl_verify(preferred)", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
             }
-            const enforce: c_uint = 0;
+            const enforce: c.my_bool = 0;
             checkOpt("ssl_enforce(preferred)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
         },
         .disabled => {
             // No SSL at all; any TLS material is intentionally ignored.
-            const enforce: c_uint = 0;
+            const enforce: c.my_bool = 0;
             checkOpt("ssl_enforce(disabled)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
-            const verify: c_uint = 0;
+            const verify: c.my_bool = 0;
             checkOpt("ssl_verify(disabled)", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
         },
         .verify_ca => {
             _ = c.mysql_ssl_set(conn, key_ptr, cert_ptr, ca_ptr, capath_ptr, cipher_ptr);
-            const enforce: c_uint = 1;
+            const enforce: c.my_bool = 1;
             try requireOpt("ssl_enforce(verify_ca)", c.mysql_options(conn, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
-            const verify: c_uint = 1;
+            const verify: c.my_bool = 1;
             try requireOpt("ssl_verify_server_cert", c.mysql_options(conn, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
         },
     }
@@ -652,13 +652,17 @@ pub const MySQLDriver = struct {
                         self.binds[i].buffer = &self.floats[i];
                     },
                     .string => |v| {
+                        const empty: [:0]const u8 = "";
+                        const ptr = if (v.len == 0) empty.ptr else v.ptr;
                         self.binds[i].buffer_type = c.MYSQL_TYPE_STRING;
-                        self.binds[i].buffer = @constCast(v.ptr);
+                        self.binds[i].buffer = @constCast(ptr);
                         self.binds[i].buffer_length = @intCast(v.len);
                     },
                     .bytes => |v| {
+                        const empty: [:0]const u8 = "";
+                        const ptr = if (v.len == 0) empty.ptr else v.ptr;
                         self.binds[i].buffer_type = c.MYSQL_TYPE_BLOB;
-                        self.binds[i].buffer = @constCast(v.ptr);
+                        self.binds[i].buffer = @constCast(ptr);
                         self.binds[i].buffer_length = @intCast(v.len);
                     },
                 }
@@ -718,7 +722,7 @@ pub const MySQLDriver = struct {
             return driver.Result{
                 .rows_affected = if (raw == no_affected_rows) 0 else @intCast(raw),
                 .rows_affected_known = raw != no_affected_rows,
-                .last_insert_id = if (raw_id != 0) @as(?i64, @intCast(raw_id)) else null,
+                .last_insert_id = insertIdFromRaw(raw_id),
             };
         }
 
@@ -729,11 +733,15 @@ pub const MySQLDriver = struct {
             owns_stmt = !p.cached;
             break :blk p.stmt;
         } else try prepareMySQLStmt(self, sql);
+        var stmt_evicted = false;
         defer {
-            if (owns_stmt and !self.dead) _ = c.mysql_stmt_close(stmt);
+            // Always close an owned local C MYSQL_STMT struct, even after a
+            // lost connection (`self.dead == true`), so the client-side handle
+            // is never leaked.
+            if (owns_stmt) _ = c.mysql_stmt_close(stmt);
         }
         errdefer {
-            if (!owns_stmt and !self.dead) {
+            if (!owns_stmt and !stmt_evicted and !self.dead) {
                 _ = c.mysql_stmt_free_result(stmt);
                 _ = c.mysql_stmt_reset(stmt);
             }
@@ -768,7 +776,12 @@ pub const MySQLDriver = struct {
         }
 
         if (c.mysql_stmt_execute(stmt) != 0) {
-            if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
+            const errno = stmtErrno(self.conn, stmt);
+            if (!owns_stmt and isStaleStmtErrno(errno)) {
+                evictCachedStmt(&self.cache.?, stmt);
+                stmt_evicted = true;
+            }
+            if (self.classifyFailure(errno)) |err| return err;
             logMySQLError(self, self.conn, "stmt_execute");
             return error.MySQLStmtFailed;
         }
@@ -807,7 +820,7 @@ pub const MySQLDriver = struct {
         return driver.Result{
             .rows_affected = if (raw == no_affected_rows) 0 else @intCast(raw),
             .rows_affected_known = raw != no_affected_rows,
-            .last_insert_id = if (raw_id != 0) @as(?i64, @intCast(raw_id)) else null,
+            .last_insert_id = insertIdFromRaw(raw_id),
         };
     }
 
@@ -826,9 +839,19 @@ pub const MySQLDriver = struct {
         // entry that still points at it and keeps the slot reserved — that
         // burned one slot per distinct SQL that hit and failed, until the
         // connection's prepare cache never hit again. A caller-owned handle
-        // (oversized SQL or no evictable slot) is closed.
+        // (oversized SQL or no evictable slot) is closed. When the connection
+        // died or the server reported a stale prepared handle (1615/1243),
+        // skip network reset and evict/close the local handle directly so it
+        // neither leaks nor poisons the cache.
+        var evict_on_err = false;
         errdefer {
-            if (!self.dead) {
+            if (self.dead or evict_on_err) {
+                if (self.cache) |*cached| {
+                    evictTakenStmt(cached, cache_slot, stmt);
+                } else {
+                    _ = c.mysql_stmt_close(stmt);
+                }
+            } else {
                 if (self.cache) |*cached| {
                     _ = c.mysql_stmt_free_result(stmt);
                     _ = c.mysql_stmt_reset(stmt);
@@ -877,7 +900,11 @@ pub const MySQLDriver = struct {
         }
 
         if (c.mysql_stmt_execute(stmt) != 0) {
-            if (self.classifyFailure(stmtErrno(self.conn, stmt))) |err| return err;
+            const errno = stmtErrno(self.conn, stmt);
+            if (isStaleStmtErrno(errno)) {
+                evict_on_err = true;
+            }
+            if (self.classifyFailure(errno)) |err| return err;
             logMySQLError(self, self.conn, "stmt_execute");
             return error.MySQLStmtFailed;
         }
@@ -1114,7 +1141,7 @@ const MySQLSavepoint = struct {
     active: bool,
 
     fn commit(self: *MySQLSavepoint) !void {
-        if (!self.active) return;
+        if (!self.active) return error.TxFailed;
         try execSavepointStmt(self.driver, "RELEASE SAVEPOINT", self.name);
         self.active = false;
     }
@@ -1122,6 +1149,7 @@ const MySQLSavepoint = struct {
     fn rollback(self: *MySQLSavepoint) !void {
         if (!self.active) return;
         try execSavepointStmt(self.driver, "ROLLBACK TO SAVEPOINT", self.name);
+        try execSavepointStmt(self.driver, "RELEASE SAVEPOINT", self.name);
         self.active = false;
     }
 
@@ -1141,6 +1169,7 @@ const MySQLTx = struct {
     fn commit(ptr: *anyopaque) driver.Error!void {
         const self: *MySQLTx = @ptrCast(@alignCast(ptr));
         if (self.state != .active) return error.TxFailed;
+        self.driver.applyServerTimeout(null) catch {};
         _ = self.driver.exec("COMMIT", &.{}) catch |err| return toDriverError(err);
         self.state = .committed;
         self.driver.in_tx = false;
@@ -1149,6 +1178,7 @@ const MySQLTx = struct {
     fn rollback(ptr: *anyopaque) driver.Error!void {
         const self: *MySQLTx = @ptrCast(@alignCast(ptr));
         if (self.state != .active) return;
+        self.driver.applyServerTimeout(null) catch {};
         _ = self.driver.exec("ROLLBACK", &.{}) catch |err| return toDriverError(err);
         self.state = .rolled_back;
         self.driver.in_tx = false;
@@ -1160,6 +1190,7 @@ const MySQLTx = struct {
             // Same stance as SQLite/PostgreSQL: a leaked transaction must be
             // loud even when the undo itself succeeds.
             zent_log.warn("mysql tx deinit without commit/rollback; rolling back", .{});
+            self.driver.applyServerTimeout(null) catch {};
             // Clear the flag only after the ROLLBACK actually succeeded. The
             // pool reads `inTransaction()` to decide whether a returned
             // connection still holds a transaction, so clearing it up front
@@ -1338,11 +1369,16 @@ pub const MySQLRows = struct {
 
             if (self.cache_slot) |slot| {
                 _ = c.mysql_stmt_reset(self.stmt);
-                self.cache.?.returnStmt(slot, self.stmt, {}, struct {
-                    fn f(_: anytype, s: *c.MYSQL_STMT) void {
-                        _ = c.mysql_stmt_close(s);
-                    }
-                }.f);
+                self.cache.?.returnStmt(slot, self.stmt, {}, closeStmt);
+            } else {
+                _ = c.mysql_stmt_close(self.stmt);
+            }
+        } else {
+            // Connection is dead: skip network reset/free_result, but still
+            // free the local C MYSQL_STMT struct and evict its cache slot so
+            // it neither leaks nor gets double-closed on MySQLDriver.close().
+            if (self.cache) |cached| {
+                evictTakenStmt(cached, self.cache_slot, self.stmt);
             } else {
                 _ = c.mysql_stmt_close(self.stmt);
             }
@@ -1467,6 +1503,89 @@ fn closeStmt(_: void, stmt: *c.MYSQL_STMT) void {
     _ = c.mysql_stmt_close(stmt);
 }
 
+/// Errnos indicating that a server-side prepared statement handle is stale or
+/// no longer valid and must be evicted from the cache so the next call
+/// re-prepares it instead of failing forever:
+/// - 1615: ER_NEED_REPREPARE (metadata changed / table definition cache evicted)
+/// - 1243: ER_UNKNOWN_STMT_HANDLER (server dropped the statement handle)
+fn isStaleStmtErrno(errno: c_uint) bool {
+    return errno == 1615 or errno == 1243;
+}
+
+/// Convert `mysql_insert_id` / `mysql_stmt_insert_id` (`my_ulonglong`) to
+/// `?i64`. `0` means no AUTO_INCREMENT value was produced, and values exceeding
+/// `maxInt(i64)` (BIGINT UNSIGNED) cannot fit in `i64` without panicking on
+/// `@intCast`, so both map to `null`.
+fn insertIdFromRaw(raw_id: c.my_ulonglong) ?i64 {
+    return if (raw_id != 0 and raw_id <= std.math.maxInt(i64)) @as(?i64, @intCast(raw_id)) else null;
+}
+
+/// Remove slot `idx` from `cached` and close `stmt` once without breaking LRU
+/// `order` invariants or invalidating any other open `Rows` iterator's saved
+/// `cache_slot`.
+fn evictSlotAt(cached: *cache.PreparedCache(16, *c.MYSQL_STMT), idx: usize, stmt: *c.MYSQL_STMT) void {
+    const was_taken = cached.taken[idx];
+    const last = cached.len - 1;
+    if (idx == last or !cached.taken[last]) {
+        var pos: usize = 0;
+        while (pos < cached.len) : (pos += 1) {
+            if (cached.order[pos] == idx) break;
+        }
+        if (pos < cached.len) {
+            var j = pos;
+            while (j + 1 < cached.len) : (j += 1) {
+                cached.order[j] = cached.order[j + 1];
+            }
+        }
+        if (idx != last) {
+            cached.sql_hashes[idx] = cached.sql_hashes[last];
+            cached.sql_lens[idx] = cached.sql_lens[last];
+            cached.taken[idx] = cached.taken[last];
+            cached.stmts[idx] = cached.stmts[last];
+            @memcpy(cached.sql_bufs[idx][0..cached.sql_lens[last]], cached.sql_bufs[last][0..cached.sql_lens[last]]);
+            for (cached.order[0..last]) |*o| {
+                if (o.* == last) o.* = idx;
+            }
+        }
+        cached.len = last;
+        cached.counts.invalidations += 1;
+        _ = c.mysql_stmt_close(stmt);
+    } else {
+        // Slot `last` is held by another active Rows iterator whose saved
+        // `cache_slot == last` would be invalidated by a swap-remove. Fall
+        // back to `evictAll` (which leaves other taken handles to their
+        // iterators) and close `stmt` if it was taken.
+        cached.evictAll({}, closeStmt);
+        if (was_taken) _ = c.mysql_stmt_close(stmt);
+    }
+}
+
+/// Evict and close a non-taken cached statement (from the `exec` path).
+fn evictCachedStmt(cached: *cache.PreparedCache(16, *c.MYSQL_STMT), stmt: *c.MYSQL_STMT) void {
+    for (0..cached.len) |i| {
+        if (!cached.taken[i] and cached.stmts[i] == stmt) {
+            evictSlotAt(cached, i, stmt);
+            return;
+        }
+    }
+}
+
+/// Evict and close a statement checked out via `takeOrPrepare` (from `query`
+/// `errdefer` or `MySQLRows.deinit` when the handle is dead or stale).
+fn evictTakenStmt(cached: *cache.PreparedCache(16, *c.MYSQL_STMT), slot: ?usize, stmt: *c.MYSQL_STMT) void {
+    if (slot) |s| {
+        if (s < cached.len and cached.taken[s] and cached.stmts[s] == stmt) {
+            evictSlotAt(cached, s, stmt);
+        } else {
+            _ = c.mysql_stmt_close(stmt);
+            cached.counts.stale_returns += 1;
+        }
+    } else {
+        _ = c.mysql_stmt_close(stmt);
+        cached.counts.released_uncached += 1;
+    }
+}
+
 fn prepareMySQLStmt(drv: *MySQLDriver, sql: []const u8) !*c.MYSQL_STMT {
     try drv.ensureAlive();
     const stmt = c.mysql_stmt_init(drv.conn) orelse {
@@ -1492,19 +1611,21 @@ fn prepareMySQLStmt(drv: *MySQLDriver, sql: []const u8) !*c.MYSQL_STMT {
 /// integer-valued DECIMAL text (`15.0000`) — `SUM`/`AVG` over INT often
 /// round-trips that way through the string bind path.
 fn parseIntText(text: []const u8) ?i64 {
+    if (std.mem.indexOfScalar(u8, text, '_') != null) return null;
     if (std.fmt.parseInt(i64, text, 10)) |v| return v else |_| {}
+    // Plain integer text that failed parseInt either overflowed i64 or is not
+    // numeric; do not fall through to f64 where [-2^63 - 1024, -2^63 - 1]
+    // rounds back to minInt(i64).
+    if (std.mem.indexOfAny(u8, text, ".eE") == null) return null;
     // Exact fast path for fixed-point DECIMAL integers like `9223372036854775807.0000`:
     // avoids IEEE-754 f64 precision loss above 2^53 and keeps bounds exact.
     if (std.mem.indexOfScalar(u8, text, '.')) |dot| {
-        const frac = text[dot + 1 ..];
-        var all_zero = frac.len > 0;
-        for (frac) |ch| {
-            if (ch != '0') {
-                all_zero = false;
-                break;
+        if (std.mem.indexOfAny(u8, text, "eE") == null) {
+            const frac = text[dot + 1 ..];
+            if (frac.len == 0) return null;
+            for (frac) |ch| {
+                if (ch != '0') return null;
             }
-        }
-        if (all_zero) {
             return std.fmt.parseInt(i64, text[0..dot], 10) catch null;
         }
     }
@@ -1888,4 +2009,112 @@ test "MySQL: MySQLTx.commit after rollback or commit returns TxFailed" {
         defer MySQLTx.deinit(tx);
         try std.testing.expectError(error.TxFailed, MySQLTx.commit(tx));
     }
+}
+
+test "MySQL: applySslConfig sets my_bool enforce/verify for required and verify_ca" {
+    const conn1 = c.mysql_init(null) orelse return error.MySQLInitFailed;
+    defer c.mysql_close(conn1);
+    try applySslConfig(conn1, .{ .mode = .required });
+    var enforce: c.my_bool = 99;
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn1, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+    try std.testing.expectEqual(@as(c.my_bool, 1), enforce);
+
+    const conn2 = c.mysql_init(null) orelse return error.MySQLInitFailed;
+    defer c.mysql_close(conn2);
+    try applySslConfig(conn2, .{ .mode = .verify_ca });
+    enforce = 99;
+    var verify: c.my_bool = 99;
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn2, c.MYSQL_OPT_SSL_ENFORCE, &enforce));
+    try std.testing.expectEqual(@as(c_int, 0), c.mysql_get_option(conn2, c.MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify));
+    try std.testing.expectEqual(@as(c.my_bool, 1), enforce);
+    try std.testing.expectEqual(@as(c.my_bool, 1), verify);
+}
+
+test "MySQL: parseIntText rejects negative i64 overflow range and underscores" {
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseIntText("-9223372036854775808"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("-9223372036854775809"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("-9223372036854776832"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("9223372036854775808"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("1_000"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntText("-9223372036854775808.5"));
+}
+
+test "MySQL: insertIdFromRaw rejects 0 and BIGINT UNSIGNED > maxInt(i64)" {
+    try std.testing.expectEqual(@as(?i64, null), insertIdFromRaw(0));
+    try std.testing.expectEqual(@as(?i64, 1), insertIdFromRaw(1));
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), insertIdFromRaw(@as(c.my_ulonglong, std.math.maxInt(i64))));
+    try std.testing.expectEqual(@as(?i64, null), insertIdFromRaw(@as(c.my_ulonglong, std.math.maxInt(i64)) + 1));
+    try std.testing.expectEqual(@as(?i64, null), insertIdFromRaw(std.math.maxInt(c.my_ulonglong)));
+}
+
+test "MySQL: StmtParams.bind uses valid non-undefined buffer pointer for empty slices" {
+    var binds_s: [MySQLDriver.bind_stack_cap]c.MYSQL_BIND = undefined;
+    var nulls_s: [MySQLDriver.bind_stack_cap]c.my_bool = undefined;
+    var ints_s: [MySQLDriver.bind_stack_cap]i64 = undefined;
+    var floats_s: [MySQLDriver.bind_stack_cap]f64 = undefined;
+    var bools_s: [MySQLDriver.bind_stack_cap]i8 = undefined;
+    var params = try MySQLDriver.StmtParams.init(
+        std.testing.allocator,
+        2,
+        &binds_s,
+        &nulls_s,
+        &ints_s,
+        &floats_s,
+        &bools_s,
+    );
+    defer params.deinit(std.testing.allocator);
+
+    const empty_slice: []const u8 = &.{};
+    params.bind(&.{ .{ .string = empty_slice }, .{ .bytes = empty_slice } });
+    try std.testing.expect(params.binds[0].buffer != null);
+    try std.testing.expectEqual(@as(c_ulong, 0), params.binds[0].buffer_length);
+    try std.testing.expect(params.binds[1].buffer != null);
+    try std.testing.expectEqual(@as(c_ulong, 0), params.binds[1].buffer_length);
+}
+
+test "MySQL: MySQLSavepoint.commit on inactive savepoint returns TxFailed" {
+    var drv: MySQLDriver = .{
+        .conn = undefined,
+        .allocator = std.testing.allocator,
+    };
+    const name = try std.testing.allocator.dupe(u8, "sp1");
+    const sp = try std.testing.allocator.create(MySQLSavepoint);
+    sp.* = .{ .driver = &drv, .name = name, .active = false };
+    defer sp.deinit();
+    try std.testing.expectError(error.TxFailed, sp.commit());
+}
+
+test "MySQL: stale statement errnos and cache slot eviction avoid leaks and double-close" {
+    try std.testing.expect(isStaleStmtErrno(1615));
+    try std.testing.expect(isStaleStmtErrno(1243));
+    try std.testing.expect(!isStaleStmtErrno(1062));
+    try std.testing.expect(!isStaleStmtErrno(2006));
+
+    var drv = try disconnectedDriver();
+    defer drv.close();
+    drv.cache = cache.PreparedCache(16, *c.MYSQL_STMT){};
+
+    const allocStmt = struct {
+        fn f(d: *MySQLDriver, _: []const u8) !*c.MYSQL_STMT {
+            return c.mysql_stmt_init(d.conn) orelse return error.MySQLStmtFailed;
+        }
+    }.f;
+
+    // 1. Cached exec statement eviction removes only the poisoned slot.
+    const p1 = try drv.cache.?.getOrPrepare("SELECT 1", &drv, allocStmt, {}, closeStmt);
+    const p2 = try drv.cache.?.getOrPrepare("SELECT 2", &drv, allocStmt, {}, closeStmt);
+    try std.testing.expect(p1.cached and p2.cached);
+    try std.testing.expectEqual(@as(usize, 2), drv.cache.?.len);
+
+    evictCachedStmt(&drv.cache.?, p1.stmt);
+    try std.testing.expectEqual(@as(usize, 1), drv.cache.?.len);
+    try std.testing.expectEqual(p2.stmt, drv.cache.?.stmts[0]);
+    try std.testing.expectEqual(@as(usize, 0), drv.cache.?.order[0]);
+
+    // 2. Taken query statement eviction on dead/stale path closes stmt and
+    //    frees the slot so drv.close()'s evictAll does not double-close it.
+    const t = try drv.cache.?.takeOrPrepare("SELECT 2", &drv, allocStmt, {}, closeStmt);
+    try std.testing.expect(t.slot != null);
+    evictTakenStmt(&drv.cache.?, t.slot, t.stmt);
+    try std.testing.expectEqual(@as(usize, 0), drv.cache.?.len);
 }
