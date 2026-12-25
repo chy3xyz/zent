@@ -237,14 +237,27 @@ const WhereScan = struct {
     ends_in_line_comment: bool = false,
 };
 
-fn scanWhereForClause(head: []const u8) WhereScan {
+fn nextWordIs(head: []const u8, pos: usize, expected: []const u8) bool {
+    var j = pos;
+    while (j < head.len and (head[j] == ' ' or head[j] == '\t' or head[j] == '\r' or head[j] == '\n')) : (j += 1) {}
+    const wstart = j;
+    while (j < head.len and isSqlWordChar(head[j])) : (j += 1) {}
+    return std.ascii.eqlIgnoreCase(head[wstart..j], expected);
+}
+
+fn scanWhereForClause(head: []const u8, mysql_hash_comments: bool) WhereScan {
     var out = WhereScan{ .body_end = head.len };
     var depth: usize = 0;
     var i: usize = 0;
     var in_where = false;
+    var prev_non_ws: u8 = 0;
 
     while (i < head.len) {
         const ch = head[i];
+        if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') {
+            i += 1;
+            continue;
+        }
         // Quoted strings / identifiers (`'...'`, `"..."`, `` `...` ``)
         if (ch == '\'' or ch == '"' or ch == '`') {
             const quote = ch;
@@ -260,11 +273,12 @@ fn scanWhereForClause(head: []const u8) WhereScan {
                     }
                 }
             }
+            prev_non_ws = quote;
             continue;
         }
-        // Line comment (`-- ...`)
-        if (ch == '-' and i + 1 < head.len and head[i + 1] == '-') {
-            i += 2;
+        // Line comment (`-- ...`, plus `# ...` on MySQL/MariaDB)
+        if ((ch == '-' and i + 1 < head.len and head[i + 1] == '-') or (mysql_hash_comments and ch == '#')) {
+            i += if (ch == '#') 1 else 2;
             while (i < head.len and head[i] != '\n') : (i += 1) {}
             if (i >= head.len) {
                 out.ends_in_line_comment = true;
@@ -295,16 +309,19 @@ fn scanWhereForClause(head: []const u8) WhereScan {
                 } else {
                     i = head.len;
                 }
+                prev_non_ws = '$';
                 continue;
             }
         }
         if (ch == '(') {
             depth += 1;
+            prev_non_ws = ch;
             i += 1;
             continue;
         }
         if (ch == ')') {
             if (depth > 0) depth -= 1;
+            prev_non_ws = ch;
             i += 1;
             continue;
         }
@@ -312,37 +329,42 @@ fn scanWhereForClause(head: []const u8) WhereScan {
             const start = i;
             while (i < head.len and isSqlWordChar(head[i])) : (i += 1) {}
             const word = head[start..i];
-            if (std.ascii.eqlIgnoreCase(word, "WHERE")) {
-                var ws = i;
-                while (ws < head.len and (head[ws] == ' ' or head[ws] == '\t' or head[ws] == '\r' or head[ws] == '\n')) : (ws += 1) {}
-                out.body_start = ws;
-                out.body_end = head.len;
-                out.has_top_level_or = false;
-                in_where = true;
-            } else if (in_where) {
-                if (std.ascii.eqlIgnoreCase(word, "OR")) {
-                    out.has_top_level_or = true;
-                } else if (std.ascii.eqlIgnoreCase(word, "GROUP") or
-                    std.ascii.eqlIgnoreCase(word, "ORDER") or
-                    std.ascii.eqlIgnoreCase(word, "HAVING") or
-                    std.ascii.eqlIgnoreCase(word, "LIMIT") or
-                    std.ascii.eqlIgnoreCase(word, "OFFSET") or
-                    std.ascii.eqlIgnoreCase(word, "UNION") or
-                    std.ascii.eqlIgnoreCase(word, "INTERSECT") or
-                    std.ascii.eqlIgnoreCase(word, "EXCEPT") or
-                    std.ascii.eqlIgnoreCase(word, "FOR") or
-                    std.ascii.eqlIgnoreCase(word, "FETCH"))
-                {
-                    out.body_end = start;
-                    in_where = false;
+            // Words immediately after `.` are qualified column/table names
+            // (e.g. `o.group`, `o.limit`, `o.where`), never SQL clause keywords.
+            if (prev_non_ws != '.') {
+                if (std.ascii.eqlIgnoreCase(word, "WHERE")) {
+                    var ws = i;
+                    while (ws < head.len and (head[ws] == ' ' or head[ws] == '\t' or head[ws] == '\r' or head[ws] == '\n')) : (ws += 1) {}
+                    out.body_start = ws;
+                    out.body_end = head.len;
+                    out.has_top_level_or = false;
+                    in_where = true;
+                } else if (in_where) {
+                    if (std.ascii.eqlIgnoreCase(word, "OR")) {
+                        out.has_top_level_or = true;
+                    } else if (((std.ascii.eqlIgnoreCase(word, "GROUP") or std.ascii.eqlIgnoreCase(word, "ORDER")) and nextWordIs(head, i, "BY")) or
+                        std.ascii.eqlIgnoreCase(word, "HAVING") or
+                        std.ascii.eqlIgnoreCase(word, "LIMIT") or
+                        std.ascii.eqlIgnoreCase(word, "OFFSET") or
+                        std.ascii.eqlIgnoreCase(word, "UNION") or
+                        std.ascii.eqlIgnoreCase(word, "INTERSECT") or
+                        std.ascii.eqlIgnoreCase(word, "EXCEPT") or
+                        std.ascii.eqlIgnoreCase(word, "FOR") or
+                        std.ascii.eqlIgnoreCase(word, "FETCH"))
+                    {
+                        out.body_end = start;
+                        in_where = false;
+                    }
                 }
             }
+            prev_non_ws = head[i - 1];
             continue;
         }
         if (depth == 0 and in_where and ch == ';') {
             out.body_end = i;
             in_where = false;
         }
+        prev_non_ws = ch;
         i += 1;
     }
     return out;
@@ -350,19 +372,23 @@ fn scanWhereForClause(head: []const u8) WhereScan {
 
 pub fn withClause(fragment: sql.OwnedQuery, allocator: std.mem.Allocator, head: []const u8, has_where: bool) ![]u8 {
     if (fragment.sql.len == 0) return allocator.dupe(u8, head);
-    const scan = scanWhereForClause(head);
+    // MySQL fragments render backtick-quoted identifiers; only treat `#` as a
+    // line comment on MySQL so PostgreSQL `#` / `#>` / `#>>` operators stay intact.
+    const mysql_hash = std.mem.indexOfScalar(u8, fragment.sql, '`') != null;
+    const scan = scanWhereForClause(head, mysql_hash);
     const nl: []const u8 = if (scan.ends_in_line_comment) "\n" else "";
     if (has_where) {
         if (scan.body_start) |body_start| {
-            if (scan.has_top_level_or and body_start < scan.body_end) {
+            if (body_start < scan.body_end and (scan.has_top_level_or or scan.body_end < head.len)) {
                 const prefix = head[0..body_start];
                 const raw_body = std.mem.trimEnd(u8, head[body_start..scan.body_end], " \t\r\n");
                 const suffix = head[scan.body_end..];
-                const body_nl: []const u8 = if (scanWhereForClause(raw_body).ends_in_line_comment) "\n" else "";
-                if (suffix.len == 0) {
-                    return allocator.print("{s}({s}{s}) AND {s}", .{ prefix, raw_body, body_nl, fragment.sql });
+                const body_nl: []const u8 = if (scanWhereForClause(raw_body, mysql_hash).ends_in_line_comment) "\n" else "";
+                const sep: []const u8 = if (suffix.len == 0 or suffix[0] == ';') "" else " ";
+                if (scan.has_top_level_or) {
+                    return allocator.print("{s}({s}{s}) AND {s}{s}{s}", .{ prefix, raw_body, body_nl, fragment.sql, sep, suffix });
                 }
-                return allocator.print("{s}({s}{s}) AND {s} {s}", .{ prefix, raw_body, body_nl, fragment.sql, suffix });
+                return allocator.print("{s}{s}{s} AND {s}{s}{s}", .{ prefix, raw_body, body_nl, fragment.sql, sep, suffix });
             }
         }
     }

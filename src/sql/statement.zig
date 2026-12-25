@@ -166,7 +166,7 @@ fn hasExecutableSql(sql: []const u8) bool {
     var i: usize = 0;
     while (i < sql.len) {
         const c = sql[i];
-        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ';') {
             i += 1;
             continue;
         }
@@ -177,15 +177,19 @@ fn hasExecutableSql(sql: []const u8) bool {
         }
         if (c == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
             i += 2;
-            var closed = false;
-            while (i + 1 < sql.len) : (i += 1) {
-                if (sql[i] == '*' and sql[i + 1] == '/') {
+            var depth: usize = 1;
+            while (i + 1 < sql.len and depth > 0) {
+                if (sql[i] == '/' and sql[i + 1] == '*') {
+                    depth += 1;
                     i += 2;
-                    closed = true;
-                    break;
+                } else if (sql[i] == '*' and sql[i + 1] == '/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
                 }
             }
-            if (!closed) return true;
+            if (depth > 0) return true;
             continue;
         }
         return true;

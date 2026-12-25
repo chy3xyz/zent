@@ -198,6 +198,9 @@ const Lexer = struct {
                         if (self.unescape_buf) |ubuf| {
                             return Token{ .string = ubuf[start..write_idx] };
                         }
+                        // Unescaping requires an owned buffer (`parseOwned`);
+                        // never silently return raw backslash-escaped bytes.
+                        return error.UnexpectedToken;
                     }
                     return Token{ .string = self.input[start..end_pos] };
                 }

@@ -308,7 +308,7 @@ pub fn CrudService(
                     }
                 }
                 var created = try cb.Save();
-                defer zent_deinit(infos, info, &created, self.allocator);
+                defer zent_deinit(infos, info, &created, self.client.allocator);
                 out.items[idx] = @field(created, info.pk_field);
             }
 
