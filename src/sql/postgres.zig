@@ -258,7 +258,7 @@ pub const PostgresDriver = struct {
     /// (cross-tenant read/write) or a dropped `TEMP TABLE` (SQLSTATE `0A000`).
     pub fn resetSession(self: *PostgresDriver) !void {
         try self.ensureAlive();
-        if (self.cache) |cch| {
+        if (self.cache) |*cch| {
             cch.evictAll(self, releaseStmt);
         }
         // Execute all four cleanup statements in one simple-query round trip.

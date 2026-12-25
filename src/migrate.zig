@@ -1480,7 +1480,23 @@ pub fn planMigrateStatements(
                 if (dialect.kind() == .sqlite) "" else (info.view_sql orelse ""),
             );
             if (!versionContains(applied, version)) {
-                try appendPlanned(allocator, &plan, try createViewSQLAlloc(allocator, info, dialect), version);
+                const rendered = try createViewSQLAlloc(allocator, info, dialect);
+                var rendered_in_plan = false;
+                defer if (!rendered_in_plan) allocator.free(rendered);
+
+                if (dialect.kind() == .sqlite) {
+                    var views = try getExistingViews(allocator, driver, info.table_name);
+                    defer freeExistingViews(allocator, &views);
+                    if (views.items.len > 0 and !viewDefinitionMatches(views.items[0].definition, rendered)) {
+                        var drop_buf = try std.array_list.Managed(u8).initCapacity(allocator, 64);
+                        defer drop_buf.deinit();
+                        try drop_buf.appendSlice("DROP VIEW IF EXISTS ");
+                        try quoteIdentToBuffer(dialect, &drop_buf, info.table_name);
+                        try appendPlanned(allocator, &plan, try drop_buf.toOwnedSlice(), null);
+                    }
+                }
+                rendered_in_plan = true;
+                try appendPlanned(allocator, &plan, rendered, version);
             } else {
                 // Version is recorded but the view may have been dropped
                 // out-of-band. If the view no longer exists, re-create it.
@@ -2378,9 +2394,13 @@ fn dataChecksum(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     return try allocator.print("{x:0>8}", .{crc});
 }
 
-fn skipSqlQuoted(sql: []const u8, start: usize, quote: u8) usize {
+fn skipSqlQuoted(sql: []const u8, start: usize, quote: u8, allow_backslash: bool) usize {
     var i = start + 1;
     while (i < sql.len) {
+        if (allow_backslash and sql[i] == '\\' and i + 1 < sql.len) {
+            i += 2;
+            continue;
+        }
         if (sql[i] == quote) {
             if (i + 1 < sql.len and sql[i + 1] == quote) {
                 i += 2;
@@ -2391,6 +2411,15 @@ fn skipSqlQuoted(sql: []const u8, start: usize, quote: u8) usize {
         i += 1;
     }
     return sql.len;
+}
+
+fn isPgEscapeStringPrefix(sql: []const u8, quote_pos: usize) bool {
+    if (quote_pos == 0) return false;
+    const prev = sql[quote_pos - 1];
+    if (prev != 'E' and prev != 'e') return false;
+    if (quote_pos == 1) return true;
+    const before = sql[quote_pos - 2];
+    return !(std.ascii.isAlphanumeric(before) or before == '_');
 }
 
 fn skipSqlBlockComment(sql: []const u8, start: usize) usize {
@@ -2454,7 +2483,8 @@ fn splitSqlStatements(allocator: std.mem.Allocator, sql: []const u8) ![]const []
         }
         if (c == '\'' or c == '"' or c == '`') {
             if (start == null) start = i;
-            i = skipSqlQuoted(sql, i, c);
+            const allow_bs = c == '\'' and isPgEscapeStringPrefix(sql, i);
+            i = skipSqlQuoted(sql, i, c, allow_bs);
             continue;
         }
         if (c == '$') {

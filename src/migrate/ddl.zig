@@ -473,7 +473,16 @@ pub fn createTableSQLAllocWithServer(
         // single-column auto-increment ids to SERIAL/BIGSERIAL (which own a
         // sequence); composite PK columns stay their declared integer type.
         if (col.auto_increment and !is_composite_pk and dialect.kind() == .postgres) {
-            sql_type = if (std.ascii.eqlIgnoreCase(sql_type, "BIGINT")) "BIGSERIAL" else "SERIAL";
+            if (std.ascii.eqlIgnoreCase(sql_type, "BIGINT") or std.ascii.eqlIgnoreCase(sql_type, "INT8")) {
+                sql_type = "BIGSERIAL";
+            } else if (std.ascii.eqlIgnoreCase(sql_type, "SMALLINT") or std.ascii.eqlIgnoreCase(sql_type, "INT2")) {
+                sql_type = "SMALLSERIAL";
+            } else if (std.ascii.eqlIgnoreCase(sql_type, "INTEGER") or
+                std.ascii.eqlIgnoreCase(sql_type, "INT") or
+                std.ascii.eqlIgnoreCase(sql_type, "INT4"))
+            {
+                sql_type = "SERIAL";
+            }
         }
         if (i > 0) try buf.appendSlice(",\n");
         try buf.appendSlice("  ");
@@ -481,11 +490,12 @@ pub fn createTableSQLAllocWithServer(
         try buf.appendSlice(" ");
         try buf.appendSlice(sql_type);
 
+        var sqlite_rowid_pk = false;
         if (inline_pk and isSQLiteDialect(dialect)) {
-            // SQLite AUTOINCREMENT only valid on INTEGER PRIMARY KEY.
-            if (std.ascii.eqlIgnoreCase(sql_type, "INTEGER") or
-                std.ascii.eqlIgnoreCase(sql_type, "INT"))
-            {
+            // SQLite AUTOINCREMENT is ONLY valid on `INTEGER PRIMARY KEY`
+            // (not `INT`, which SQLite rejects as a syntax error).
+            if (std.ascii.eqlIgnoreCase(sql_type, "INTEGER")) {
+                sqlite_rowid_pk = true;
                 try buf.appendSlice(" PRIMARY KEY AUTOINCREMENT");
             } else {
                 try buf.appendSlice(" PRIMARY KEY");
@@ -500,7 +510,9 @@ pub fn createTableSQLAllocWithServer(
             }
         }
 
-        if (col.not_null and !inline_pk) {
+        // In SQLite, non-INTEGER PRIMARY KEY columns allow NULL unless
+        // `NOT NULL` is written explicitly.
+        if (col.not_null and (!inline_pk or (isSQLiteDialect(dialect) and !sqlite_rowid_pk))) {
             try buf.appendSlice(" NOT NULL");
         }
 
