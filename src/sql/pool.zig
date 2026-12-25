@@ -541,7 +541,7 @@ pub fn ConnPool(comptime D: type) type {
         /// `available` and only its borrower can reach it, while `reapIdle` /
         /// `pingIdle` only look at entries still in `available` and `release`
         /// only accepts a pointer its own borrower holds.
-        fn tryBorrowNoLock(self: *Self, want_open: *bool) ?*PooledEntry {
+        fn tryBorrowNoLock(self: *Self, want_open: *bool, last_error: *?anyerror) ?*PooledEntry {
             const io = self.io;
             var doomed: std.ArrayListUnmanaged(*PooledEntry) = .empty;
             // Safety net: any entry left on `doomed` when we return still holding
@@ -609,6 +609,7 @@ pub fn ConnPool(comptime D: type) type {
                     // would claim the pool is too small, which it is not — the
                     // pool just made room by closing this entry.
                     self.last_attempt_error = err;
+                    last_error.* = err;
                     self.mutex.unlock(io);
                     self.destroyConnections(&doomed);
                     self.mutex.lockUncancelable(io);
@@ -631,13 +632,14 @@ pub fn ConnPool(comptime D: type) type {
         ///
         /// Returns null when the connection could not be opened or failed its
         /// check, recording `last_attempt_error` under the mutex first.
-        fn openAndTake(self: *Self, ping: bool) ?*PooledEntry {
+        fn openAndTake(self: *Self, ping: bool, last_error: *?anyerror) ?*PooledEntry {
             const io = self.io;
 
             var conn = self.openConnection() catch |err| {
                 self.mutex.lockUncancelable(io);
                 self.pending_connects -= 1;
                 self.last_attempt_error = err;
+                last_error.* = err;
                 // The reservation held a slot; releasing it is room a parked
                 // borrower can use.
                 self.cond.signal(io);
@@ -649,6 +651,7 @@ pub fn ConnPool(comptime D: type) type {
             self.pending_connects -= 1;
             const entry = self.allocator.create(PooledEntry) catch {
                 self.last_attempt_error = error.OutOfMemory;
+                last_error.* = error.OutOfMemory;
                 self.cond.signal(io);
                 self.mutex.unlock(io);
                 conn.close();
@@ -662,6 +665,7 @@ pub fn ConnPool(comptime D: type) type {
             };
             self.all.append(self.allocator, entry) catch {
                 self.last_attempt_error = error.OutOfMemory;
+                last_error.* = error.OutOfMemory;
                 self.cond.signal(io);
                 self.mutex.unlock(io);
                 entry.conn.close();
@@ -675,6 +679,7 @@ pub fn ConnPool(comptime D: type) type {
                     self.mutex.lockUncancelable(io);
                     const doomed = self.unlinkConnection(entry);
                     self.last_attempt_error = err;
+                    last_error.* = err;
                     self.cond.signal(io);
                     self.mutex.unlock(io);
                     self.destroyConnection(doomed);
@@ -801,7 +806,8 @@ pub fn ConnPool(comptime D: type) type {
         /// never blocks another borrower forever — after a bounded number of
         /// deferrals the connection goes to whichever waiter is awake.
         pub fn borrow(self: *Self) !*D {
-            return self.borrowWithBudget(self.options.max_wait_ms);
+            const budget: ?u32 = if (self.options.max_wait_ms > 0) self.options.max_wait_ms else null;
+            return self.borrowWithBudget(budget);
         }
 
         /// `borrow` with a request-level budget of `request_ms`: the wait is
@@ -815,6 +821,9 @@ pub fn ConnPool(comptime D: type) type {
         /// small" and is the answer to a different question
         /// (`ZENT_IMPROVEMENTS.md` item 3).
         pub fn borrowWithTimeout(self: *Self, request_ms: u32) !*D {
+            if (self.options.max_wait_ms == 0 and request_ms > 0) {
+                return self.borrowWithBudget(null);
+            }
             return self.borrowWithBudget(@min(request_ms, self.options.max_wait_ms));
         }
 
@@ -829,18 +838,24 @@ pub fn ConnPool(comptime D: type) type {
         /// connection instead of borrowing first (potentially for
         /// `max_wait_ms`) and only then noticing the deadline.
         pub fn borrowCtx(self: *Self, ctx: ?*const driver.ExecutionContext) !*D {
-            const budget = if (ctx) |cx|
-                (cx.remainingMs() orelse self.options.max_wait_ms)
-            else
-                self.options.max_wait_ms;
-            return self.borrowWithBudget(@min(budget, self.options.max_wait_ms));
+            if (ctx) |cx| {
+                if (cx.remainingMs()) |rem| {
+                    return self.borrowWithBudget(@min(rem, self.options.max_wait_ms));
+                }
+            }
+            const budget: ?u32 = if (self.options.max_wait_ms > 0) self.options.max_wait_ms else null;
+            return self.borrowWithBudget(budget);
         }
 
-        /// Shared body of every borrow entry point. `budget_ms` is the total
-        /// wall-clock budget for this call; 0 selects the legacy non-blocking
-        /// path, which needs no clock reads.
-        fn borrowWithBudget(self: *Self, budget_ms: u32) !*D {
+        /// Shared body of every borrow entry point. `budget_opt` is the total
+        /// wall-clock budget for this call: `null` selects the legacy
+        /// non-blocking retry/backoff path; `0` means the caller's budget is
+        /// already exhausted (single non-blocking attempt, no backoff sleep,
+        /// reports `PoolWaitTimeout` if saturated).
+        fn borrowWithBudget(self: *Self, budget_opt: ?u32) !*D {
             const io = self.io;
+            const has_budget = budget_opt != null;
+            const budget_ms: u32 = budget_opt orelse 0;
             const waiting_enabled = budget_ms > 0;
 
             const wait_start: ?std.Io.Clock.Timestamp = if (waiting_enabled)
@@ -864,6 +879,7 @@ pub fn ConnPool(comptime D: type) type {
             // budget and the budget is the answer, which is a different one from
             // "the pool is too small".
             var timed_out = false;
+            var last_error: ?anyerror = null;
 
             while (true) {
                 // The locked section only records the outcome; the metrics
@@ -893,7 +909,10 @@ pub fn ConnPool(comptime D: type) type {
                     {
                         deferrals += 1;
                         deferred = true;
-                    } else if (self.tryBorrowNoLock(&want_open)) |entry| {
+                        // Wake the head waiter that may still be parked on
+                        // `self.cond` when `release()` only signaled us.
+                        self.cond.broadcast(io);
+                    } else if (self.tryBorrowNoLock(&want_open, &last_error)) |entry| {
                         self.dropTicketNoLock(&ticket);
                         borrowed = entry;
                     } else if (want_open) {
@@ -951,7 +970,7 @@ pub fn ConnPool(comptime D: type) type {
                     // Any failure here is a failed attempt like any other: the
                     // retry/backoff tail below applies, and its budget check is
                     // what stops a caller from retrying past its deadline.
-                    borrowed = self.openAndTake(self.options.health_check_on_borrow);
+                    borrowed = self.openAndTake(self.options.health_check_on_borrow, &last_error);
                     if (borrowed == null) retry_instead_of_park = true;
                 }
 
@@ -977,11 +996,14 @@ pub fn ConnPool(comptime D: type) type {
                 if (!retry_instead_of_park) {
                     if (!wait_done) continue;
                     // With a budget in effect, that budget is the whole budget:
-                    // once the wait ends, the legacy retry/backoff attempts would
-                    // silently overshoot the documented ceiling by
-                    // `max_retries × retry_backoff_ms`. The non-blocking path
-                    // keeps them, and so does a retry that never parked.
-                    if (waiting_enabled) break;
+                    // once the wait ends (including a 0ms / already-expired
+                    // budget), the legacy retry/backoff attempts would silently
+                    // overshoot the documented ceiling by
+                    // `max_retries × retry_backoff_ms`.
+                    if (has_budget) {
+                        if (!waiting_enabled) timed_out = true;
+                        break;
+                    }
                 }
 
                 if (attempt >= self.options.max_retries) break;
@@ -991,12 +1013,12 @@ pub fn ConnPool(comptime D: type) type {
                 // reason says the budget did), and one that only partly fits is
                 // shortened to what is left.
                 const remaining_ms = budgetRemainingMs(io, wait_start, budget_ms);
-                if (waiting_enabled and remaining_ms <= 0) {
+                if (has_budget and remaining_ms <= 0) {
                     timed_out = true;
                     break;
                 }
                 attempt += 1;
-                const sleep_ms: i64 = if (waiting_enabled) @min(backoff_ms, remaining_ms) else backoff_ms;
+                const sleep_ms: i64 = if (has_budget) @min(backoff_ms, remaining_ms) else backoff_ms;
                 io.sleep(std.Io.Duration.fromMilliseconds(sleep_ms), .awake) catch {};
             }
 
@@ -1018,7 +1040,7 @@ pub fn ConnPool(comptime D: type) type {
             const reason: anyerror = if (timed_out)
                 error.PoolWaitTimeout
             else
-                self.last_attempt_error orelse error.PoolExhausted;
+                last_error orelse error.PoolExhausted;
             self.mutex.unlock(io);
             if (self.options.metrics.onError) |cb| cb(self.options.metrics.context, reason);
             // Silent exhaustion was the other half of that report: the pool had
@@ -1755,17 +1777,14 @@ pub fn ConnPool(comptime D: type) type {
             return conn.asDriver().ping();
         }
 
-        // A failed borrow answers false BY DESIGN: the generated beginTxCtx
-        // preflight branches on this, and false routes to beginTx/beginTxCtx,
-        // whose own borrow surfaces the recorded error loudly (client.zig's
-        // beginTxCtx deadline test asserts that PoolWaitTimeout). Answering
-        // true would misroute into beginSavepoint, and the boolean vtable
-        // cannot carry the error.
-        fn driverInTransaction(ptr: *anyopaque) bool {
-            const pool: *Self = @ptrCast(@alignCast(ptr));
-            const conn = pool.borrow() catch return false;
-            defer pool.release(conn);
-            return conn.asDriver().inTransaction();
+        // ConnPool.asDriver() is not bound to a single connection and never
+        // holds an ambient transaction: idle connections are cleaned by
+        // release() before returning to the pool, and active transactions run
+        // on the single-connection Driver inside `driver.Tx`. Borrowing here
+        // would ignore the caller's ExecutionContext deadline in beginTxCtx
+        // and block up to max_wait_ms on a saturated pool.
+        fn driverInTransaction(_: *anyopaque) bool {
+            return false;
         }
 
         const driver_vtable = driver.Driver.VTable{
@@ -5377,4 +5396,40 @@ test "ConnPool.pingIdleConnections inspects every idle connection (FIFO), not ju
     for (&pings) |*pc| {
         try std.testing.expectEqual(@as(usize, 1), pc.load(.monotonic));
     }
+}
+
+test "Pass 27 pool: borrowWithTimeout(0) returns PoolWaitTimeout immediately and driverInTransaction does not block" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_wait_ms = 2000,
+        .max_retries = 3,
+        .retry_backoff_ms = 100,
+        .health_check_on_borrow = false,
+    });
+    defer pool.deinit();
+
+    const held = try pool.borrow();
+    defer pool.release(held);
+
+    // Saturated pool: driverInTransaction must return false immediately without
+    // borrowing or incrementing exhausted_total.
+    const drv = pool.asDriver();
+    try std.testing.expect(!drv.inTransaction());
+    try std.testing.expectEqual(@as(u64, 0), pool.stats().exhausted_total);
+
+    // borrowWithTimeout(0) must return PoolWaitTimeout immediately without
+    // sleeping through max_retries * retry_backoff_ms (600ms).
+    const t0 = std.Io.Clock.Timestamp.now(pool.io, .awake);
+    try std.testing.expectError(error.PoolWaitTimeout, pool.borrowWithTimeout(0));
+    const elapsed_ms = t0.untilNow(pool.io).raw.toMilliseconds();
+    try std.testing.expect(elapsed_ms < 200);
 }

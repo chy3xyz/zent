@@ -251,13 +251,16 @@ pub const PostgresDriver = struct {
 
     /// Drop session leftovers so a pooled connection can be reused safely.
     ///
-    /// `DISCARD ALL` is deliberately **not** used: it also drops prepared
-    /// statements, which would throw away the pool's statement cache on every
-    /// release. This sequence unlocks advisory locks, drops temp objects,
-    /// restores session GUCs, and puts `client_encoding` back to UTF-8.
-    /// Named prepared statements created by the cache survive `RESET ALL`.
+    /// Named prepared statements bind relation OIDs against the `search_path`
+    /// and temp tables in effect when `PQprepare` ran, and `RESET ALL` does not
+    /// re-resolve them. Evicting `self.cache` here prevents a subsequent
+    /// borrower from hitting a plan bound to a previous borrower's `search_path`
+    /// (cross-tenant read/write) or a dropped `TEMP TABLE` (SQLSTATE `0A000`).
     pub fn resetSession(self: *PostgresDriver) !void {
         try self.ensureAlive();
+        if (self.cache) |cch| {
+            cch.evictAll(self, releaseStmt);
+        }
         // Execute all four cleanup statements in one simple-query round trip.
         // Drop temp objects and reset GUCs (search_path, role, statement_timeout)
         // BEFORE unlocking advisory locks, and schema-qualify `pg_catalog.` so a
@@ -1116,11 +1119,24 @@ pub const PostgresDriver = struct {
         .exec = struct {
             fn f(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, q: []const u8, a: []const Value) driver.Error!driver.Result {
                 const self_ptr: *PostgresDriver = @ptrCast(@alignCast(ptr));
-                // applyStatementTimeout only sends SET when the desired value
-                // differs from the connection's current one, so there is no
-                // trailing reset to defer (and no defer-before-query hazard).
-                try self_ptr.applyStatementTimeout(ctx);
-                return self_ptr.exec(q, a) catch |err| return toDriverError(err);
+                // Do not send `SET statement_timeout` when the transaction is
+                // aborted (`PQTRANS_INERROR`): PostgreSQL rejects SET with
+                // 25P02, which would block `ROLLBACK` / `ROLLBACK TO SAVEPOINT`.
+                const tx_status = c.PQtransactionStatus(self_ptr.conn);
+                const is_rollback_or_commit = blk: {
+                    const kw = cache_mod.firstKeyword(q);
+                    break :blk std.ascii.eqlIgnoreCase(kw, "ROLLBACK") or std.ascii.eqlIgnoreCase(kw, "COMMIT");
+                };
+                if (tx_status != c.PQTRANS_INERROR and !is_rollback_or_commit) {
+                    try self_ptr.applyStatementTimeout(ctx);
+                }
+                const res = self_ptr.exec(q, a) catch |err| return toDriverError(err);
+                if (tx_status == c.PQTRANS_INERROR or is_rollback_or_commit) {
+                    // ROLLBACK (or COMMIT on an aborted tx) reverts transactional
+                    // SET statement_timeout; force the next query to re-sync.
+                    self_ptr.current_statement_timeout = .unknown;
+                }
+                return res;
             }
         }.f,
         .query = struct {
@@ -1280,7 +1296,12 @@ const PostgresTx = struct {
     fn commit(ptr: *anyopaque) driver.Error!void {
         const self: *PostgresTx = @ptrCast(@alignCast(ptr));
         if (self.state != .active) return;
+        const was_aborted = c.PQtransactionStatus(self.driver.conn) == c.PQTRANS_INERROR;
         _ = self.driver.exec("COMMIT", &.{}) catch |err| return toDriverError(err);
+        if (was_aborted) {
+            // COMMIT on an aborted tx rolls back transactional SETs.
+            self.driver.current_statement_timeout = .unknown;
+        }
         self.state = .committed;
     }
 

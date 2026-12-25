@@ -259,7 +259,7 @@ pub const SQLiteDriver = struct {
             items.deinit(self.allocator);
         }
 
-        const q = "SELECT type, name FROM sqlite_temp_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'";
+        const q = "SELECT type, name FROM sqlite_temp_master WHERE type IN ('trigger', 'view', 'table') AND name NOT LIKE 'sqlite_%'";
         var stmt: ?*c.sqlite3_stmt = null;
         if (c.sqlite3_prepare_v2(self.db, q.ptr, @intCast(q.len), @ptrCast(&stmt), null) != c.SQLITE_OK or stmt == null) {
             logSqliteError(self.db, "prepare drop temp objects");
@@ -290,9 +290,33 @@ pub const SQLiteDriver = struct {
             }
         }
 
-        for (items.items) |p| {
-            const verb: []const u8 = if (std.mem.eql(u8, p.kind, "view")) "DROP VIEW IF EXISTS " else "DROP TABLE IF EXISTS ";
-            try self.execBareQuotedLocked(verb, p.name);
+        if (items.items.len == 0) return;
+
+        // Temporarily disable FK checks while dropping temp tables in
+        // arbitrary order; resetSession re-enforces foreign_keys right after.
+        {
+            var errmsg: [*c]u8 = null;
+            const fk_rc = c.sqlite3_exec(self.db, "PRAGMA foreign_keys = OFF", null, null, &errmsg);
+            if (errmsg) |msg| c.sqlite3_free(msg);
+            if (fk_rc != c.SQLITE_OK) {
+                logSqliteError(self.db, "disable foreign_keys for temp cleanup");
+                return error.SqliteExecFailed;
+            }
+        }
+
+        // Drop triggers, then views, then tables — all explicitly qualified
+        // with `temp.` so we never touch main-schema objects.
+        const order = [_]struct { kind: []const u8, verb: []const u8 }{
+            .{ .kind = "trigger", .verb = "DROP TRIGGER IF EXISTS temp." },
+            .{ .kind = "view", .verb = "DROP VIEW IF EXISTS temp." },
+            .{ .kind = "table", .verb = "DROP TABLE IF EXISTS temp." },
+        };
+        for (order) |pass| {
+            for (items.items) |p| {
+                if (std.mem.eql(u8, p.kind, pass.kind)) {
+                    try self.execBareQuotedLocked(pass.verb, p.name);
+                }
+            }
         }
     }
 
@@ -2282,4 +2306,25 @@ test "SQLite: PRIMARY KEY violation maps to UniqueViolation and lazy query timeo
 
     try std.testing.expect(rows.next() == null);
     try std.testing.expectEqual(@as(?driver.Error, error.QueryTimeout), rows.nextError());
+}
+
+test "Pass 27 sqlite: resetSession drops temp triggers and FK-linked temp tables" {
+    const allocator = std.testing.allocator;
+    var drv = try SQLiteDriver.open(allocator, ":memory:");
+    defer drv.close();
+
+    _ = try drv.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)", &.{});
+    _ = try drv.exec("CREATE TEMP TABLE t_parent (id INTEGER PRIMARY KEY)", &.{});
+    _ = try drv.exec("CREATE TEMP TABLE t_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES t_parent(id))", &.{});
+    _ = try drv.exec("INSERT INTO t_parent VALUES (1)", &.{});
+    _ = try drv.exec("INSERT INTO t_child VALUES (1, 1)", &.{});
+    _ = try drv.exec(
+        "CREATE TEMP TRIGGER tr_items AFTER INSERT ON items BEGIN INSERT INTO t_parent VALUES (NEW.id + 100); END",
+        &.{},
+    );
+
+    try drv.resetSession();
+
+    // If the temp trigger had survived, this insert would fail with "no such table: t_parent".
+    _ = try drv.exec("INSERT INTO items (id, val) VALUES (1, 'ok')", &.{});
 }

@@ -912,9 +912,14 @@ pub const MySQLDriver = struct {
         }
     }
 
-    /// Returns true if the connection currently has an active transaction.
+    /// Returns true if the connection currently has an active transaction,
+    /// checking both the client-side `in_tx` flag and the server protocol
+    /// `SERVER_STATUS_IN_TRANS` bit (so raw `BEGIN` / `START TRANSACTION`
+    /// is also caught on pool release).
     pub fn inTransaction(self: *MySQLDriver) bool {
-        return self.in_tx;
+        if (self.in_tx) return true;
+        if (self.dead) return false;
+        return (self.conn.server_status & c.SERVER_STATUS_IN_TRANS) != 0;
     }
 
     pub fn beginTx(self: *MySQLDriver) !driver.Tx {
