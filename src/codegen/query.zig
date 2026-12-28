@@ -17,6 +17,19 @@ const sql_scan = @import("../sql/scan.zig");
 /// it so it never leaks into an entity's `select_values` bag.
 const paged_total_alias = "__zent_total";
 
+/// Offset for a 1-based page, clamped to the SQL integer range.
+///
+/// A page number is caller data, so `(page - 1) * page_size` can overflow
+/// `usize` (and a debug build would panic on the multiply, while an
+/// out-of-range OFFSET is rejected by some dialects). Mirrors
+/// `services/crud_helpers.paginated`'s clamping: `page == 0` is treated as the
+/// first page and an overflowing product saturates at `i64` max.
+pub fn pageOffset(page: usize, page_size: usize) usize {
+    const max_sql_int: usize = @intCast(std.math.maxInt(i64));
+    const zero_based = if (page == 0) 0 else page - 1;
+    return @min(std.math.mul(usize, zero_based, page_size) catch max_sql_int, max_sql_int);
+}
+
 /// Callback for `QueryBuilder.Modify` — same shape as interceptor sinks
 /// (`?*anyopaque` + fn pointer). Mutate the assembled `*sql.Selector` in
 /// place; do not shrink its predicate lists (see design §3).
@@ -1394,7 +1407,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
 
         pub fn Page(self: *Self, page_num: usize, per_page: usize) *Self {
             self.limit_val = per_page;
-            self.offset_val = (page_num -| 1) * per_page;
+            self.offset_val = pageOffset(page_num, per_page);
             return self;
         }
 
@@ -2601,7 +2614,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             if (self.modify_fn != null) return error.PagedIncompatibleWithModify;
 
             if (self.pagedWindowEligible()) {
-                const offset = (page -| 1) * page_size;
+                const offset = pageOffset(page, page_size);
                 const prev_limit = self.limit_val;
                 const prev_offset = self.offset_val;
                 const prev_window = self.want_total_window;
@@ -2640,7 +2653,7 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                 self.offset_val = prev_offset;
             }
             self.limit_val = page_size;
-            self.offset_val = (page -| 1) * page_size;
+            self.offset_val = pageOffset(page, page_size);
             const items = try self.All();
             return .{ .items = items, .total = total };
         }
@@ -5601,6 +5614,26 @@ test "paged folds the total into one windowed statement (and falls back to Count
     defer share_q.deinit();
     _ = share_q.ForShare();
     try std.testing.expect(!share_q.pagedWindowEligible());
+
+    // A page number is caller data: an overflowing offset clamps at the SQL
+    // integer range instead of panicking on `(page - 1) * page_size`.
+    var big_q = root.user.Query();
+    defer big_q.deinit();
+    _ = big_q.Page(std.math.maxInt(usize), 4);
+    try std.testing.expectEqual(@as(?usize, @intCast(std.math.maxInt(i64))), big_q.offset_val);
+    _ = big_q.Page(0, 4);
+    try std.testing.expectEqual(@as(?usize, 0), big_q.offset_val);
+    try std.testing.expectEqual(@as(usize, 0), pageOffset(0, 4));
+    try std.testing.expectEqual(@as(usize, @intCast(std.math.maxInt(i64))), pageOffset(std.math.maxInt(usize), 4));
+
+    // End to end: the clamped offset yields an empty windowed page and the
+    // fallback Count still reports the real total.
+    var q3 = root.user.Query();
+    defer q3.deinit();
+    var far = try q3.paged(std.math.maxInt(usize), 4);
+    defer far.deinit();
+    try std.testing.expectEqual(@as(i64, 3), far.total);
+    try std.testing.expectEqual(@as(usize, 0), far.items.items.len);
 }
 
 test "an OwnedRows and a PagedResult release in either order" {

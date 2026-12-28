@@ -409,6 +409,22 @@ pub fn writePrometheusAll(w: *std.Io.Writer, entries: []const ScrapeEntry) !void
         try w.print("}} {d}\n", .{entry.stats.cache_misses + entry.stats.cache_taken_misses});
     }
 
+    try w.writeAll("# HELP zent_pool_prepare_oversized_total Cache misses whose SQL exceeds max_sql_len and cannot be cached\n");
+    try w.writeAll("# TYPE zent_pool_prepare_oversized_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_prepare_oversized_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{entry.stats.cache_oversized_bypass});
+    }
+
+    try w.writeAll("# HELP zent_pool_statement_uncached_total Misses left uncached because every cache slot was checked out\n");
+    try w.writeAll("# TYPE zent_pool_statement_uncached_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_statement_uncached_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{entry.stats.cache_uncached_inserts});
+    }
+
     try w.writeAll("# HELP zent_pool_statement_evict_total Prepared statements evicted, by reason\n");
     try w.writeAll("# TYPE zent_pool_statement_evict_total counter\n");
     for (entries) |entry| {
@@ -583,6 +599,8 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
         cache_prepares: usize = 4,
         cache_evictions: usize = 2,
         cache_invalidations: usize = 5,
+        cache_oversized_bypass: usize = 2,
+        cache_uncached_inserts: usize = 6,
     };
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -604,6 +622,8 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_total{pool=\"write\"} 4") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_hit_total{pool=\"write\"} 10") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_miss_total{pool=\"write\"} 4") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_oversized_total{pool=\"write\"} 2") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_statement_uncached_total{pool=\"write\"} 6") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_statement_evict_total{pool=\"write\",reason=\"capacity\"} 2") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_statement_evict_total{pool=\"write\",reason=\"invalidation\"} 5") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_slow_query_total{pool=\"write\"} 1") != null);
@@ -699,6 +719,8 @@ test "writePrometheusAll emits each metric family header once and groups multi-p
         "zent_pool_prepare_total",
         "zent_pool_prepare_hit_total",
         "zent_pool_prepare_miss_total",
+        "zent_pool_prepare_oversized_total",
+        "zent_pool_statement_uncached_total",
         "zent_pool_statement_evict_total",
         "zent_slow_query_total",
         "zent_slow_query_ms",

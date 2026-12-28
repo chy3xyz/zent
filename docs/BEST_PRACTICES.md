@@ -1251,6 +1251,7 @@ histograms, borrow-hold histograms, error counters and slow-query durations via
 `exhausted_total` / `borrow_wait_ms_*` / `borrow_hold_ms_*`, plus `zent_pool_ping_total`,
 `zent_pool_last_health_check_age_ms` (when a check has run),
 `zent_pool_prepare_total` / `prepare_hit_total` / `prepare_miss_total` /
+`prepare_oversized_total` / `statement_uncached_total` /
 `statement_evict_total{reason="capacity"|"invalidation"}` from the pooled
 prepared-statement cache, and `zent_slow_query_total` / `zent_slow_query_ms_*`
 from `onSlowQuery` (set `slow_query_threshold_ms` to enable). `zent_pool_borrow_hold_ms_*`

@@ -1592,3 +1592,154 @@ test "client.queryTargets unwinds cleanly when any single allocation fails" {
     };
     try std.testing.checkAllAllocationFailures(allocator, Read.run, .{&stub});
 }
+
+// ------------------------------------------------------------------
+// (f) `QueryBuilder.paged()` — the windowed page and the Count + All fallback
+// ------------------------------------------------------------------
+//
+// `paged()` assembles an owned result (the page rows plus the total) through
+// three different shapes: the eligible single-statement `COUNT(*) OVER()` read,
+// the `Count()` + `All()` fallback for ineligible shapes (here `ForUpdate`),
+// and the empty-later-page fallback where the windowed query returns no rows
+// and `Count()` resolves the total. Each scans owned entities and has to
+// release every one of them (and the builder's buffers) when any allocation in
+// the chain fails — the sweep is the guard that the new windowed path has the
+// same teardown as the older two.
+
+const CaafPagedUser = Schema("CaafPagedUser", .{
+    .table_name = "caaf_paged_user",
+    .fields = &.{ field.String("name"), field.Int("age") },
+});
+
+const caaf_paged_infos: []const TypeInfo = graph_mod.buildGraph(&.{CaafPagedUser}).types;
+const caaf_paged_user_info = graph_mod.fromSchema(CaafPagedUser);
+
+/// The page's rows as the windowed SELECT projects them: the entity's columns
+/// in field order (`id`, `name`, `age`) followed by the folded total.
+const caaf_paged_window_rows = [_]StubRow{
+    .{ .names = &.{ "id", "name", "age", "__zent_total" }, .text = &.{ null, "one", null, null }, .int = &.{ 1, null, 30, 3 } },
+    .{ .names = &.{ "id", "name", "age", "__zent_total" }, .text = &.{ null, "two", null, null }, .int = &.{ 2, null, 31, 3 } },
+};
+
+/// The same rows without the trailing window column — the `All()` half of the
+/// `Count()` + `All()` fallback (and of the empty-later-page path, where the
+/// windowed query returns nothing and the fallback still scans a page).
+const caaf_paged_all_rows = [_]StubRow{
+    .{ .names = &.{ "id", "name", "age" }, .text = &.{ null, "one", null }, .int = &.{ 1, null, 30 } },
+    .{ .names = &.{ "id", "name", "age" }, .text = &.{ null, "two", null }, .int = &.{ 2, null, 31 } },
+};
+
+const caaf_paged_count_rows = [_]StubRow{
+    .{ .int = &.{3} },
+};
+
+/// A driver for `paged()`: the windowed SELECT gets `window_rows`, the
+/// `Count()` query gets `count_rows`, and the plain page SELECT gets
+/// `all_rows`. Any statement that is none of those counts in `unmatched`, so a
+/// changed projection cannot pass by getting zero rows.
+const PagedStub = struct {
+    window_rows: []const StubRow = &caaf_paged_window_rows,
+    all_rows: []const StubRow = &caaf_paged_all_rows,
+    count_rows: []const StubRow = &caaf_paged_count_rows,
+    unmatched: usize = 0,
+    cursor: Cursor = .{ .rows = &.{} },
+
+    fn asDriver(self: *PagedStub) driver.Driver {
+        return .{ .ptr = self, .vtable = &paged_stub_vtable };
+    }
+
+    fn answering(self: *PagedStub, rows: []const StubRow) driver.Rows {
+        self.cursor = .{ .rows = rows };
+        return .{ .ptr = &self.cursor, .vtable = &cursor_vtable };
+    }
+};
+
+fn pagedStubQuery(ptr: *anyopaque, _: ?*const driver.ExecutionContext, query_sql: []const u8, _: []const sql.Value) driver.Error!driver.Rows {
+    const self: *PagedStub = @ptrCast(@alignCast(ptr));
+    if (std.mem.indexOf(u8, query_sql, "OVER()") != null) return self.answering(self.window_rows);
+    if (std.mem.indexOf(u8, query_sql, "COUNT(*)") != null) return self.answering(self.count_rows);
+    if (std.mem.indexOf(u8, query_sql, "\"caaf_paged_user\"") != null) return self.answering(self.all_rows);
+    self.unmatched += 1;
+    return self.answering(&.{});
+}
+
+const paged_stub_vtable = stubVTable(pagedStubQuery, neighborStubDialect);
+
+test "QueryBuilder.paged windowed page unwinds cleanly when any single allocation fails" {
+    const PagedClient = codegen.EntityClient(caaf_paged_infos, caaf_paged_user_info);
+    var stub = PagedStub{};
+
+    const Read = struct {
+        fn run(child: std.mem.Allocator, s: *PagedStub) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const swept = no_remap.asAllocator();
+
+            var client = PagedClient.init(swept, s.asDriver());
+            var q = client.Query();
+            defer q.deinit();
+            var page = try q.paged(1, 2);
+            defer page.deinit();
+
+            try std.testing.expectEqual(@as(usize, 0), s.unmatched);
+            try std.testing.expectEqual(@as(i64, 3), page.total);
+            try std.testing.expectEqual(@as(usize, 2), page.items.items.len);
+            try std.testing.expectEqual(@as(i64, 1), page.items.items[0].id);
+            try std.testing.expectEqualStrings("one", page.items.items[0].name);
+            try std.testing.expectEqual(@as(i64, 2), page.items.items[1].id);
+            try std.testing.expectEqualStrings("two", page.items.items[1].name);
+        }
+    };
+    try sweepRun(Read.run, .{&stub});
+}
+
+test "QueryBuilder.paged Count + All fallback unwinds cleanly when any single allocation fails" {
+    // `ForUpdate` excludes the window fold, so the call takes the two-statement
+    // path: Count, then All. Both allocate and scan owned entities.
+    const PagedClient = codegen.EntityClient(caaf_paged_infos, caaf_paged_user_info);
+    var stub = PagedStub{};
+
+    const Read = struct {
+        fn run(child: std.mem.Allocator, s: *PagedStub) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const swept = no_remap.asAllocator();
+
+            var client = PagedClient.init(swept, s.asDriver());
+            var q = client.Query();
+            defer q.deinit();
+            _ = q.ForUpdate();
+            var page = try q.paged(1, 2);
+            defer page.deinit();
+
+            try std.testing.expectEqual(@as(usize, 0), s.unmatched);
+            try std.testing.expectEqual(@as(i64, 3), page.total);
+            try std.testing.expectEqual(@as(usize, 2), page.items.items.len);
+        }
+    };
+    try sweepRun(Read.run, .{&stub});
+}
+
+test "QueryBuilder.paged empty later page falls back to Count and unwinds on OOM" {
+    // The windowed page answers no rows for an offset past the end; `paged()`
+    // then asks `Count()` for the real total. The empty page's owned list and
+    // the scanned rows of the fallback both sit in the same frame.
+    const PagedClient = codegen.EntityClient(caaf_paged_infos, caaf_paged_user_info);
+    var stub = PagedStub{ .window_rows = &.{} };
+
+    const Read = struct {
+        fn run(child: std.mem.Allocator, s: *PagedStub) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const swept = no_remap.asAllocator();
+
+            var client = PagedClient.init(swept, s.asDriver());
+            var q = client.Query();
+            defer q.deinit();
+            var page = try q.paged(3, 2);
+            defer page.deinit();
+
+            try std.testing.expectEqual(@as(usize, 0), s.unmatched);
+            try std.testing.expectEqual(@as(i64, 3), page.total);
+            try std.testing.expectEqual(@as(usize, 0), page.items.items.len);
+        }
+    };
+    try sweepRun(Read.run, .{&stub});
+}
