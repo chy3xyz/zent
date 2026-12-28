@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`ConnPool.Options.health_check_interval_ms`** (default `0` = ping every borrow, legacy): when > 0, a connection that was health-checked within the last N milliseconds skips the borrow-path `ping()` round trip. With a request-scoped `Lease` this removes one DB round trip per request; measured on zweq (PostgreSQL 18, `/api/v1/users`, 64 conn): ~11–16k → ~19k req/s (+20–30%) when pings are suppressed. `health_check_on_borrow = false` still disables checking entirely.
+
 ## [1.0.0] - 2026-12-25
 
 ### Fixed

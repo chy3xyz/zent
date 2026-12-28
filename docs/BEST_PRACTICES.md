@@ -1132,6 +1132,9 @@ therefore do not queue behind each other's round trips. It is **on by default**.
 `asDriver()` borrows per statement, so a request pays the ping once per
 statement; hold a `Lease` for the request to pay it once.
 
+**`health_check_interval_ms`**: when set (> 0) a connection whose last health check is younger than the interval skips the ping. Useful when a request holds a `Lease` (one borrow per request → one extra round trip otherwise). `0` (default) keeps the ping-every-borrow behavior; `health_check_on_borrow = false` disables checking entirely.
+
+
 ### `rows_affected` is not portable
 
 MySQL reports **changed** rows; SQLite and PostgreSQL report **matched** rows.
