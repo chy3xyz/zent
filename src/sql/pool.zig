@@ -732,7 +732,9 @@ pub fn ConnPool(comptime D: type) type {
 
             if (ping) {
                 if (self.pingConnection(&entry.conn)) |_| {
+                    self.mutex.lockUncancelable(io);
                     entry.last_health_check_at = unixTimestamp();
+                    self.mutex.unlock(io);
                 } else |err| {
                     self.mutex.lockUncancelable(io);
                     const doomed = self.unlinkConnection(entry);
@@ -1746,82 +1748,13 @@ pub fn ConnPool(comptime D: type) type {
                 return leaseBeginTxInner(self, ctx);
             }
 
-            const LeaseTx = struct {
-                allocator: std.mem.Allocator,
-                tx: driver.Tx,
-                stats: ?*driver.QueryStats = null,
-                stats_driver: TxStatsDriver = undefined,
-            };
-
             fn leaseBeginTxInner(self: *Lease, ctx: ?*const driver.ExecutionContext) driver.Error!driver.Tx {
                 const d = self.inner();
                 const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
                 const tx = if (ctx) |cx| try d.beginTxCtx(cx) else try d.beginTx();
-                const wrapped = try self.wrapLeaseTx(tx, qstats);
+                const wrapped = try self.pool.wrapStatsTx(tx, qstats, true);
                 if (qstats) |st| st.tx_begin += 1;
                 return wrapped;
-            }
-
-            /// Wrap a transaction so statements run through it are observed by
-            /// `QueryStats` (when `qstats` is set) and by the pool's slow-query
-            /// callback. Without either, `tx` is returned unchanged: the
-            /// allocation is avoided unless something is actually observed.
-            fn wrapLeaseTx(self: *Lease, tx: driver.Tx, qstats: ?*driver.QueryStats) driver.Error!driver.Tx {
-                if (qstats == null and self.pool.options.slow_query_threshold_ms == 0) return tx;
-                const wrapper = self.pool.allocator.create(LeaseTx) catch {
-                    tx.rollback() catch {};
-                    tx.deinit();
-                    return error.OutOfMemory;
-                };
-                wrapper.* = .{
-                    .allocator = self.pool.allocator,
-                    .tx = tx,
-                    .stats = qstats,
-                    .stats_driver = .{ .pool = self.pool, .inner = tx.inner, .stats = qstats },
-                };
-                return .{
-                    .inner = .{ .ptr = &wrapper.stats_driver, .vtable = &TxStatsDriver.vtable },
-                    .commitFn = leaseTxCommit,
-                    .rollbackFn = leaseTxRollback,
-                    .deinitFn = leaseTxDeinit,
-                    .savepointFn = if (tx.savepointFn != null) leaseTxSavepoint else null,
-                    .savepointRollbackFn = if (tx.savepointRollbackFn != null) leaseTxSavepointRollback else null,
-                    .savepointReleaseFn = if (tx.savepointReleaseFn != null) leaseTxSavepointRelease else null,
-                    .ptr = wrapper,
-                };
-            }
-
-            fn leaseTxCommit(ptr: *anyopaque) driver.Error!void {
-                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
-                try w.tx.commit();
-                if (w.stats) |st| st.tx_commit += 1;
-            }
-
-            fn leaseTxRollback(ptr: *anyopaque) driver.Error!void {
-                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
-                try w.tx.rollback();
-                if (w.stats) |st| st.tx_rollback += 1;
-            }
-
-            fn leaseTxDeinit(ptr: *anyopaque) void {
-                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
-                w.tx.deinit();
-                w.allocator.destroy(w);
-            }
-
-            fn leaseTxSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
-                return w.tx.savepointFn.?(w.tx.ptr, name);
-            }
-
-            fn leaseTxSavepointRollback(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
-                return w.tx.savepointRollbackFn.?(w.tx.ptr, name);
-            }
-
-            fn leaseTxSavepointRelease(ptr: *anyopaque, name: []const u8) driver.Error!void {
-                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
-                return w.tx.savepointReleaseFn.?(w.tx.ptr, name);
             }
 
             fn leaseClose(ptr: *anyopaque) void {
@@ -1836,7 +1769,7 @@ pub fn ConnPool(comptime D: type) type {
 
             fn leasePing(ptr: *anyopaque) driver.Error!void {
                 const self: *Lease = @ptrCast(@alignCast(ptr));
-                return self.inner().ping();
+                return self.pool.pingConnection(self.conn.?);
             }
 
             fn leaseInTransaction(ptr: *anyopaque) bool {
@@ -1847,7 +1780,7 @@ pub fn ConnPool(comptime D: type) type {
             fn leaseBeginSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!driver.Tx {
                 const self: *Lease = @ptrCast(@alignCast(ptr));
                 const tx = try self.inner().beginSavepoint(name);
-                return self.wrapLeaseTx(tx, null);
+                return self.pool.wrapStatsTx(tx, null, false);
             }
         };
 
@@ -1964,9 +1897,96 @@ pub fn ConnPool(comptime D: type) type {
 
             fn txBeginSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!driver.Tx {
                 const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
-                return self.inner.beginSavepoint(name);
+                const tx = try self.inner.beginSavepoint(name);
+                return self.pool.wrapStatsTx(tx, self.stats, false);
             }
         };
+
+        /// Wrapped transaction/savepoint handle returned when `QueryStats`
+        /// or slow-query observation needs a `TxStatsDriver` in front of the
+        /// inner handle. `count_tx` separates a real transaction (its commit
+        /// and rollback update `tx_commit` / `tx_rollback`) from a savepoint
+        /// (statements are observed, but releasing a savepoint is not a commit).
+        const StatsTx = struct {
+            allocator: std.mem.Allocator,
+            tx: driver.Tx,
+            stats: ?*driver.QueryStats = null,
+            count_tx: bool = false,
+            stats_driver: TxStatsDriver = undefined,
+        };
+
+        /// Wrap a transaction or savepoint so statements run through it are
+        /// observed by `QueryStats` (when `qstats` is set) and by the pool's
+        /// slow-query callback. Without either, `tx` is returned unchanged:
+        /// the allocation is avoided unless something is actually observed.
+        ///
+        /// Used by `Lease.asDriver()` (`beginTx`, `beginSavepoint`) and by
+        /// `TxStatsDriver.beginSavepoint`, so a savepoint nested inside a
+        /// pooled transaction (including `TxClient`'s re-entrant `beginTx`
+        /// degradation) keeps the enclosing transaction's stats and slow-query
+        /// observation.
+        fn wrapStatsTx(self: *Self, tx: driver.Tx, qstats: ?*driver.QueryStats, count_tx: bool) driver.Error!driver.Tx {
+            if (qstats == null and self.options.slow_query_threshold_ms == 0) return tx;
+            const wrapper = self.allocator.create(StatsTx) catch {
+                tx.rollback() catch {};
+                tx.deinit();
+                return error.OutOfMemory;
+            };
+            wrapper.* = .{
+                .allocator = self.allocator,
+                .tx = tx,
+                .stats = qstats,
+                .count_tx = count_tx,
+                .stats_driver = .{ .pool = self, .inner = tx.inner, .stats = qstats },
+            };
+            return .{
+                .inner = .{ .ptr = &wrapper.stats_driver, .vtable = &TxStatsDriver.vtable },
+                .commitFn = statsTxCommit,
+                .rollbackFn = statsTxRollback,
+                .deinitFn = statsTxDeinit,
+                .savepointFn = if (tx.savepointFn != null) statsTxSavepoint else null,
+                .savepointRollbackFn = if (tx.savepointRollbackFn != null) statsTxSavepointRollback else null,
+                .savepointReleaseFn = if (tx.savepointReleaseFn != null) statsTxSavepointRelease else null,
+                .ptr = wrapper,
+            };
+        }
+
+        fn statsTxCommit(ptr: *anyopaque) driver.Error!void {
+            const w: *StatsTx = @ptrCast(@alignCast(ptr));
+            try w.tx.commit();
+            if (w.count_tx) {
+                if (w.stats) |st| st.tx_commit += 1;
+            }
+        }
+
+        fn statsTxRollback(ptr: *anyopaque) driver.Error!void {
+            const w: *StatsTx = @ptrCast(@alignCast(ptr));
+            try w.tx.rollback();
+            if (w.count_tx) {
+                if (w.stats) |st| st.tx_rollback += 1;
+            }
+        }
+
+        fn statsTxDeinit(ptr: *anyopaque) void {
+            const w: *StatsTx = @ptrCast(@alignCast(ptr));
+            w.tx.deinit();
+            w.allocator.destroy(w);
+        }
+
+        fn statsTxSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!void {
+            const w: *StatsTx = @ptrCast(@alignCast(ptr));
+            return w.tx.savepointFn.?(w.tx.ptr, name);
+        }
+
+        fn statsTxSavepointRollback(ptr: *anyopaque, name: []const u8) driver.Error!void {
+            const w: *StatsTx = @ptrCast(@alignCast(ptr));
+            return w.tx.savepointRollbackFn.?(w.tx.ptr, name);
+        }
+
+        fn statsTxSavepointRelease(ptr: *anyopaque, name: []const u8) driver.Error!void {
+            const w: *StatsTx = @ptrCast(@alignCast(ptr));
+            return w.tx.savepointReleaseFn.?(w.tx.ptr, name);
+        }
 
         /// Query rows wrapper that holds the borrowed connection until
         /// `deinit()`, so callers can safely iterate rows without another

@@ -1548,7 +1548,7 @@ fn evictSlotAt(cached: *cache.PreparedCache(16, *c.MYSQL_STMT), idx: usize, stmt
             }
         }
         cached.len = last;
-        cached.counts.invalidations += 1;
+        _ = cached.counts.invalidations.fetchAdd(1, .monotonic);
         _ = c.mysql_stmt_close(stmt);
     } else {
         // Slot `last` is held by another active Rows iterator whose saved
@@ -1578,11 +1578,11 @@ fn evictTakenStmt(cached: *cache.PreparedCache(16, *c.MYSQL_STMT), slot: ?usize,
             evictSlotAt(cached, s, stmt);
         } else {
             _ = c.mysql_stmt_close(stmt);
-            cached.counts.stale_returns += 1;
+            _ = cached.counts.stale_returns.fetchAdd(1, .monotonic);
         }
     } else {
         _ = c.mysql_stmt_close(stmt);
-        cached.counts.released_uncached += 1;
+        _ = cached.counts.released_uncached.fetchAdd(1, .monotonic);
     }
 }
 

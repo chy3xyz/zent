@@ -112,6 +112,49 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             released_uncached: usize = 0,
         };
 
+        /// Atomic counters behind `stats()`.
+        ///
+        /// A pooled scrape can read a MySQL/PostgreSQL connection's counters
+        /// while its borrower is using the cache (those drivers have no
+        /// connection mutex), so each counter is atomic: a snapshot cannot
+        /// tear or race with an update. The snapshot is per-counter, not a
+        /// single atomic instant — the same consistency the old plain read
+        /// offered, without the data race.
+        ///
+        /// Declared before the fields because Zig does not allow container
+        /// declarations between fields.
+        const Counter = std.atomic.Value(usize);
+
+        const Counters = struct {
+            hits: Counter = .init(0),
+            misses: Counter = .init(0),
+            taken_misses: Counter = .init(0),
+            prepares: Counter = .init(0),
+            evictions: Counter = .init(0),
+            invalidations: Counter = .init(0),
+            oversized_bypass: Counter = .init(0),
+            uncached_inserts: Counter = .init(0),
+            returned: Counter = .init(0),
+            stale_returns: Counter = .init(0),
+            released_uncached: Counter = .init(0),
+
+            fn snapshot(self: *const Counters) Stats {
+                return .{
+                    .hits = self.hits.load(.monotonic),
+                    .misses = self.misses.load(.monotonic),
+                    .taken_misses = self.taken_misses.load(.monotonic),
+                    .prepares = self.prepares.load(.monotonic),
+                    .evictions = self.evictions.load(.monotonic),
+                    .invalidations = self.invalidations.load(.monotonic),
+                    .oversized_bypass = self.oversized_bypass.load(.monotonic),
+                    .uncached_inserts = self.uncached_inserts.load(.monotonic),
+                    .returned = self.returned.load(.monotonic),
+                    .stale_returns = self.stale_returns.load(.monotonic),
+                    .released_uncached = self.released_uncached.load(.monotonic),
+                };
+            }
+        };
+
         // Structure-of-Arrays (SoA) storage: keeping `sql_hashes`, `sql_lens`,
         // and `taken` in compact parallel arrays lets `findEntry` scan all
         // slots within a handful of contiguous cache lines instead of striding
@@ -129,19 +172,15 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         len: usize = 0,
         /// LRU order: index 0 is MRU, index len-1 is LRU.
         order: [capacity]usize = undefined,
-        /// The counters behind `stats()`. Plain fields, no atomics: a cache is
-        /// driven by one thread at a time (the drivers serialize their calls —
-        /// the SQLite driver behind its `mutex`), and an atomic here would
-        /// claim a thread-safety the cache does not otherwise have.
-        counts: Stats = .{},
+        counts: Counters = .{},
 
         /// A snapshot of the counters as of this call. See `Stats` for what
-        /// each one means and when it is incremented. This is a plain read: it
-        /// does not lock, so a caller racing a cache operation needs its own
-        /// synchronization (the drivers' `cacheStats()` accessors take the
-        /// connection lock for you).
+        /// each one means and when it is incremented. Safe to call while
+        /// another thread is driving the cache: every counter is loaded
+        /// atomically, so a metrics scrape on a borrowed MySQL/PostgreSQL
+        /// connection cannot race the borrower's updates.
         pub fn stats(self: *const Self) Stats {
-            return self.counts;
+            return self.counts.snapshot();
         }
 
         inline fn sqlHash(sql: []const u8) u64 {
@@ -200,9 +239,9 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         /// (`misses`).
         inline fn countMiss(self: *Self, sql: []const u8) void {
             if (self.hasTakenEntry(sql)) {
-                self.counts.taken_misses += 1;
+                _ = self.counts.taken_misses.fetchAdd(1, .monotonic);
             } else {
-                self.counts.misses += 1;
+                _ = self.counts.misses.fetchAdd(1, .monotonic);
             }
         }
 
@@ -231,10 +270,10 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                 deinitFn(deinitCtx, self.stmts[idx]);
                 self.writeEntry(idx, sql, stmt);
                 self.moveToFront(idx);
-                self.counts.evictions += 1;
+                _ = self.counts.evictions.fetchAdd(1, .monotonic);
                 return idx;
             }
-            self.counts.uncached_inserts += 1;
+            _ = self.counts.uncached_inserts.fetchAdd(1, .monotonic);
             return null;
         }
 
@@ -255,7 +294,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         ) !Prepared {
             if (self.findEntry(sql)) |i| {
                 @branchHint(.likely);
-                self.counts.hits += 1;
+                _ = self.counts.hits.fetchAdd(1, .monotonic);
                 self.moveToFront(i);
                 return .{ .stmt = self.stmts[i], .cached = true };
             } else {
@@ -263,9 +302,9 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                 self.countMiss(sql);
                 // Cache miss — prepare.
                 const stmt = try prepareFn(prepareCtx, sql);
-                self.counts.prepares += 1;
+                _ = self.counts.prepares.fetchAdd(1, .monotonic);
                 if (!cacheable(sql)) {
-                    self.counts.oversized_bypass += 1;
+                    _ = self.counts.oversized_bypass.fetchAdd(1, .monotonic);
                     return .{ .stmt = stmt, .cached = false };
                 }
                 const slot = self.insert(sql, stmt, deinitCtx, deinitFn);
@@ -293,16 +332,16 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
         ) !Taken {
             if (self.findEntry(sql)) |i| {
                 @branchHint(.likely);
-                self.counts.hits += 1;
+                _ = self.counts.hits.fetchAdd(1, .monotonic);
                 self.taken[i] = true;
                 return .{ .stmt = self.stmts[i], .slot = i };
             } else {
                 @branchHint(.cold);
                 self.countMiss(sql);
                 const stmt = try prepareFn(prepareCtx, sql);
-                self.counts.prepares += 1;
+                _ = self.counts.prepares.fetchAdd(1, .monotonic);
                 if (!cacheable(sql)) {
-                    self.counts.oversized_bypass += 1;
+                    _ = self.counts.oversized_bypass.fetchAdd(1, .monotonic);
                     return .{ .stmt = stmt, .slot = null };
                 }
                 if (self.insert(sql, stmt, deinitCtx, deinitFn)) |idx| {
@@ -322,10 +361,10 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             if (slot < self.len and self.taken[slot] and self.stmts[slot] == stmt) {
                 self.taken[slot] = false;
                 self.moveToFront(slot);
-                self.counts.returned += 1;
+                _ = self.counts.returned.fetchAdd(1, .monotonic);
             } else {
                 deinitFn(deinitCtx, stmt);
-                self.counts.stale_returns += 1;
+                _ = self.counts.stale_returns.fetchAdd(1, .monotonic);
             }
         }
 
@@ -344,7 +383,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
                 self.returnStmt(s, stmt, deinitCtx, deinitFn);
             } else {
                 deinitFn(deinitCtx, stmt);
-                self.counts.released_uncached += 1;
+                _ = self.counts.released_uncached.fetchAdd(1, .monotonic);
             }
         }
 
@@ -356,7 +395,7 @@ pub fn PreparedCacheSized(comptime capacity: usize, comptime Handle: type, compt
             for (0..self.len) |i| {
                 if (!self.taken[i]) {
                     deinitFn(deinitCtx, self.stmts[i]);
-                    self.counts.invalidations += 1;
+                    _ = self.counts.invalidations.fetchAdd(1, .monotonic);
                 }
             }
             self.len = 0;

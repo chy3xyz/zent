@@ -1607,7 +1607,7 @@ fn evictCacheEntry(
     const idx = found_idx orelse return false;
     const last = cch.len - 1;
     deinitFn(deinitCtx, cch.stmts[idx]);
-    cch.counts.invalidations += 1;
+    _ = cch.counts.invalidations.fetchAdd(1, .monotonic);
 
     if (idx != last) {
         cch.sql_hashes[idx] = cch.sql_hashes[last];
