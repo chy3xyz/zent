@@ -20,7 +20,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **`QueryBuilder.Page()` / `paged()` clamp an overflowing page offset.** `(page - 1) * page_size` is caller data: a huge page number used to panic the multiply in debug builds and could emit an out-of-range `OFFSET`. Both now saturate at `i64` max (matching `services/crud_helpers.paginated`), with `page = 0` treated as the first page; the windowed page returns empty and the fallback `Count()` still reports the real total.
-- **Pool slow-query metrics cover every handle.** `Metrics.onSlowQuery` (`zent_slow_query_total` / `zent_slow_query_ms_*`) now fires for statements issued through `Lease.asDriver()` and pooled transactions (`beginTx`/`beginTxCtx` and lease transactions) as well as statement-scoped `pool.asDriver()`. A request-scoped `Lease` (the recommended shape) no longer reports zero slow queries.
+- **Pool slow-query metrics cover every handle.** `Metrics.onSlowQuery` (`zent_slow_query_total` / `zent_slow_query_ms_*`) now fires for statements issued through `Lease.asDriver()` and pooled transactions (`beginTx`/`beginTxCtx`, lease transactions and lease savepoints) as well as statement-scoped `pool.asDriver()`. A request-scoped `Lease` (the recommended shape) no longer reports zero slow queries.
 
 ## [1.0.0] - 2026-12-25
 

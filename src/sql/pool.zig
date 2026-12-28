@@ -1757,7 +1757,17 @@ pub fn ConnPool(comptime D: type) type {
                 const d = self.inner();
                 const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
                 const tx = if (ctx) |cx| try d.beginTxCtx(cx) else try d.beginTx();
-                if (qstats == null) return tx;
+                const wrapped = try self.wrapLeaseTx(tx, qstats);
+                if (qstats) |st| st.tx_begin += 1;
+                return wrapped;
+            }
+
+            /// Wrap a transaction so statements run through it are observed by
+            /// `QueryStats` (when `qstats` is set) and by the pool's slow-query
+            /// callback. Without either, `tx` is returned unchanged: the
+            /// allocation is avoided unless something is actually observed.
+            fn wrapLeaseTx(self: *Lease, tx: driver.Tx, qstats: ?*driver.QueryStats) driver.Error!driver.Tx {
+                if (qstats == null and self.pool.options.slow_query_threshold_ms == 0) return tx;
                 const wrapper = self.pool.allocator.create(LeaseTx) catch {
                     tx.rollback() catch {};
                     tx.deinit();
@@ -1769,7 +1779,6 @@ pub fn ConnPool(comptime D: type) type {
                     .stats = qstats,
                     .stats_driver = .{ .pool = self.pool, .inner = tx.inner, .stats = qstats },
                 };
-                qstats.?.tx_begin += 1;
                 return .{
                     .inner = .{ .ptr = &wrapper.stats_driver, .vtable = &TxStatsDriver.vtable },
                     .commitFn = leaseTxCommit,
@@ -1837,7 +1846,8 @@ pub fn ConnPool(comptime D: type) type {
 
             fn leaseBeginSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!driver.Tx {
                 const self: *Lease = @ptrCast(@alignCast(ptr));
-                return self.inner().beginSavepoint(name);
+                const tx = try self.inner().beginSavepoint(name);
+                return self.wrapLeaseTx(tx, null);
             }
         };
 
@@ -2775,11 +2785,36 @@ test "ConnPool metrics hooks fire" {
     lease.release();
 
     // A statement inside a pooled transaction is counted the same way.
-    var tx = try drv.beginTx();
-    defer tx.deinit();
-    _ = try tx.exec(slow_sql, &.{});
-    try tx.commit();
+    {
+        var tx = try drv.beginTx();
+        defer tx.deinit();
+        _ = try tx.exec(slow_sql, &.{});
+        try tx.commit();
+    }
     try std.testing.expectEqual(@as(usize, 3), counters.slow_query);
+
+    // A transaction opened on a `Lease` follows the same rule even without an
+    // `ExecutionContext`: the wrapper exists for slow-query observation, not
+    // only for `QueryStats`.
+    var lease2 = try pool.lease();
+    defer lease2.release();
+    {
+        var ltx = try lease2.asDriver().beginTx();
+        defer ltx.deinit();
+        _ = try ltx.exec(slow_sql, &.{});
+        try ltx.commit();
+    }
+    try std.testing.expectEqual(@as(usize, 4), counters.slow_query);
+
+    // A savepoint opened on the lease is wrapped the same way.
+    {
+        var sp = try lease2.asDriver().beginSavepoint("sp_slow");
+        defer sp.deinit();
+        _ = try sp.exec(slow_sql, &.{});
+        try sp.commit();
+    }
+    try std.testing.expectEqual(@as(usize, 5), counters.slow_query);
+    lease2.release();
 }
 
 test "ConnPool reports borrow hold duration through metrics" {

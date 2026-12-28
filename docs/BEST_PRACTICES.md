@@ -1256,7 +1256,7 @@ histograms, borrow-hold histograms, error counters and slow-query durations via
 prepared-statement cache, and `zent_slow_query_total` / `zent_slow_query_ms_*`
 from `onSlowQuery` (set `slow_query_threshold_ms` to enable; it fires for
 statements issued through `pool.asDriver()`, `Lease.asDriver()` and pooled
-transactions). `zent_pool_borrow_hold_ms_*`
+transactions/savepoints). `zent_pool_borrow_hold_ms_*`
 comes from `Metrics.onBorrowHold` and measures how long a connection was held
 from borrow to release (statement-scoped borrows show sub-millisecond holds; a
 long tail points at a `Lease` held across slow work or leaked). Compatible with zmodu
