@@ -170,6 +170,8 @@ pub fn ConnPool(comptime D: type) type {
             max_wait_ms: u32 = 0,
             /// Elapsed time in milliseconds at which a pooled query/exec is
             /// reported through `Metrics.onSlowQuery`. Zero disables reporting.
+            /// Applies to every handle the pool hands out: `asDriver()`,
+            /// `Lease.asDriver()` and statements inside pooled transactions.
             slow_query_threshold_ms: u32 = 0,
             /// Max retry attempts for borrowing a connection. 0 = no retry.
             max_retries: u32 = 3,
@@ -1703,28 +1705,30 @@ pub fn ConnPool(comptime D: type) type {
                 const self: *Lease = @ptrCast(@alignCast(ptr));
                 const d = self.inner();
                 const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
-                if (qstats) |st| {
-                    st.execs += 1;
-                    const start = driver.monotonicNs();
-                    const res = d.execCtx(ctx, sql_text, args);
-                    st.query_us += elapsedUsSince(start);
-                    return res;
+                const timing = qstats != null or self.pool.options.slow_query_threshold_ms > 0;
+                if (qstats) |st| st.execs += 1;
+                const start = if (timing) driver.monotonicNs() else 0;
+                const res = d.execCtx(ctx, sql_text, args);
+                if (timing) {
+                    if (qstats) |st| st.query_us += elapsedUsSince(start);
+                    self.pool.reportSlowQuery(sql_text, elapsedMsSince(start));
                 }
-                return d.execCtx(ctx, sql_text, args);
+                return res;
             }
 
             fn leaseQuery(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Rows {
                 const self: *Lease = @ptrCast(@alignCast(ptr));
                 const d = self.inner();
                 const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
-                if (qstats) |st| {
-                    st.queries += 1;
-                    const start = driver.monotonicNs();
-                    const res = d.queryCtx(ctx, sql_text, args);
-                    st.query_us += elapsedUsSince(start);
-                    return res;
+                const timing = qstats != null or self.pool.options.slow_query_threshold_ms > 0;
+                if (qstats) |st| st.queries += 1;
+                const start = if (timing) driver.monotonicNs() else 0;
+                const res = d.queryCtx(ctx, sql_text, args);
+                if (timing) {
+                    if (qstats) |st| st.query_us += elapsedUsSince(start);
+                    self.pool.reportSlowQuery(sql_text, elapsedMsSince(start));
                 }
-                return d.queryCtx(ctx, sql_text, args);
+                return res;
             }
 
             fn leasePrepareCheck(ptr: *anyopaque, allocator: std.mem.Allocator, sql_text: []const u8, args: []const Value, out: *driver.CheckReport) driver.Error!void {
@@ -1763,7 +1767,7 @@ pub fn ConnPool(comptime D: type) type {
                     .allocator = self.pool.allocator,
                     .tx = tx,
                     .stats = qstats,
-                    .stats_driver = .{ .inner = tx.inner, .stats = qstats },
+                    .stats_driver = .{ .pool = self.pool, .inner = tx.inner, .stats = qstats },
                 };
                 qstats.?.tx_begin += 1;
                 return .{
@@ -1870,6 +1874,7 @@ pub fn ConnPool(comptime D: type) type {
         /// Driver wrapper handed to `TxClient` as `tx.inner` so statements run
         /// inside a pooled transaction are counted in `QueryStats` too.
         const TxStatsDriver = struct {
+            pool: *Self,
             inner: driver.Driver,
             stats: ?*driver.QueryStats,
 
@@ -1888,26 +1893,28 @@ pub fn ConnPool(comptime D: type) type {
 
             fn txExec(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Result {
                 const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
-                if (self.stats) |st| {
-                    st.execs += 1;
-                    const start = driver.monotonicNs();
-                    const res = self.inner.execCtx(ctx, sql_text, args);
-                    st.query_us += elapsedUsSince(start);
-                    return res;
+                const timing = self.stats != null or self.pool.options.slow_query_threshold_ms > 0;
+                if (self.stats) |st| st.execs += 1;
+                const start = if (timing) driver.monotonicNs() else 0;
+                const res = self.inner.execCtx(ctx, sql_text, args);
+                if (timing) {
+                    if (self.stats) |st| st.query_us += elapsedUsSince(start);
+                    self.pool.reportSlowQuery(sql_text, elapsedMsSince(start));
                 }
-                return self.inner.execCtx(ctx, sql_text, args);
+                return res;
             }
 
             fn txQuery(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Rows {
                 const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
-                if (self.stats) |st| {
-                    st.queries += 1;
-                    const start = driver.monotonicNs();
-                    const res = self.inner.queryCtx(ctx, sql_text, args);
-                    st.query_us += elapsedUsSince(start);
-                    return res;
+                const timing = self.stats != null or self.pool.options.slow_query_threshold_ms > 0;
+                if (self.stats) |st| st.queries += 1;
+                const start = if (timing) driver.monotonicNs() else 0;
+                const res = self.inner.queryCtx(ctx, sql_text, args);
+                if (timing) {
+                    if (self.stats) |st| st.query_us += elapsedUsSince(start);
+                    self.pool.reportSlowQuery(sql_text, elapsedMsSince(start));
                 }
-                return self.inner.queryCtx(ctx, sql_text, args);
+                return res;
             }
 
             fn txPrepareCheck(ptr: *anyopaque, allocator: std.mem.Allocator, sql_text: []const u8, args: []const Value, out: *driver.CheckReport) driver.Error!void {
@@ -2045,6 +2052,22 @@ pub fn ConnPool(comptime D: type) type {
             return @intCast(@divTrunc(now - start_ns, std.time.ns_per_us));
         }
 
+        fn elapsedMsSince(start_ns: i64) u64 {
+            const now = driver.monotonicNs();
+            if (now <= start_ns) return 0;
+            return @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms));
+        }
+
+        /// Deliver `Options.metrics.onSlowQuery` for a statement that took
+        /// `elapsed_ms`. Shared by every handle the pool hands out
+        /// (`asDriver()`, `Lease.asDriver()`, pooled transactions) so slow
+        /// query accounting does not depend on which one issued the SQL.
+        fn reportSlowQuery(self: *Self, sql_text: []const u8, elapsed_ms: u64) void {
+            if (self.options.slow_query_threshold_ms == 0) return;
+            if (elapsed_ms < self.options.slow_query_threshold_ms) return;
+            if (self.options.metrics.onSlowQuery) |cb| cb(self.options.metrics.context, sql_text, elapsed_ms);
+        }
+
         fn recordWait(qstats: ?*driver.QueryStats, started: bool, start_ns: i64) void {
             if (!started) return;
             if (qstats) |st| st.wait_us += elapsedUsSince(start_ns);
@@ -2087,11 +2110,7 @@ pub fn ConnPool(comptime D: type) type {
                 const result = conn.asDriver().execCtx(ctx_ptr, query_sql, args);
                 const elapsed_ms: u64 = @intCast(start.untilNow(pool.io).raw.toMilliseconds());
                 recordQueryDuration(qstats, q_start);
-                if (elapsed_ms >= pool.options.slow_query_threshold_ms) {
-                    if (pool.options.metrics.onSlowQuery) |cb| {
-                        cb(pool.options.metrics.context, query_sql, elapsed_ms);
-                    }
-                }
+                pool.reportSlowQuery(query_sql, elapsed_ms);
                 return result;
             }
             const q_start = if (qstats != null) driver.monotonicNs() else 0;
@@ -2113,11 +2132,7 @@ pub fn ConnPool(comptime D: type) type {
                 const inner = conn.asDriver().queryCtx(ctx_ptr, query_sql, args);
                 const elapsed_ms: u64 = @intCast(start.untilNow(pool.io).raw.toMilliseconds());
                 recordQueryDuration(qstats, q_start);
-                if (elapsed_ms >= pool.options.slow_query_threshold_ms) {
-                    if (pool.options.metrics.onSlowQuery) |cb| {
-                        cb(pool.options.metrics.context, query_sql, elapsed_ms);
-                    }
-                }
+                pool.reportSlowQuery(query_sql, elapsed_ms);
                 break :blk inner;
             } else blk: {
                 const q_start = if (qstats != null) driver.monotonicNs() else 0;
@@ -2180,7 +2195,7 @@ pub fn ConnPool(comptime D: type) type {
                 .conn = conn,
                 .tx = tx,
                 .stats = qstats,
-                .tx_stats = .{ .inner = tx.inner, .stats = qstats },
+                .tx_stats = .{ .pool = pool, .inner = tx.inner, .stats = qstats },
             };
 
             return .{
@@ -2210,7 +2225,7 @@ pub fn ConnPool(comptime D: type) type {
                 .conn = conn,
                 .tx = tx,
                 .stats = null,
-                .tx_stats = .{ .inner = tx.inner, .stats = null },
+                .tx_stats = .{ .pool = pool, .inner = tx.inner, .stats = null },
             };
 
             return .{
@@ -2747,11 +2762,24 @@ test "ConnPool metrics hooks fire" {
     try std.testing.expectEqual(@as(usize, 1), counters.release);
 
     const drv = pool.asDriver();
-    _ = try drv.exec(
-        "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000) SELECT sum(x) FROM cnt",
-        &.{},
-    );
+    const slow_sql = "WITH RECURSIVE cnt(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000) SELECT sum(x) FROM cnt";
+    _ = try drv.exec(slow_sql, &.{});
     try std.testing.expectEqual(@as(usize, 1), counters.slow_query);
+
+    // A `Lease`-backed statement reports through the same hook; the
+    // statement-scoped driver is not the only pool handle.
+    var lease = try pool.lease();
+    defer lease.release();
+    _ = try lease.asDriver().exec(slow_sql, &.{});
+    try std.testing.expectEqual(@as(usize, 2), counters.slow_query);
+    lease.release();
+
+    // A statement inside a pooled transaction is counted the same way.
+    var tx = try drv.beginTx();
+    defer tx.deinit();
+    _ = try tx.exec(slow_sql, &.{});
+    try tx.commit();
+    try std.testing.expectEqual(@as(usize, 3), counters.slow_query);
 }
 
 test "ConnPool reports borrow hold duration through metrics" {
