@@ -1,6 +1,6 @@
 .{
     .name = .zent,
-    .version = "1.0.0",
+    .version = "1.1.0",
     .fingerprint = 0xc7cc6523fbab2ba2,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

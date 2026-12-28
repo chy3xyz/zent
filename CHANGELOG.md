@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
 ### Added
 
 - **Per-request query accounting (`sql_driver.QueryStats` + `*.withStats`).** Every builder (`Query`, `Create`, `BulkInsert`, `Update`, `Delete`, `BulkUpdate`, `BulkDelete`) accepts `withStats(&stats)`. Statements issued through `pool.asDriver()`, `leaseCtx()`/`lease.asDriver()`, pooled transactions (`beginTxCtx`) and `lease.beginTxCtx` update `queries`, `execs`, `query_us`, `wait_us`, `tx_begin`, `tx_commit` and `tx_rollback` in place, so a handler can emit `zent_queries_per_request` / `zent_query_duration_seconds` without re-parsing SQL. `driver.retryTxCtx` forwards an `ExecutionContext` (deadline + stats) to `beginTxCtx`.
