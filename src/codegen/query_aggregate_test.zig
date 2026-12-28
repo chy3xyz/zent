@@ -332,14 +332,17 @@ test "paged rejects zero page size and short-circuits empty tables" {
     defer q_invalid.deinit();
     try std.testing.expectError(error.InvalidPageSize, q_invalid.paged(1, 0));
 
-    // Count returns 0 → paged returns an empty result without fetching items.
-    var mock_empty = MockDriver{ .value = .{ .int = 0 } };
+    // Windowed page query returns no rows on an empty table → total 0.
+    var mock_empty = MockDriver{ .value = .null, .no_rows = true, .capture_sql = true };
     var q_empty = UserQuery.init(allocator, mock_empty.asDriver(), null);
     defer q_empty.deinit();
     var page = try q_empty.paged(1, 20);
     defer page.deinit();
     try std.testing.expectEqual(@as(i64, 0), page.total);
     try std.testing.expectEqual(@as(usize, 0), page.items.items.len);
+    const paged_sql = mock_empty.last_sql orelse return error.NoSqlCaptured;
+    defer if (mock_empty.last_sql_owned) |o| allocator.free(o);
+    try std.testing.expect(std.mem.indexOf(u8, paged_sql, "COUNT(*) OVER()") != null);
 }
 
 test "SumOrZero wraps SUM with COALESCE and returns the value" {

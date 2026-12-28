@@ -542,12 +542,65 @@ pub fn monotonicNs() i64 {
     return walltime.nowNanos();
 }
 
+/// Per-request statement accounting carried on an `ExecutionContext`.
+///
+/// Attach one to a request and every statement that goes through a pooled
+/// driver (`pool.asDriver()`, `lease.asDriver()`, transactions begun with
+/// `beginTxCtx`) updates it in place — the caller reads the totals once the
+/// request has finished. Counters are plain integers: one `QueryStats` belongs
+/// to one request thread (a shared instance from several threads needs the
+/// caller's own synchronization).
+///
+/// ```zig
+/// var stats: zent.sql_driver.QueryStats = .{};
+/// ctx.stats = &stats;
+/// // ... run the request ...
+/// emit("zent_queries_per_request", stats.statementCount());
+/// ```
+///
+/// `queries` / `execs` count driver `query` / `exec` calls (plus statements run
+/// through a pooled transaction), `query_us` is the time spent inside those
+/// driver calls, and `wait_us` is the time spent waiting for a pooled
+/// connection. Row iteration after a `query` returns is not included in
+/// `query_us` (streaming drivers such as SQLite step rows on `next()`).
+pub const QueryStats = struct {
+    /// `query()` calls executed through the instrumentation point.
+    queries: usize = 0,
+    /// `exec()` calls executed through the instrumentation point.
+    execs: usize = 0,
+    /// Time spent inside driver query/exec calls, in microseconds.
+    query_us: u64 = 0,
+    /// Time spent waiting to borrow a pooled connection, in microseconds.
+    wait_us: u64 = 0,
+    /// Transactions started (`BEGIN`, including savepoint-free `beginTxCtx`).
+    tx_begin: usize = 0,
+    /// Transactions committed successfully.
+    tx_commit: usize = 0,
+    /// Transactions rolled back.
+    tx_rollback: usize = 0,
+
+    /// Statements issued so far: `queries + execs`.
+    pub fn statementCount(self: *const QueryStats) usize {
+        return self.queries + self.execs;
+    }
+
+    /// Reset every counter to zero, e.g. to reuse one struct for the next
+    /// request on a worker thread.
+    pub fn reset(self: *QueryStats) void {
+        self.* = .{};
+    }
+};
+
 /// Execution context carried by driver operations.
 ///
-/// Currently holds an absolute monotonic deadline; drivers may use it to
-/// bound waiting for locks, network I/O, or query execution time.
+/// Holds an absolute monotonic deadline (drivers may use it to bound waiting
+/// for locks, network I/O, or query execution time) and optional per-request
+/// `stats` that a pooled driver updates as statements run.
 pub const ExecutionContext = struct {
     deadline_ns: ?i64 = null,
+    /// Optional statement accounting updated by the pooled driver. See
+    /// `QueryStats`.
+    stats: ?*QueryStats = null,
 
     pub fn remainingMs(self: ExecutionContext) ?u32 {
         const d = self.deadline_ns orelse return null;
@@ -808,10 +861,20 @@ fn equalJitter(delay: u64) u64 {
 ///     }
 ///     try driver.retryTx(d, &ctx, transfer, .{ .max_attempts = 5 });
 pub fn retryTx(d: Driver, ctx: anytype, body: anytype, opts: RetryOpts) anyerror!void {
+    return retryTxCtx(d, null, ctx, body, opts);
+}
+
+/// Like `retryTx`, with an optional `driver.ExecutionContext` passed to the
+/// driver's ctx-carrying `beginTxCtx`. A deadline bounds waiting for a pooled
+/// connection (and is forwarded to drivers that implement `beginTxCtx`), and a
+/// `QueryStats` pointer on the context receives the transaction counters
+/// across attempts (including retries) — the same accounting as
+/// `ConnPool.beginTxCtx`.
+pub fn retryTxCtx(d: Driver, exec_ctx: ?*const ExecutionContext, ctx: anytype, body: anytype, opts: RetryOpts) anyerror!void {
     var attempt: u32 = 0;
     while (true) {
         attempt += 1;
-        const tx = d.beginTx() catch |err| {
+        const tx = (if (exec_ctx) |ec| d.beginTxCtx(ec) else d.beginTx()) catch |err| {
             if (isRetryableAny(err) and attempt < opts.max_attempts) {
                 sleepBackoffMs(backoffDelay(attempt, opts));
                 continue;
@@ -1036,6 +1099,17 @@ fn bodyFailFirst(state: *MockTxState, tx: Tx) anyerror!void {
     _ = tx;
     state.body_calls += 1;
     if (state.body_calls <= state.fail_times) return state.fail_with;
+}
+
+test "retryTxCtx forwards the execution context to beginTxCtx" {
+    var state = MockTxState{};
+    const ctx = ExecutionContext{ .deadline_ns = monotonicNs() + std.time.ns_per_s };
+    const drv = Driver{ .ptr = &state, .vtable = &mock_ctx_vtable };
+    try retryTxCtx(drv, &ctx, &state, bodyFailFirst, .{ .max_attempts = 2, .base_backoff_ms = 0, .max_backoff_ms = 0 });
+    try std.testing.expectEqual(@as(u32, 0), state.begin_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.begin_ctx_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.commit_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.deinit_calls);
 }
 
 test "retryTx replays the whole transaction on a retryable error" {

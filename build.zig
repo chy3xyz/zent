@@ -4,6 +4,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Narrow `test` / `test-integration` to tests whose fully-qualified name
+    // contains any of these substrings. Repeatable:
+    //   zig build test -Dtest-filter=health_check_interval_ms
+    //   zig build test -Dtest-filter=pool -Dtest-filter=metrics
+    const test_filter: []const []const u8 = b.option(
+        []const []const u8,
+        "test-filter",
+        "Only run tests whose fully-qualified name contains one of these substrings (repeatable)",
+    ) orelse &.{};
+
     // -------------------------------------------------------------
     // Translate-C steps: convert C headers -> Zig binding modules
     // -------------------------------------------------------------
@@ -124,6 +134,7 @@ pub fn build(b: *std.Build) void {
 
     const lib_unit_tests = b.addTest(.{
         .root_module = test_mod,
+        .filters = test_filter,
     });
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
 
@@ -408,6 +419,7 @@ pub fn build(b: *std.Build) void {
     const integ_tests = b.addTest(.{
         .name = "test-integration",
         .root_module = integ_mod,
+        .filters = test_filter,
     });
     const run_integ_tests = b.addRunArtifact(integ_tests);
     const integ_step = b.step("test-integration", "Run integration tests (SQLite/Postgres/MySQL when servers are available)");

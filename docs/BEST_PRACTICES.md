@@ -1132,7 +1132,7 @@ therefore do not queue behind each other's round trips. It is **on by default**.
 `asDriver()` borrows per statement, so a request pays the ping once per
 statement; hold a `Lease` for the request to pay it once.
 
-**`health_check_interval_ms`**: when set (> 0) a connection whose last health check is younger than the interval skips the ping. Useful when a request holds a `Lease` (one borrow per request → one extra round trip otherwise). `0` (default) keeps the ping-every-borrow behavior; `health_check_on_borrow = false` disables checking entirely.
+**`health_check_interval_ms`**: when set (> 0) a connection whose last health check is younger than the interval skips the ping. Useful when a request holds a `Lease` (one borrow per request → one extra round trip otherwise). `0` (default option value) keeps the ping-every-borrow behavior; `productionRecommended()` sets `5_000` (5s), so a Lease request reuses a recently checked connection without an extra round trip — overlay `health_check_interval_ms = 0` to restore ping-every-borrow, or `health_check_on_borrow = false` to disable checking entirely. `ConnPool.stats()` exposes `ping_total` and `last_health_check_age_ms` to verify the interval is suppressing pings.
 
 
 ### `rows_affected` is not portable
@@ -1207,7 +1207,8 @@ const drv = pool.asDriver();
 ```
 
 `productionRecommended` sets `max_wait_ms = 2_000`, `health_check_on_borrow =
-true`, `min_connections = 4`, `max_connections = 16`, idle/lifetime caps. Size
+true`, `health_check_interval_ms = 5_000`, `min_connections = 4`,
+`max_connections = 16`, idle/lifetime caps. Size
 `max_connections` so `instances × max_connections` fits the server; for a write
 half-pool pattern (zim) use something like `min(max_conns/2, 16)` and keep
 `max_wait_ms` non-zero. Field overlays from env belong in the app — see
@@ -1243,15 +1244,44 @@ field writes as that feature.
 `PoolExhausted`). The wait case fails the suite if any borrow exhausts.
 
 **Prometheus bridge.** `zent.sql_pool_metrics.Bridge` accumulates borrow-wait
-histograms and error counters via `Options.metrics`, and
+histograms, borrow-hold histograms, error counters and slow-query durations via
+`Options.metrics`, and
 `bridge.writePrometheus(writer, "write", pool.stats())` emits
 `zent_pool_in_use` / `available` / `waiters` / `oldest_borrow_ms` /
-`exhausted_total` / `borrow_wait_ms_*`. Compatible with zmodu
+`exhausted_total` / `borrow_wait_ms_*` / `borrow_hold_ms_*`, plus `zent_pool_ping_total`,
+`zent_pool_last_health_check_age_ms` (when a check has run),
+`zent_pool_prepare_total` / `prepare_hit_total` / `prepare_miss_total` /
+`statement_evict_total{reason="capacity"|"invalidation"}` from the pooled
+prepared-statement cache, and `zent_slow_query_total` / `zent_slow_query_ms_*`
+from `onSlowQuery` (set `slow_query_threshold_ms` to enable). `zent_pool_borrow_hold_ms_*`
+comes from `Metrics.onBorrowHold` and measures how long a connection was held
+from borrow to release (statement-scoped borrows show sub-millisecond holds; a
+long tail points at a `Lease` held across slow work or leaked). Compatible with zmodu
 `PrometheusMetrics` (serve the text, or copy into the registry). Distinguish
 `PoolExhausted` vs `PoolWaitTimeout` vs other via
 `zent_pool_error_total{kind=…}`. For a `ReadWritePool` / `PoolSet` member use
 `writePrometheusLabeled` with `Labels{ .pool, .role, .replica, .shard }` so
-slow replicas and shards show up as separate series.
+slow replicas and shards show up as separate series. The cache counters are
+summed across connections still open in the pool (`pool.stats()`), so they
+reflect what the current connections have reused.
+
+**Per-request query accounting.** Attach a `sql_driver.QueryStats` to any
+builder with `withStats(&stats)` (or call `leaseCtx(&ctx)` / `beginTxCtx(&ctx)`
+with `ctx.stats = &stats`). `queries`, `execs`, `query_us`, `wait_us` and
+`tx_begin` / `tx_commit` / `tx_rollback` update in place while the request runs;
+read `stats.statementCount()` at the end to emit `zent_queries_per_request` or
+`zent_query_duration_seconds`, and `stats.wait_us` to separate pool wait from
+database time. This is how you see "one request issued N SQL statements"
+without instrumenting every builder or re-parsing logs.
+
+**Paginated lists.** `QueryBuilder.paged(page, page_size)` uses a single
+`SELECT … COUNT(*) OVER() AS __zent_total … LIMIT ? OFFSET ?` for eligible
+single-table queries (no join/aggregate/group/distinct/having/modify/row lock),
+returning
+`PagedResult{ items, total }` from one round trip. Shapes that cannot share the
+row set, and an empty page past the first, fall back to `Count()` for the exact
+total. Window functions require PostgreSQL, SQLite >= 3.25 or MySQL >= 8.0 /
+MariaDB >= 10.2.
 
 ```zig
 var pool = try ConnPool(SQLiteDriver).init(allocator, .{
@@ -2111,6 +2141,11 @@ failures, memory leaks, and multi-tenant leaks in application code.
     emit `SMALLSERIAL`.
   - SQLite `AUTOINCREMENT` is only emitted for `INTEGER PRIMARY KEY` (never
     `INT`), and non-`INTEGER` PKs (UUID/String) emit explicit `NOT NULL`.
+- **Online DDL / zero-downtime migrations:** see [`ONLINE_DDL.md`](ONLINE_DDL.md)
+  for what the migration layer guarantees (advisory lock, dry-run, per-statement
+  savepoints on PostgreSQL/SQLite, fail-safe opt-in flags), what it leaves to
+  you (`CONCURRENTLY`, `ALGORITHM=…`, expand/contract, backfills), and the
+  dialect notes for PostgreSQL, MySQL/MariaDB and SQLite.
 - **Portable pagination without `LIMIT`:** Calling `.Offset(n)` without
   `.Limit(...)` is safe across all three dialects — zent emits `LIMIT -1` on
   SQLite and `LIMIT 18446744073709551615` on MySQL/MariaDB.

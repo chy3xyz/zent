@@ -49,6 +49,8 @@ zig build
 
 ```bash
 zig build test
+zig build test -Dtest-filter=pool          # only tests whose name contains "pool"
+zig build test -Dtest-filter=pool -Dtest-filter=cache  # repeatable: OR match
 ```
 
 ### 运行示例

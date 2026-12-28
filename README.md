@@ -172,6 +172,7 @@ defer allocator.free(doc);
 git clone https://github.com/chy3xyz/zent.git && cd zent
 
 zig build test            # 820+ unit tests (0 leaks enforced)
+zig build test -Dtest-filter=pool  # narrow by test-name substring (repeatable)
 zig build run-start       # Schema introspection + CRUD smoke test
 zig build run-complex     # E-commerce demo with advanced SQL
 zig build run-pool        # Connection-pool demo
@@ -338,6 +339,7 @@ Most of a consumer's **first** build is `translate-c` over C driver headers (one
 | Guide | Description |
 |---|---|
 | [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) | Production patterns, raw-SQL scoping, multi-dialect pitfalls |
+| [docs/ONLINE_DDL.md](docs/ONLINE_DDL.md) | Online DDL, expand/contract migrations, dialect lock caveats |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layer DAG map and memory ownership contract |
 | [docs/UPGRADING.md](docs/UPGRADING.md) | Version-by-version migration guide |
 | [docs/RELEASING.md](docs/RELEASING.md) | Release vs. snapshot tag workflow |

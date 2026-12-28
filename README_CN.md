@@ -172,6 +172,7 @@ defer allocator.free(doc);
 git clone https://github.com/chy3xyz/zent.git && cd zent
 
 zig build test            # 820+ 单元测试（强制零泄漏）
+zig build test -Dtest-filter=pool  # 按测试名子串过滤（可重复）
 zig build run-start       # Schema 内省 + CRUD 冒烟测试
 zig build run-complex     # 电商高级 SQL 演示
 zig build run-pool        # 连接池演示
@@ -315,6 +316,7 @@ XCOMPILE_ROOT=/path/to/sysroot zig build -Dtarget=aarch64-linux-gnu
 | 文档 | 说明 |
 |---|---|
 | [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) | 生产最佳实践、原生 SQL 作用域与跨方言避坑指南 |
+| [docs/ONLINE_DDL.md](docs/ONLINE_DDL.md) | 在线 DDL、expand/contract 迁移与各数据库锁行为 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层 DAG 架构图与内存所有权契约 |
 | [docs/UPGRADING.md](docs/UPGRADING.md) | 跨版本升级指南 |
 | [docs/RELEASING.md](docs/RELEASING.md) | 正式版与快照 tag 发版规范 |

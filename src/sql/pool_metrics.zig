@@ -26,6 +26,14 @@ const std = @import("std");
 /// last cumulative bucket. Matches common RED latency buckets for pool waits.
 pub const wait_bucket_ms = [_]u32{ 5, 10, 25, 50, 100, 250, 500, 1_000, 2_000, 5_000 };
 
+/// Upper bounds (ms) for the borrow-hold histogram (borrow to release).
+/// `+Inf` is implicit. Starts at 1 ms because most statement-scoped borrows
+/// are sub-millisecond; the long tail is where a leaked `Lease` shows up.
+pub const hold_bucket_ms = [_]u32{ 1, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000 };
+
+/// Upper bounds (ms) for the slow-query duration histogram. `+Inf` is implicit.
+pub const slow_query_bucket_ms = [_]u32{ 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000 };
+
 /// Extra Prometheus labels for a pool scrape (issue #7). `pool` is required;
 /// `role` / `replica` / `shard` distinguish primary vs replica-N vs shard-N
 /// when scraping a `ReadWritePool` or `PoolSet`.
@@ -83,14 +91,35 @@ pub const PoolStatsSnapshot = struct {
     waiters: usize = 0,
     exhausted_total: u64 = 0,
     oldest_borrow_ms: i64 = 0,
+    ping_total: u64 = 0,
+    last_health_check_age_ms: ?i64 = null,
+    cache_hits: usize = 0,
+    cache_misses: usize = 0,
+    cache_taken_misses: usize = 0,
+    cache_prepares: usize = 0,
+    cache_evictions: usize = 0,
+    cache_invalidations: usize = 0,
+    cache_oversized_bypass: usize = 0,
+    cache_uncached_inserts: usize = 0,
 
     pub fn from(stats: anytype) PoolStatsSnapshot {
+        const T = @TypeOf(stats);
         return .{
             .in_use = stats.in_use,
             .available = stats.available,
             .waiters = stats.waiters,
             .exhausted_total = stats.exhausted_total,
             .oldest_borrow_ms = stats.oldest_borrow_ms,
+            .ping_total = if (comptime @hasField(T, "ping_total")) stats.ping_total else 0,
+            .last_health_check_age_ms = if (comptime @hasField(T, "last_health_check_age_ms")) stats.last_health_check_age_ms else null,
+            .cache_hits = if (comptime @hasField(T, "cache_hits")) stats.cache_hits else 0,
+            .cache_misses = if (comptime @hasField(T, "cache_misses")) stats.cache_misses else 0,
+            .cache_taken_misses = if (comptime @hasField(T, "cache_taken_misses")) stats.cache_taken_misses else 0,
+            .cache_prepares = if (comptime @hasField(T, "cache_prepares")) stats.cache_prepares else 0,
+            .cache_evictions = if (comptime @hasField(T, "cache_evictions")) stats.cache_evictions else 0,
+            .cache_invalidations = if (comptime @hasField(T, "cache_invalidations")) stats.cache_invalidations else 0,
+            .cache_oversized_bypass = if (comptime @hasField(T, "cache_oversized_bypass")) stats.cache_oversized_bypass else 0,
+            .cache_uncached_inserts = if (comptime @hasField(T, "cache_uncached_inserts")) stats.cache_uncached_inserts else 0,
         };
     }
 };
@@ -127,12 +156,21 @@ pub const Bridge = struct {
     borrow_wait_ms_sum: u64 = 0,
     /// Cumulative counts per `wait_bucket_ms` entry, then one `+Inf` slot.
     wait_buckets: [wait_bucket_ms.len + 1]u64 = @splat(0),
+    /// Completed borrows observed through `Metrics.onBorrowHold`.
+    hold_total: u64 = 0,
+    hold_ms_sum: u64 = 0,
+    /// Cumulative counts per `hold_bucket_ms` entry, then one `+Inf` slot.
+    hold_buckets: [hold_bucket_ms.len + 1]u64 = @splat(0),
+    slow_query_total: u64 = 0,
+    slow_query_ms_sum: u64 = 0,
+    /// Cumulative counts per `slow_query_bucket_ms` entry, then `+Inf`.
+    slow_buckets: [slow_query_bucket_ms.len + 1]u64 = @splat(0),
 
     /// Build the pool's `Metrics` hooks pointing at this bridge. `MetricsT` is
     /// `ConnPool(D).Metrics` — each pool instantiation has its own type alias
     /// with the same shape.
     pub fn metrics(self: *Bridge, comptime MetricsT: type) MetricsT {
-        return .{
+        var m: MetricsT = .{
             .onBorrow = struct {
                 fn f(ctx: ?*anyopaque, wait_ms: u32) void {
                     const b: *Bridge = @ptrCast(@alignCast(ctx));
@@ -159,6 +197,24 @@ pub const Bridge = struct {
             }.f,
             .context = self,
         };
+        if (comptime @hasField(MetricsT, "onBorrowHold")) {
+            m.onBorrowHold = struct {
+                fn f(ctx: ?*anyopaque, hold_ms: u32) void {
+                    const b: *Bridge = @ptrCast(@alignCast(ctx));
+                    b.recordHold(hold_ms);
+                }
+            }.f;
+        }
+        if (comptime @hasField(MetricsT, "onSlowQuery")) {
+            m.onSlowQuery = struct {
+                fn f(ctx: ?*anyopaque, sql_text: []const u8, elapsed_ms: u64) void {
+                    _ = sql_text;
+                    const b: *Bridge = @ptrCast(@alignCast(ctx));
+                    b.recordSlowQuery(elapsed_ms);
+                }
+            }.f;
+        }
+        return m;
     }
 
     fn recordBorrow(self: *Bridge, wait_ms: u32) void {
@@ -194,6 +250,28 @@ pub const Bridge = struct {
         if (err == error.PoolWaitTimeout) self.wait_timeout_total += 1;
     }
 
+    fn recordSlowQuery(self: *Bridge, elapsed_ms: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.slow_query_total += 1;
+        self.slow_query_ms_sum += elapsed_ms;
+        inline for (slow_query_bucket_ms, 0..) |bound, i| {
+            if (elapsed_ms <= bound) self.slow_buckets[i] += 1;
+        }
+        self.slow_buckets[slow_query_bucket_ms.len] += 1;
+    }
+
+    fn recordHold(self: *Bridge, hold_ms: u32) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.hold_total += 1;
+        self.hold_ms_sum += hold_ms;
+        inline for (hold_bucket_ms, 0..) |bound, i| {
+            if (hold_ms <= bound) self.hold_buckets[i] += 1;
+        }
+        self.hold_buckets[hold_bucket_ms.len] += 1;
+    }
+
     const Snapshot = struct {
         borrow_total: u64,
         release_total: u64,
@@ -203,6 +281,12 @@ pub const Bridge = struct {
         wait_timeout_total: u64,
         borrow_wait_ms_sum: u64,
         wait_buckets: [wait_bucket_ms.len + 1]u64,
+        hold_total: u64,
+        hold_ms_sum: u64,
+        hold_buckets: [hold_bucket_ms.len + 1]u64,
+        slow_query_total: u64,
+        slow_query_ms_sum: u64,
+        slow_buckets: [slow_query_bucket_ms.len + 1]u64,
     };
 
     fn snapshot(self: *const Bridge) Snapshot {
@@ -218,6 +302,12 @@ pub const Bridge = struct {
             .wait_timeout_total = self.wait_timeout_total,
             .borrow_wait_ms_sum = self.borrow_wait_ms_sum,
             .wait_buckets = self.wait_buckets,
+            .hold_total = self.hold_total,
+            .hold_ms_sum = self.hold_ms_sum,
+            .hold_buckets = self.hold_buckets,
+            .slow_query_total = self.slow_query_total,
+            .slow_query_ms_sum = self.slow_query_ms_sum,
+            .slow_buckets = self.slow_buckets,
         };
     }
 
@@ -239,8 +329,8 @@ pub const Bridge = struct {
 };
 
 /// Render OpenMetrics 1.0 / Prometheus 0.0.4 text exposition for multiple pools
-/// in a single scrape: each of the 10 metric families emits ONE `# HELP` and
-/// ONE `# TYPE` header followed by every entry's samples for that family.
+/// in a single scrape: every metric family emits ONE `# HELP` and ONE `# TYPE`
+/// header followed by all entries' samples for that family.
 /// Streams labels directly to `w` with no fixed buffer length cap.
 pub fn writePrometheusAll(w: *std.Io.Writer, entries: []const ScrapeEntry) !void {
     if (entries.len == 0) return;
@@ -275,6 +365,59 @@ pub fn writePrometheusAll(w: *std.Io.Writer, entries: []const ScrapeEntry) !void
         try w.writeAll("zent_pool_oldest_borrow_ms{");
         try entry.labels.writeTo(w);
         try w.print("}} {d}\n", .{entry.stats.oldest_borrow_ms});
+    }
+
+    try w.writeAll("# HELP zent_pool_ping_total Health-check pings issued by the pool\n");
+    try w.writeAll("# TYPE zent_pool_ping_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_ping_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{entry.stats.ping_total});
+    }
+
+    try w.writeAll("# HELP zent_pool_last_health_check_age_ms Age of the newest successful health check\n");
+    try w.writeAll("# TYPE zent_pool_last_health_check_age_ms gauge\n");
+    for (entries) |entry| {
+        if (entry.stats.last_health_check_age_ms) |age_ms| {
+            try w.writeAll("zent_pool_last_health_check_age_ms{");
+            try entry.labels.writeTo(w);
+            try w.print("}} {d}\n", .{age_ms});
+        }
+    }
+
+    try w.writeAll("# HELP zent_pool_prepare_total Prepared statements created on cache misses\n");
+    try w.writeAll("# TYPE zent_pool_prepare_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_prepare_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{entry.stats.cache_prepares});
+    }
+
+    try w.writeAll("# HELP zent_pool_prepare_hit_total Prepared-statement cache hits\n");
+    try w.writeAll("# TYPE zent_pool_prepare_hit_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_prepare_hit_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{entry.stats.cache_hits});
+    }
+
+    try w.writeAll("# HELP zent_pool_prepare_miss_total Prepared-statement cache misses (cold + contended)\n");
+    try w.writeAll("# TYPE zent_pool_prepare_miss_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_prepare_miss_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{entry.stats.cache_misses + entry.stats.cache_taken_misses});
+    }
+
+    try w.writeAll("# HELP zent_pool_statement_evict_total Prepared statements evicted, by reason\n");
+    try w.writeAll("# TYPE zent_pool_statement_evict_total counter\n");
+    for (entries) |entry| {
+        try w.writeAll("zent_pool_statement_evict_total{");
+        try entry.labels.writeTo(w);
+        try w.print(",reason=\"capacity\"}} {d}\n", .{entry.stats.cache_evictions});
+        try w.writeAll("zent_pool_statement_evict_total{");
+        try entry.labels.writeTo(w);
+        try w.print(",reason=\"invalidation\"}} {d}\n", .{entry.stats.cache_invalidations});
     }
 
     // Prefer the live pool counter for exhausted (survives bridge reset);
@@ -350,6 +493,55 @@ pub fn writePrometheusAll(w: *std.Io.Writer, entries: []const ScrapeEntry) !void
         try entry.labels.writeTo(w);
         try w.print("}} {d}\n", .{snap.borrow_total});
     }
+
+    try w.writeAll("# HELP zent_pool_borrow_hold_ms How long a borrowed connection was held (borrow to release)\n");
+    try w.writeAll("# TYPE zent_pool_borrow_hold_ms histogram\n");
+    for (entries) |entry| {
+        const snap = entry.bridge.snapshot();
+        inline for (hold_bucket_ms, 0..) |bound, i| {
+            try w.writeAll("zent_pool_borrow_hold_ms_bucket{");
+            try entry.labels.writeTo(w);
+            try w.print(",le=\"{d}\"}} {d}\n", .{ bound, snap.hold_buckets[i] });
+        }
+        try w.writeAll("zent_pool_borrow_hold_ms_bucket{");
+        try entry.labels.writeTo(w);
+        try w.print(",le=\"+Inf\"}} {d}\n", .{snap.hold_buckets[hold_bucket_ms.len]});
+        try w.writeAll("zent_pool_borrow_hold_ms_sum{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{snap.hold_ms_sum});
+        try w.writeAll("zent_pool_borrow_hold_ms_count{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{snap.hold_total});
+    }
+
+    try w.writeAll("# HELP zent_slow_query_total Queries exceeding the slow-query threshold\n");
+    try w.writeAll("# TYPE zent_slow_query_total counter\n");
+    for (entries) |entry| {
+        const snap = entry.bridge.snapshot();
+        try w.writeAll("zent_slow_query_total{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{snap.slow_query_total});
+    }
+
+    try w.writeAll("# HELP zent_slow_query_ms Slow query duration\n");
+    try w.writeAll("# TYPE zent_slow_query_ms histogram\n");
+    for (entries) |entry| {
+        const snap = entry.bridge.snapshot();
+        inline for (slow_query_bucket_ms, 0..) |bound, i| {
+            try w.writeAll("zent_slow_query_ms_bucket{");
+            try entry.labels.writeTo(w);
+            try w.print(",le=\"{d}\"}} {d}\n", .{ bound, snap.slow_buckets[i] });
+        }
+        try w.writeAll("zent_slow_query_ms_bucket{");
+        try entry.labels.writeTo(w);
+        try w.print(",le=\"+Inf\"}} {d}\n", .{snap.slow_buckets[slow_query_bucket_ms.len]});
+        try w.writeAll("zent_slow_query_ms_sum{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{snap.slow_query_ms_sum});
+        try w.writeAll("zent_slow_query_ms_count{");
+        try entry.labels.writeTo(w);
+        try w.print("}} {d}\n", .{snap.slow_query_total});
+    }
 }
 
 const testing = std.testing;
@@ -359,6 +551,7 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
     const MetricsT = struct {
         onBorrow: ?*const fn (ctx: ?*anyopaque, wait_ms: u32) void = null,
         onRelease: ?*const fn (ctx: ?*anyopaque) void = null,
+        onBorrowHold: ?*const fn (ctx: ?*anyopaque, hold_ms: u32) void = null,
         onWait: ?*const fn (ctx: ?*anyopaque) void = null,
         onError: ?*const fn (ctx: ?*anyopaque, err: anyerror) void = null,
         onSlowQuery: ?*const fn (ctx: ?*anyopaque, sql: []const u8, elapsed_ms: u64) void = null,
@@ -369,8 +562,12 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
     m.onBorrow.?(m.context, 30);
     m.onBorrow.?(m.context, 3_000);
     m.onRelease.?(m.context);
+    m.onBorrowHold.?(m.context, 0);
+    m.onBorrowHold.?(m.context, 7);
+    m.onBorrowHold.?(m.context, 2_500);
     m.onError.?(m.context, error.PoolExhausted);
     m.onError.?(m.context, error.PoolWaitTimeout);
+    m.onSlowQuery.?(m.context, "SELECT 1", 42);
 
     const FakeStats = struct {
         in_use: usize = 2,
@@ -378,6 +575,14 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
         waiters: usize = 0,
         exhausted_total: u64 = 9,
         oldest_borrow_ms: i64 = 1500,
+        ping_total: u64 = 7,
+        last_health_check_age_ms: ?i64 = 1234,
+        cache_hits: usize = 10,
+        cache_misses: usize = 3,
+        cache_taken_misses: usize = 1,
+        cache_prepares: usize = 4,
+        cache_evictions: usize = 2,
+        cache_invalidations: usize = 5,
     };
 
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -389,6 +594,20 @@ test "Bridge records borrow wait buckets and renders prometheus text" {
     try testing.expect(std.mem.indexOf(u8, text, "kind=\"exhausted\"} 1") != null);
     try testing.expect(std.mem.indexOf(u8, text, "kind=\"wait_timeout\"} 1") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_wait_ms_count{pool=\"write\"} 3") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_hold_ms_bucket{pool=\"write\",le=\"1\"} 1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_hold_ms_bucket{pool=\"write\",le=\"10\"} 2") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_hold_ms_bucket{pool=\"write\",le=\"+Inf\"} 3") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_hold_ms_sum{pool=\"write\"} 2507") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_borrow_hold_ms_count{pool=\"write\"} 3") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_ping_total{pool=\"write\"} 7") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_last_health_check_age_ms{pool=\"write\"} 1234") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_total{pool=\"write\"} 4") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_hit_total{pool=\"write\"} 10") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_prepare_miss_total{pool=\"write\"} 4") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_statement_evict_total{pool=\"write\",reason=\"capacity\"} 2") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_pool_statement_evict_total{pool=\"write\",reason=\"invalidation\"} 5") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_slow_query_total{pool=\"write\"} 1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zent_slow_query_ms_count{pool=\"write\"} 1") != null);
 
     var aw2: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw2.deinit();
@@ -475,6 +694,14 @@ test "writePrometheusAll emits each metric family header once and groups multi-p
         "zent_pool_wait_total",
         "zent_pool_error_total",
         "zent_pool_borrow_wait_ms",
+        "zent_pool_borrow_hold_ms",
+        "zent_pool_ping_total",
+        "zent_pool_prepare_total",
+        "zent_pool_prepare_hit_total",
+        "zent_pool_prepare_miss_total",
+        "zent_pool_statement_evict_total",
+        "zent_slow_query_total",
+        "zent_slow_query_ms",
     };
 
     for (families) |family| {

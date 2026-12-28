@@ -63,8 +63,8 @@ pub fn CrudService(
             return @field(self.client.predicates, info.pk_field ++ "EQ")(.{ .int = id });
         }
 
-        /// Paged list scoped to the tenant (zent paged(): one count + one
-        /// limit/offset). Caller `defer result.deinit()`.
+        /// Paged list scoped to the tenant (zent paged(): one windowed query
+        /// where eligible, or Count + All otherwise). Caller `defer result.deinit()`.
         pub fn list(self: *Self, tenant_id: i64, page: usize, size: usize) !PagedResult {
             var q = self.client.Query();
             defer q.deinit();

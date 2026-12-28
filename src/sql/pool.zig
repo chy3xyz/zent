@@ -74,6 +74,12 @@ pub fn ConnPool(comptime D: type) type {
             onBorrow: ?*const fn (ctx: ?*anyopaque, wait_ms: u32) void = null,
             /// Called when a connection is released back to the pool.
             onRelease: ?*const fn (ctx: ?*anyopaque) void = null,
+            /// Called when a borrow ends (normal return or max-lifetime
+            /// eviction), with how long the caller held the connection in
+            /// milliseconds (from borrow to `release`). Same points as
+            /// `onRelease`; useful for separating a long-held `Lease` from a
+            /// long query (`zent_pool_borrow_hold_ms`).
+            onBorrowHold: ?*const fn (ctx: ?*anyopaque, hold_ms: u32) void = null,
             /// Called when a caller starts waiting for an available connection.
             /// Fires at most once per `borrow`, after the pool mutex is
             /// released, and only when `max_wait_ms > 0` actually blocks the
@@ -100,12 +106,12 @@ pub fn ConnPool(comptime D: type) type {
             /// `asDriver()` borrows per statement, so a request pays this ping
             /// once per statement. Hold a `Lease` for the request to pay it once.
             health_check_on_borrow: bool = true,
-            /// Minimum age (seconds) between health-check pings for the same
-            /// connection when `health_check_on_borrow` is true. 0 = ping on
-            /// every borrow (legacy). A positive value pings only when the
-            /// connection has not been checked within this many seconds — with
-            /// a request-scoped `Lease` that removes one round trip per request
-            /// on hot paths (measured ~+20% throughput on PostgreSQL).
+            /// Minimum age (milliseconds) between health-check pings for the
+            /// same connection when `health_check_on_borrow` is true. 0 = ping
+            /// on every borrow (legacy). A positive value pings only when the
+            /// connection has not been checked within this many milliseconds —
+            /// with a request-scoped `Lease` that removes one round trip per
+            /// request on hot paths (measured ~+20% throughput on PostgreSQL).
             health_check_interval_ms: u64 = 0,
             /// Attach the driver's prepared-statement cache when the pool opens
             /// a connection. **On by default** for pooled connections: the same
@@ -196,6 +202,11 @@ pub fn ConnPool(comptime D: type) type {
                     .max_connections = 16,
                     .max_wait_ms = 2_000,
                     .health_check_on_borrow = true,
+                    // One borrow per request (Lease) no longer needs a ping
+                    // round trip on every request; a connection checked within
+                    // the last 5s is handed out without one. Set 0 to restore
+                    // ping-every-borrow, or tune per deployment.
+                    .health_check_interval_ms = 5_000,
                     .max_idle_secs = 300,
                     .max_lifetime_secs = 3_600,
                     .max_retries = 3,
@@ -236,6 +247,9 @@ pub fn ConnPool(comptime D: type) type {
             /// deriving it from a null would mean reading the clock at every
             /// status call.
             borrowed_at: ?i64,
+            /// Monotonic timestamp (ns) of the borrower hand-off, for the
+            /// borrow-hold histogram. Paired with `borrowed_at`; 0 while idle.
+            borrowed_mono_ns: i64 = 0,
             /// Wall-clock seconds of the last successful health-check ping.
             /// Only consulted when `Options.health_check_interval_ms > 0`.
             last_health_check_at: i64 = 0,
@@ -269,6 +283,9 @@ pub fn ConnPool(comptime D: type) type {
         /// the mutex (see `borrow`'s failure tail), which is also where `stats`
         /// reads it.
         exhausted_total: u64 = 0,
+        /// Health-check pings performed by this pool (see `Stats.ping_total`).
+        /// Atomic because the ping itself runs outside the pool mutex.
+        ping_total: std.atomic.Value(u64) = .init(0),
         /// Why the most recent borrow attempt produced nothing. `tryBorrowNoLock`
         /// can fail for reasons that are *not* exhaustion — a refused connection,
         /// bad credentials, OOM — and folding all of them into `PoolExhausted`
@@ -548,6 +565,7 @@ pub fn ConnPool(comptime D: type) type {
                 // warm-up and reused connections as well as newly-opened ones.
                 entry.idle_since = null;
                 entry.borrowed_at = unixTimestamp();
+                entry.borrowed_mono_ns = driver.monotonicNs();
                 return .{ .entry = entry };
             }
         }
@@ -563,6 +581,13 @@ pub fn ConnPool(comptime D: type) type {
         /// `available` and only its borrower can reach it, while `reapIdle` /
         /// `pingIdle` only look at entries still in `available` and `release`
         /// only accepts a pointer its own borrower holds.
+        /// Ping a pooled connection and count it in `Stats.ping_total`. Runs
+        /// outside the pool mutex at every call site.
+        fn pingConnection(self: *Self, conn: *D) driver.Error!void {
+            _ = self.ping_total.fetchAdd(1, .monotonic);
+            return conn.asDriver().ping();
+        }
+
         fn tryBorrowNoLock(self: *Self, want_open: *bool, last_error: *?anyerror) ?*PooledEntry {
             const io = self.io;
             var doomed: std.ArrayListUnmanaged(*PooledEntry) = .empty;
@@ -618,7 +643,7 @@ pub fn ConnPool(comptime D: type) type {
                 }
 
                 self.mutex.unlock(io);
-                const checked = selected.conn.asDriver().ping();
+                const checked = self.pingConnection(&selected.conn);
                 self.mutex.lockUncancelable(io);
 
                 if (checked) |_| {
@@ -690,6 +715,7 @@ pub fn ConnPool(comptime D: type) type {
                 .created_at = unixTimestamp(),
                 .idle_since = null,
                 .borrowed_at = unixTimestamp(),
+                .borrowed_mono_ns = driver.monotonicNs(),
             };
             self.all.append(self.allocator, entry) catch {
                 self.last_attempt_error = error.OutOfMemory;
@@ -703,7 +729,9 @@ pub fn ConnPool(comptime D: type) type {
             self.mutex.unlock(io);
 
             if (ping) {
-                if (entry.conn.asDriver().ping()) |_| {} else |err| {
+                if (self.pingConnection(&entry.conn)) |_| {
+                    entry.last_health_check_at = unixTimestamp();
+                } else |err| {
                     self.mutex.lockUncancelable(io);
                     const doomed = self.unlinkConnection(entry);
                     self.last_attempt_error = err;
@@ -1117,6 +1145,7 @@ pub fn ConnPool(comptime D: type) type {
             // released so it can safely re-enter the pool.
             var notify_release = false;
             var to_destroy: ?*PooledEntry = null;
+            var hold_ms: u32 = 0;
 
             self.mutex.lockUncancelable(io);
             if (self.closed) {
@@ -1148,6 +1177,11 @@ pub fn ConnPool(comptime D: type) type {
                 self.mutex.unlock(io);
                 return;
             }
+            // Snapshot the hold duration before any release-path round trips
+            // (leak ROLLBACK / session reset); the histogram measures how long
+            // the caller held the connection, not how long cleanup took.
+            const held_ns = driver.monotonicNs() -| entry.borrowed_mono_ns;
+            hold_ms = @intCast(@min(@divTrunc(held_ns, std.time.ns_per_ms), std.math.maxInt(u32)));
             entry.borrowed_at = null;
 
             // 连接已死（Lost connection）→ 直接关闭丢弃，不再回池复用；
@@ -1266,6 +1300,7 @@ pub fn ConnPool(comptime D: type) type {
             if (to_destroy) |e| self.destroyConnection(e);
             if (notify_release) {
                 if (self.options.metrics.onRelease) |cb| cb(self.options.metrics.context);
+                if (self.options.metrics.onBorrowHold) |cb| cb(self.options.metrics.context, hold_ms);
             }
         }
 
@@ -1420,6 +1455,27 @@ pub fn ConnPool(comptime D: type) type {
             /// a borrower that never released — the shape a consumer saw as
             /// "connections slowly get used up after requests time out".
             oldest_borrow_ms: i64,
+            /// Health-check pings issued by the pool since creation: borrow-path
+            /// checks, new-connection checks, idle sweeps and explicit
+            /// `asDriver().ping()` calls. Compare against `borrow_total` to see
+            /// whether `health_check_interval_ms` is suppressing pings.
+            ping_total: u64 = 0,
+            /// Milliseconds since the newest successful health-check ping, or
+            /// `null` when no pooled connection has been checked yet.
+            last_health_check_age_ms: ?i64 = null,
+            /// Prepared-statement cache counters summed across every connection
+            /// in the pool. Zero when the driver has no cache (`cacheStats`).
+            cache_hits: usize = 0,
+            cache_misses: usize = 0,
+            cache_taken_misses: usize = 0,
+            cache_prepares: usize = 0,
+            cache_evictions: usize = 0,
+            cache_invalidations: usize = 0,
+            cache_oversized_bypass: usize = 0,
+            cache_uncached_inserts: usize = 0,
+            cache_returned: usize = 0,
+            cache_stale_returns: usize = 0,
+            cache_released_uncached: usize = 0,
             closed: bool,
         };
 
@@ -1427,6 +1483,42 @@ pub fn ConnPool(comptime D: type) type {
             const io = self.io;
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
+            var newest_check: i64 = 0;
+            var cache_hits: usize = 0;
+            var cache_misses: usize = 0;
+            var cache_taken_misses: usize = 0;
+            var cache_prepares: usize = 0;
+            var cache_evictions: usize = 0;
+            var cache_invalidations: usize = 0;
+            var cache_oversized_bypass: usize = 0;
+            var cache_uncached_inserts: usize = 0;
+            var cache_returned: usize = 0;
+            var cache_stale_returns: usize = 0;
+            var cache_released_uncached: usize = 0;
+            for (self.all.items) |entry| {
+                if (entry.last_health_check_at > newest_check) newest_check = entry.last_health_check_at;
+                if (comptime @hasDecl(D, "cacheStats")) {
+                    if (entry.conn.cacheStats()) |cs| {
+                        const CS = @TypeOf(cs);
+                        cache_hits += cs.hits;
+                        cache_misses += cs.misses;
+                        cache_taken_misses += cs.taken_misses;
+                        cache_prepares += cs.prepares;
+                        cache_evictions += cs.evictions;
+                        cache_invalidations += cs.invalidations;
+                        cache_oversized_bypass += if (comptime @hasField(CS, "oversized_bypass")) cs.oversized_bypass else 0;
+                        cache_uncached_inserts += if (comptime @hasField(CS, "uncached_inserts")) cs.uncached_inserts else 0;
+                        cache_returned += if (comptime @hasField(CS, "returned")) cs.returned else 0;
+                        cache_stale_returns += if (comptime @hasField(CS, "stale_returns")) cs.stale_returns else 0;
+                        cache_released_uncached += if (comptime @hasField(CS, "released_uncached")) cs.released_uncached else 0;
+                    }
+                }
+            }
+            const now = unixTimestamp();
+            const last_age_ms: ?i64 = if (newest_check != 0)
+                @max(@as(i64, 0), now - newest_check) * 1000
+            else
+                null;
             return .{
                 .total = self.all.items.len,
                 .in_use = self.all.items.len - self.available.items.len,
@@ -1434,6 +1526,19 @@ pub fn ConnPool(comptime D: type) type {
                 .waiters = self.wait_tickets.items.len,
                 .exhausted_total = self.exhausted_total,
                 .oldest_borrow_ms = self.oldestBorrowMsNoLock(),
+                .ping_total = self.ping_total.load(.monotonic),
+                .last_health_check_age_ms = last_age_ms,
+                .cache_hits = cache_hits,
+                .cache_misses = cache_misses,
+                .cache_taken_misses = cache_taken_misses,
+                .cache_prepares = cache_prepares,
+                .cache_evictions = cache_evictions,
+                .cache_invalidations = cache_invalidations,
+                .cache_oversized_bypass = cache_oversized_bypass,
+                .cache_uncached_inserts = cache_uncached_inserts,
+                .cache_returned = cache_returned,
+                .cache_stale_returns = cache_stale_returns,
+                .cache_released_uncached = cache_released_uncached,
                 .closed = self.closed,
             };
         }
@@ -1491,7 +1596,7 @@ pub fn ConnPool(comptime D: type) type {
                 // Out of `available`, still in `all` — same shape as a borrow.
                 self.mutex.unlock(io);
 
-                const ok = entry.conn.asDriver().ping();
+                const ok = self.pingConnection(&entry.conn);
 
                 self.mutex.lockUncancelable(io);
                 if (self.closed) {
@@ -1501,6 +1606,7 @@ pub fn ConnPool(comptime D: type) type {
                     break;
                 }
                 if (ok) |_| {
+                    entry.last_health_check_at = unixTimestamp();
                     if (self.available.append(self.allocator, entry)) |_| {
                         healthy += 1;
                         // Wake any borrower that parked while this entry was
@@ -1560,8 +1666,13 @@ pub fn ConnPool(comptime D: type) type {
             conn: ?*D,
 
             /// Driver view of the leased connection. Invalid after `release`.
+            ///
+            /// The returned view forwards every operation to the leased
+            /// connection and, when the caller passes an `ExecutionContext`
+            /// carrying `stats`, updates that `QueryStats` for statement counts,
+            /// query duration and transaction begin/commit/rollback.
             pub fn asDriver(self: *const Lease) driver.Driver {
-                return self.conn.?.asDriver();
+                return .{ .ptr = @constCast(self), .vtable = &lease_vtable };
             }
 
             /// Return the connection to the pool. Safe to call twice.
@@ -1570,11 +1681,174 @@ pub fn ConnPool(comptime D: type) type {
                 self.conn = null;
                 self.pool.release(conn);
             }
+
+            fn inner(self: *const Lease) driver.Driver {
+                return self.conn.?.asDriver();
+            }
+
+            const lease_vtable = driver.Driver.VTable{
+                .exec = leaseExec,
+                .query = leaseQuery,
+                .prepareCheck = leasePrepareCheck,
+                .beginTx = leaseBeginTx,
+                .beginTxCtx = leaseBeginTxCtx,
+                .close = leaseClose,
+                .dialect = leaseDialect,
+                .ping = leasePing,
+                .inTransaction = leaseInTransaction,
+                .beginSavepoint = leaseBeginSavepoint,
+            };
+
+            fn leaseExec(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Result {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                const d = self.inner();
+                const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
+                if (qstats) |st| {
+                    st.execs += 1;
+                    const start = driver.monotonicNs();
+                    const res = d.execCtx(ctx, sql_text, args);
+                    st.query_us += elapsedUsSince(start);
+                    return res;
+                }
+                return d.execCtx(ctx, sql_text, args);
+            }
+
+            fn leaseQuery(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Rows {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                const d = self.inner();
+                const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
+                if (qstats) |st| {
+                    st.queries += 1;
+                    const start = driver.monotonicNs();
+                    const res = d.queryCtx(ctx, sql_text, args);
+                    st.query_us += elapsedUsSince(start);
+                    return res;
+                }
+                return d.queryCtx(ctx, sql_text, args);
+            }
+
+            fn leasePrepareCheck(ptr: *anyopaque, allocator: std.mem.Allocator, sql_text: []const u8, args: []const Value, out: *driver.CheckReport) driver.Error!void {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return self.inner().prepareCheck(allocator, sql_text, args, out);
+            }
+
+            fn leaseBeginTx(ptr: *anyopaque) driver.Error!driver.Tx {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return leaseBeginTxInner(self, null);
+            }
+
+            fn leaseBeginTxCtx(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext) driver.Error!driver.Tx {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return leaseBeginTxInner(self, ctx);
+            }
+
+            const LeaseTx = struct {
+                allocator: std.mem.Allocator,
+                tx: driver.Tx,
+                stats: ?*driver.QueryStats = null,
+                stats_driver: TxStatsDriver = undefined,
+            };
+
+            fn leaseBeginTxInner(self: *Lease, ctx: ?*const driver.ExecutionContext) driver.Error!driver.Tx {
+                const d = self.inner();
+                const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
+                const tx = if (ctx) |cx| try d.beginTxCtx(cx) else try d.beginTx();
+                if (qstats == null) return tx;
+                const wrapper = self.pool.allocator.create(LeaseTx) catch {
+                    tx.rollback() catch {};
+                    tx.deinit();
+                    return error.OutOfMemory;
+                };
+                wrapper.* = .{
+                    .allocator = self.pool.allocator,
+                    .tx = tx,
+                    .stats = qstats,
+                    .stats_driver = .{ .inner = tx.inner, .stats = qstats },
+                };
+                qstats.?.tx_begin += 1;
+                return .{
+                    .inner = .{ .ptr = &wrapper.stats_driver, .vtable = &TxStatsDriver.vtable },
+                    .commitFn = leaseTxCommit,
+                    .rollbackFn = leaseTxRollback,
+                    .deinitFn = leaseTxDeinit,
+                    .savepointFn = if (tx.savepointFn != null) leaseTxSavepoint else null,
+                    .savepointRollbackFn = if (tx.savepointRollbackFn != null) leaseTxSavepointRollback else null,
+                    .savepointReleaseFn = if (tx.savepointReleaseFn != null) leaseTxSavepointRelease else null,
+                    .ptr = wrapper,
+                };
+            }
+
+            fn leaseTxCommit(ptr: *anyopaque) driver.Error!void {
+                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
+                try w.tx.commit();
+                if (w.stats) |st| st.tx_commit += 1;
+            }
+
+            fn leaseTxRollback(ptr: *anyopaque) driver.Error!void {
+                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
+                try w.tx.rollback();
+                if (w.stats) |st| st.tx_rollback += 1;
+            }
+
+            fn leaseTxDeinit(ptr: *anyopaque) void {
+                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
+                w.tx.deinit();
+                w.allocator.destroy(w);
+            }
+
+            fn leaseTxSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!void {
+                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
+                return w.tx.savepointFn.?(w.tx.ptr, name);
+            }
+
+            fn leaseTxSavepointRollback(ptr: *anyopaque, name: []const u8) driver.Error!void {
+                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
+                return w.tx.savepointRollbackFn.?(w.tx.ptr, name);
+            }
+
+            fn leaseTxSavepointRelease(ptr: *anyopaque, name: []const u8) driver.Error!void {
+                const w: *LeaseTx = @ptrCast(@alignCast(ptr));
+                return w.tx.savepointReleaseFn.?(w.tx.ptr, name);
+            }
+
+            fn leaseClose(ptr: *anyopaque) void {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                self.inner().close();
+            }
+
+            fn leaseDialect(ptr: *anyopaque) Dialect {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return self.inner().dialect();
+            }
+
+            fn leasePing(ptr: *anyopaque) driver.Error!void {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return self.inner().ping();
+            }
+
+            fn leaseInTransaction(ptr: *anyopaque) bool {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return self.inner().inTransaction();
+            }
+
+            fn leaseBeginSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!driver.Tx {
+                const self: *Lease = @ptrCast(@alignCast(ptr));
+                return self.inner().beginSavepoint(name);
+            }
         };
 
         /// Borrow one connection and wrap it in a `Lease`.
         pub fn lease(self: *Self) !Lease {
             return .{ .pool = self, .conn = try self.borrow() };
+        }
+
+        /// `lease` bounded by `ctx`: the deadline bounds the borrow wait and
+        /// `ctx.stats.wait_us` records it (including a timed-out wait).
+        /// `ctx = null` behaves as `lease()`.
+        pub fn leaseCtx(self: *Self, ctx: ?*const driver.ExecutionContext) !Lease {
+            const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
+            const conn = try self.borrowWithStats(ctx, qstats);
+            return .{ .pool = self, .conn = conn };
         }
 
         fn borrowForDriver(self: *Self) driver.Error!*D {
@@ -1586,6 +1860,95 @@ pub fn ConnPool(comptime D: type) type {
             conn: *D,
             tx: driver.Tx,
             state: enum { active, committed, rolled_back } = .active,
+            /// Per-request counters captured from the `ExecutionContext` passed
+            /// to `beginTxCtx`; statements through this transaction also flow
+            /// through `tx_stats`.
+            stats: ?*driver.QueryStats = null,
+            tx_stats: TxStatsDriver = undefined,
+        };
+
+        /// Driver wrapper handed to `TxClient` as `tx.inner` so statements run
+        /// inside a pooled transaction are counted in `QueryStats` too.
+        const TxStatsDriver = struct {
+            inner: driver.Driver,
+            stats: ?*driver.QueryStats,
+
+            const vtable = driver.Driver.VTable{
+                .exec = txExec,
+                .query = txQuery,
+                .prepareCheck = txPrepareCheck,
+                .beginTx = txBeginTx,
+                .beginTxCtx = txBeginTxCtx,
+                .close = txClose,
+                .dialect = txDialect,
+                .ping = txPing,
+                .inTransaction = txInTransaction,
+                .beginSavepoint = txBeginSavepoint,
+            };
+
+            fn txExec(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Result {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                if (self.stats) |st| {
+                    st.execs += 1;
+                    const start = driver.monotonicNs();
+                    const res = self.inner.execCtx(ctx, sql_text, args);
+                    st.query_us += elapsedUsSince(start);
+                    return res;
+                }
+                return self.inner.execCtx(ctx, sql_text, args);
+            }
+
+            fn txQuery(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, sql_text: []const u8, args: []const Value) driver.Error!driver.Rows {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                if (self.stats) |st| {
+                    st.queries += 1;
+                    const start = driver.monotonicNs();
+                    const res = self.inner.queryCtx(ctx, sql_text, args);
+                    st.query_us += elapsedUsSince(start);
+                    return res;
+                }
+                return self.inner.queryCtx(ctx, sql_text, args);
+            }
+
+            fn txPrepareCheck(ptr: *anyopaque, allocator: std.mem.Allocator, sql_text: []const u8, args: []const Value, out: *driver.CheckReport) driver.Error!void {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.prepareCheck(allocator, sql_text, args, out);
+            }
+
+            fn txBeginTx(ptr: *anyopaque) driver.Error!driver.Tx {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.beginTx();
+            }
+
+            fn txBeginTxCtx(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext) driver.Error!driver.Tx {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.beginTxCtx(ctx);
+            }
+
+            fn txClose(ptr: *anyopaque) void {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                self.inner.close();
+            }
+
+            fn txDialect(ptr: *anyopaque) Dialect {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.dialect();
+            }
+
+            fn txPing(ptr: *anyopaque) driver.Error!void {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.ping();
+            }
+
+            fn txInTransaction(ptr: *anyopaque) bool {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.inTransaction();
+            }
+
+            fn txBeginSavepoint(ptr: *anyopaque, name: []const u8) driver.Error!driver.Tx {
+                const self: *TxStatsDriver = @ptrCast(@alignCast(ptr));
+                return self.inner.beginSavepoint(name);
+            }
         };
 
         /// Query rows wrapper that holds the borrowed connection until
@@ -1625,6 +1988,7 @@ pub fn ConnPool(comptime D: type) type {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
             if (wrapper.state != .active) return error.TxFailed;
             try wrapper.tx.commit();
+            if (wrapper.stats) |st| st.tx_commit += 1;
             wrapper.state = .committed;
         }
 
@@ -1632,6 +1996,7 @@ pub fn ConnPool(comptime D: type) type {
             const wrapper: *PooledTx = @ptrCast(@alignCast(ptr));
             if (wrapper.state != .active) return;
             try wrapper.tx.rollback();
+            if (wrapper.stats) |st| st.tx_rollback += 1;
             wrapper.state = .rolled_back;
         }
 
@@ -1662,13 +2027,45 @@ pub fn ConnPool(comptime D: type) type {
 
         fn mergeExecutionContext(pool: *Self, ctx: ?*const driver.ExecutionContext) driver.ExecutionContext {
             var merged: driver.ExecutionContext = .{};
-            if (ctx) |cx| merged.deadline_ns = cx.deadline_ns;
+            if (ctx) |cx| {
+                merged.deadline_ns = cx.deadline_ns;
+                merged.stats = cx.stats;
+            }
             if (merged.deadline_ns == null) {
                 if (pool.options.query_timeout_ms) |ms| {
                     merged.deadline_ns = driver.monotonicNs() + @as(i64, ms) * std.time.ns_per_ms;
                 }
             }
             return merged;
+        }
+
+        fn elapsedUsSince(start_ns: i64) u64 {
+            const now = driver.monotonicNs();
+            if (now <= start_ns) return 0;
+            return @intCast(@divTrunc(now - start_ns, std.time.ns_per_us));
+        }
+
+        fn recordWait(qstats: ?*driver.QueryStats, started: bool, start_ns: i64) void {
+            if (!started) return;
+            if (qstats) |st| st.wait_us += elapsedUsSince(start_ns);
+        }
+
+        /// Borrow for a stats-instrumented path, recording the wait even when
+        /// the borrow fails: a request that timed out waiting for a connection
+        /// should show that time in `wait_us`, not zero.
+        fn borrowWithStats(self: *Self, ctx: ?*const driver.ExecutionContext, qstats: ?*driver.QueryStats) driver.Error!*D {
+            const started = qstats != null;
+            const start_ns = if (started) driver.monotonicNs() else 0;
+            const conn = self.borrowCtx(ctx) catch |err| {
+                recordWait(qstats, started, start_ns);
+                return err;
+            };
+            recordWait(qstats, started, start_ns);
+            return conn;
+        }
+
+        fn recordQueryDuration(qstats: ?*driver.QueryStats, start_ns: i64) void {
+            if (qstats) |st| st.query_us += elapsedUsSince(start_ns);
         }
 
         fn driverExec(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, query_sql: []const u8, args: []const Value) driver.Error!driver.Result {
@@ -1679,13 +2076,17 @@ pub fn ConnPool(comptime D: type) type {
             // twelve statements each waited out `max_wait_ms` and then ran with
             // the time already spent (`ZENT_IMPROVEMENTS.md` item 3).
             var merged = pool.mergeExecutionContext(ctx);
-            const ctx_ptr: ?*const driver.ExecutionContext = if (merged.deadline_ns != null) &merged else null;
-            const conn = try pool.borrowCtx(ctx_ptr);
+            const ctx_ptr: ?*const driver.ExecutionContext = if (merged.deadline_ns != null or merged.stats != null) &merged else null;
+            const qstats = merged.stats;
+            const conn = try pool.borrowWithStats(ctx_ptr, qstats);
+            if (qstats) |st| st.execs += 1;
             defer pool.release(conn);
             if (pool.options.slow_query_threshold_ms > 0) {
                 const start = std.Io.Clock.Timestamp.now(pool.io, .awake);
+                const q_start = if (qstats != null) driver.monotonicNs() else 0;
                 const result = conn.asDriver().execCtx(ctx_ptr, query_sql, args);
                 const elapsed_ms: u64 = @intCast(start.untilNow(pool.io).raw.toMilliseconds());
+                recordQueryDuration(qstats, q_start);
                 if (elapsed_ms >= pool.options.slow_query_threshold_ms) {
                     if (pool.options.metrics.onSlowQuery) |cb| {
                         cb(pool.options.metrics.context, query_sql, elapsed_ms);
@@ -1693,25 +2094,37 @@ pub fn ConnPool(comptime D: type) type {
                 }
                 return result;
             }
-            return conn.asDriver().execCtx(ctx_ptr, query_sql, args);
+            const q_start = if (qstats != null) driver.monotonicNs() else 0;
+            const result = conn.asDriver().execCtx(ctx_ptr, query_sql, args);
+            recordQueryDuration(qstats, q_start);
+            return result;
         }
 
         fn driverQuery(ptr: *anyopaque, ctx: ?*const driver.ExecutionContext, query_sql: []const u8, args: []const Value) driver.Error!driver.Rows {
             const pool: *Self = @ptrCast(@alignCast(ptr));
             var merged = pool.mergeExecutionContext(ctx);
-            const ctx_ptr: ?*const driver.ExecutionContext = if (merged.deadline_ns != null) &merged else null;
-            const conn = try pool.borrowCtx(ctx_ptr);
+            const ctx_ptr: ?*const driver.ExecutionContext = if (merged.deadline_ns != null or merged.stats != null) &merged else null;
+            const qstats = merged.stats;
+            const conn = try pool.borrowWithStats(ctx_ptr, qstats);
+            if (qstats) |st| st.queries += 1;
             const result = if (pool.options.slow_query_threshold_ms > 0) blk: {
                 const start = std.Io.Clock.Timestamp.now(pool.io, .awake);
+                const q_start = if (qstats != null) driver.monotonicNs() else 0;
                 const inner = conn.asDriver().queryCtx(ctx_ptr, query_sql, args);
                 const elapsed_ms: u64 = @intCast(start.untilNow(pool.io).raw.toMilliseconds());
+                recordQueryDuration(qstats, q_start);
                 if (elapsed_ms >= pool.options.slow_query_threshold_ms) {
                     if (pool.options.metrics.onSlowQuery) |cb| {
                         cb(pool.options.metrics.context, query_sql, elapsed_ms);
                     }
                 }
                 break :blk inner;
-            } else conn.asDriver().queryCtx(ctx_ptr, query_sql, args);
+            } else blk: {
+                const q_start = if (qstats != null) driver.monotonicNs() else 0;
+                const inner = conn.asDriver().queryCtx(ctx_ptr, query_sql, args);
+                recordQueryDuration(qstats, q_start);
+                break :blk inner;
+            };
 
             // 关键：Rows 持有连接直到 deinit。若在此 release，调用方迭代 Rows 时
             // 连接已回池，另一线程借出执行查询（预编译缓存驱逐 stmt）→ use-after-free。
@@ -1752,11 +2165,13 @@ pub fn ConnPool(comptime D: type) type {
         /// statements with no time left. Without one the pool's `max_wait_ms`
         /// applies, exactly as `borrow` would.
         fn beginTxWithCtx(pool: *Self, ctx: ?*const driver.ExecutionContext) driver.Error!driver.Tx {
-            const conn = try pool.borrowCtx(ctx);
+            const qstats: ?*driver.QueryStats = if (ctx) |cx| cx.stats else null;
+            const conn = try pool.borrowWithStats(ctx, qstats);
             errdefer pool.release(conn);
 
-            const tx = try conn.asDriver().beginTx();
+            const tx = try conn.asDriver().beginTxCtx(ctx);
             errdefer tx.deinit();
+            if (qstats) |st| st.tx_begin += 1;
 
             const wrapper = try pool.allocator.create(PooledTx);
             errdefer pool.allocator.destroy(wrapper);
@@ -1764,10 +2179,12 @@ pub fn ConnPool(comptime D: type) type {
                 .pool = pool,
                 .conn = conn,
                 .tx = tx,
+                .stats = qstats,
+                .tx_stats = .{ .inner = tx.inner, .stats = qstats },
             };
 
             return .{
-                .inner = tx.inner,
+                .inner = .{ .ptr = &wrapper.tx_stats, .vtable = &TxStatsDriver.vtable },
                 .commitFn = pooledCommit,
                 .rollbackFn = pooledRollback,
                 .deinitFn = pooledTxDeinit,
@@ -1792,10 +2209,12 @@ pub fn ConnPool(comptime D: type) type {
                 .pool = pool,
                 .conn = conn,
                 .tx = tx,
+                .stats = null,
+                .tx_stats = .{ .inner = tx.inner, .stats = null },
             };
 
             return .{
-                .inner = tx.inner,
+                .inner = .{ .ptr = &wrapper.tx_stats, .vtable = &TxStatsDriver.vtable },
                 .commitFn = pooledCommit,
                 .rollbackFn = pooledRollback,
                 .deinitFn = pooledTxDeinit,
@@ -1821,7 +2240,7 @@ pub fn ConnPool(comptime D: type) type {
             const pool: *Self = @ptrCast(@alignCast(ptr));
             const conn = try pool.borrowForDriver();
             defer pool.release(conn);
-            return conn.asDriver().ping();
+            return pool.pingConnection(conn);
         }
 
         // ConnPool.asDriver() is not bound to a single connection and never
@@ -2122,6 +2541,7 @@ test "ConnPool.Options.productionRecommended queues on saturation" {
     var opts = ConnPool(SQLiteDriver).Options.productionRecommended();
     try std.testing.expectEqual(@as(u32, 2_000), opts.max_wait_ms);
     try std.testing.expect(opts.health_check_on_borrow);
+    try std.testing.expectEqual(@as(u64, 5_000), opts.health_check_interval_ms);
     opts.connect = struct {
         fn f(a: std.mem.Allocator) !SQLiteDriver {
             return SQLiteDriver.open(a, ":memory:");
@@ -2332,6 +2752,52 @@ test "ConnPool metrics hooks fire" {
         &.{},
     );
     try std.testing.expectEqual(@as(usize, 1), counters.slow_query);
+}
+
+test "ConnPool reports borrow hold duration through metrics" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    const HoldCounters = struct {
+        calls: usize = 0,
+        last_hold_ms: u32 = 0,
+    };
+    var counters = HoldCounters{};
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .metrics = .{
+            .onBorrowHold = struct {
+                fn f(ctx: ?*anyopaque, hold_ms: u32) void {
+                    const c: *HoldCounters = @ptrCast(@alignCast(ctx));
+                    c.calls += 1;
+                    c.last_hold_ms = hold_ms;
+                }
+            }.f,
+            .context = &counters,
+        },
+    });
+    defer pool.deinit();
+
+    // Statement-scoped borrow/release still reports a (near-zero) hold time.
+    const conn = try pool.borrow();
+    try std.testing.expectEqual(@as(usize, 0), counters.calls);
+    pool.release(conn);
+    try std.testing.expectEqual(@as(usize, 1), counters.calls);
+
+    // A lease held across work reports the elapsed milliseconds.
+    var lease = try pool.lease();
+    pool.io.sleep(std.Io.Duration.fromMilliseconds(15), .awake) catch {};
+    lease.release();
+    try std.testing.expectEqual(@as(usize, 2), counters.calls);
+    try std.testing.expect(counters.last_hold_ms >= 10);
 }
 
 test "ConnPool closes connection when bookkeeping allocation fails" {
@@ -5799,11 +6265,127 @@ test "ConnPool health_check_interval_ms skips the borrow ping within the interva
     try std.testing.expect(pool.all.items[0].last_health_check_at != 0);
     pool.release(c1);
 
-    // Pretend the last check was 1s ago (inside the 60s interval): borro should
+    // Pretend the last check was 1s ago (inside the 60s interval): borrow should
     // skip the ping and leave the timestamp untouched.
     pool.all.items[0].last_health_check_at = unixTimestamp() - 1;
     const stale_mark = pool.all.items[0].last_health_check_at;
     const c2 = try pool.borrow();
     try std.testing.expectEqual(stale_mark, pool.all.items[0].last_health_check_at);
     pool.release(c2);
+
+    const stats = pool.stats();
+    // One ping on the first borrow; the skipped second borrow adds none.
+    try std.testing.expectEqual(@as(u64, 1), stats.ping_total);
+    try std.testing.expect(stats.last_health_check_age_ms != null);
+}
+
+test "QueryStats counts statements, query_time, waits and transactions across pool, lease and tx" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .max_wait_ms = 20,
+        .health_check_on_borrow = false,
+        .max_retries = 0,
+    });
+    defer pool.deinit();
+
+    const drv = pool.asDriver();
+    _ = try drv.exec("CREATE TABLE t (id INTEGER)", &.{});
+
+    // Pooled one-statement driver path.
+    var st: driver.QueryStats = .{};
+    var ctx: driver.ExecutionContext = .{ .stats = &st };
+    _ = try drv.execCtx(&ctx, "INSERT INTO t VALUES (1)", &.{});
+    var rows = try drv.queryCtx(&ctx, "SELECT id FROM t", &.{});
+    rows.deinit();
+    try std.testing.expectEqual(@as(usize, 1), st.execs);
+    try std.testing.expectEqual(@as(usize, 1), st.queries);
+    try std.testing.expectEqual(@as(usize, 2), st.statementCount());
+    try std.testing.expectEqual(@as(usize, 0), st.tx_begin);
+
+    // Lease + pooled transaction wrapper.
+    {
+        var lst: driver.QueryStats = .{};
+        var lctx: driver.ExecutionContext = .{ .stats = &lst };
+        var lease = try pool.leaseCtx(&lctx);
+        defer lease.release();
+        const ld = lease.asDriver();
+        _ = try ld.execCtx(&lctx, "INSERT INTO t VALUES (2)", &.{});
+        const tx = try ld.beginTxCtx(&lctx);
+        defer tx.deinit();
+        _ = try tx.exec("INSERT INTO t VALUES (3)", &.{});
+        try tx.commit();
+        try std.testing.expectEqual(@as(usize, 2), lst.execs);
+        try std.testing.expectEqual(@as(usize, 1), lst.tx_begin);
+        try std.testing.expectEqual(@as(usize, 1), lst.tx_commit);
+        try std.testing.expectEqual(@as(usize, 0), lst.tx_rollback);
+    }
+
+    // `pool.asDriver().beginTxCtx` records into the same caller stats and
+    // counts statements run through the returned Tx.
+    var tst: driver.QueryStats = .{};
+    var tctx: driver.ExecutionContext = .{ .stats = &tst };
+    {
+        const tx = try drv.beginTxCtx(&tctx);
+        defer tx.deinit();
+        _ = try tx.exec("INSERT INTO t VALUES (4)", &.{});
+        try tx.rollback();
+    }
+    try std.testing.expectEqual(@as(usize, 1), tst.tx_begin);
+    try std.testing.expectEqual(@as(usize, 0), tst.tx_commit);
+    try std.testing.expectEqual(@as(usize, 1), tst.tx_rollback);
+    try std.testing.expectEqual(@as(usize, 1), tst.execs);
+
+    // A timed-out borrow still records the wait it spent and counts no statement.
+    var waited: driver.QueryStats = .{};
+    {
+        const held = try pool.borrow();
+        defer pool.release(held);
+        var wctx: driver.ExecutionContext = .{
+            .deadline_ns = driver.monotonicNs() + 2 * std.time.ns_per_ms,
+            .stats = &waited,
+        };
+        try std.testing.expectError(error.PoolWaitTimeout, drv.execCtx(&wctx, "SELECT 1", &.{}));
+    }
+    try std.testing.expect(waited.wait_us > 0);
+    try std.testing.expectEqual(@as(usize, 0), waited.statementCount());
+}
+
+test "Pool.Stats aggregates prepared-cache counters and health-check ping totals" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = true,
+        .health_check_interval_ms = 60_000,
+        .statement_cache = true,
+        .reset_session_on_release = false,
+    });
+    defer pool.deinit();
+
+    const drv = pool.asDriver();
+    for (0..2) |_| {
+        var rows = try drv.query("SELECT 1", &.{});
+        rows.deinit();
+    }
+    const stats = pool.stats();
+    try std.testing.expect(stats.cache_prepares >= 1);
+    try std.testing.expect(stats.cache_hits >= 1);
+    try std.testing.expect(stats.ping_total >= 1);
+    try std.testing.expect(stats.last_health_check_age_ms != null);
 }

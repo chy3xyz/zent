@@ -141,6 +141,15 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             return self;
         }
 
+        /// Attach per-request statement accounting (`sql_driver.QueryStats`)
+        /// to this builder's execution context. Statements executed by a pooled
+        /// driver (including a `Lease` / pooled transaction) update the counters
+        /// in place; read them once the request finishes.
+        pub fn withStats(self: *Self, stats: *sql_driver.QueryStats) *Self {
+            self.execution_context.stats = stats;
+            return self;
+        }
+
         fn ensureDeadline(self: *Self) void {
             if (self.timeout_ms) |ms| {
                 self.execution_context.deadline_ns = sql_driver.monotonicNs() + @as(i64, ms) * std.time.ns_per_ms;
@@ -1349,6 +1358,15 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
         /// immediately before execution and passed to the driver.
         pub fn withTimeout(self: *Self, ms: u32) *Self {
             self.timeout_ms = ms;
+            return self;
+        }
+
+        /// Attach per-request statement accounting (`sql_driver.QueryStats`)
+        /// to this builder's execution context. Statements executed by a pooled
+        /// driver (including a `Lease` / pooled transaction) update the counters
+        /// in place; read them once the request finishes.
+        pub fn withStats(self: *Self, stats: *sql_driver.QueryStats) *Self {
+            self.execution_context.stats = stats;
             return self;
         }
 

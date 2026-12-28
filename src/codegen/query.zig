@@ -12,6 +12,11 @@ const sql = @import("../sql/builder.zig");
 const sql_driver = @import("../sql/driver.zig");
 const sql_scan = @import("../sql/scan.zig");
 
+/// Alias of the windowed total column appended by `paged()` when it folds
+/// `COUNT(*) OVER()` into the page query. Reserved: `fillSelectValues` skips
+/// it so it never leaks into an entity's `select_values` bag.
+const paged_total_alias = "__zent_total";
+
 /// Callback for `QueryBuilder.Modify` — same shape as interceptor sinks
 /// (`?*anyopaque` + fn pointer). Mutate the assembled `*sql.Selector` in
 /// place; do not shrink its predicate lists (see design §3).
@@ -129,6 +134,7 @@ fn fillSelectValues(
     while (i < n) : (i += 1) {
         const name = row.columnName(i);
         if (isSchemaResultColumn(info, name)) continue;
+        if (std.mem.eql(u8, name, paged_total_alias)) continue;
         if (isJoinResultAlias(join_edges, name)) continue;
         const name_copy = try alloc.dupe(u8, name);
         errdefer alloc.free(name_copy);
@@ -1176,6 +1182,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         logger: Logger = .{},
         timeout_ms: ?u32 = null,
         execution_context: sql_driver.ExecutionContext = .{},
+        /// Set only around a windowed `paged()` fetch; `buildQueryImpl` then
+        /// appends `COUNT(*) OVER() AS __zent_total` to the SELECT list.
+        want_total_window: bool = false,
+        /// Total captured from the window column by the last windowed fetch
+        /// (`null` when the page returned no rows).
+        captured_total: ?i64 = null,
 
         pub fn init(allocator: std.mem.Allocator, driver: sql_driver.Driver, privacy_ctx: ?privacy.PrivacyContext) Self {
             return .{
@@ -1223,6 +1235,15 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// immediately before the query is executed and passed to the driver.
         pub fn withTimeout(self: *Self, ms: u32) *Self {
             self.timeout_ms = ms;
+            return self;
+        }
+
+        /// Attach per-request statement accounting (`sql_driver.QueryStats`).
+        /// Statements executed by a pooled driver (including a `Lease` or
+        /// pooled transaction) update the counters in place; read them once
+        /// the request finishes.
+        pub fn withStats(self: *Self, stats: *sql_driver.QueryStats) *Self {
+            self.execution_context.stats = stats;
             return self;
         }
 
@@ -2225,6 +2246,13 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// `self.allocator`, which still owns the SQL text and the argument
         /// list released by `q.deinit()` below.
         fn readAll(self: *Self, alloc: std.mem.Allocator) QueryError![]Entity {
+            return self.readAllCapture(alloc, false);
+        }
+
+        /// `capture_total` (comptime) reads the trailing `COUNT(*) OVER()`
+        /// column on the first row into `self.captured_total`.
+        fn readAllCapture(self: *Self, alloc: std.mem.Allocator, comptime capture_total: bool) QueryError![]Entity {
+            if (comptime capture_total) self.captured_total = null;
             try self.refuseAggregateOrJoinGroup();
             const pol = try self.checkPolicy();
             const saved_pred_len = self.predicates.items.len;
@@ -2250,6 +2278,12 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
 
             var entity_plan: ?sql_scan.NamedColumnPlan(Entity) = null;
             while (rows.next()) |row| {
+                if (comptime capture_total) {
+                    if (self.captured_total == null) {
+                        const total_idx = row.columnCount() -| 1;
+                        self.captured_total = row.getInt(total_idx) orelse return error.TypeMismatch;
+                    }
+                }
                 var entity = if (self.select_cols != null) blk: {
                     if (entity_plan == null) {
                         const maps = comptime entityColumnMaps(info);
@@ -2527,7 +2561,8 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return row.getInt(0) orelse return error.TypeMismatch;
         }
 
-        /// Owned paged result: one `count` query + one `limit/offset` fetch.
+        /// Owned paged result: rows + total. Eligible queries fill both from
+        /// one windowed `LIMIT/OFFSET` statement; see `paged`.
         /// Callers release entities with `deinit`.
         pub const PagedResult = struct {
             items: std.array_list.Managed(Entity),
@@ -2541,18 +2576,19 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             }
         };
 
-        /// One-call pagination: total via Count, page slice via All with
-        /// limit/offset. Reuses the same predicates/order — no duplicate
-        /// count+fetch loops or per-module free helpers.
+        /// One-call pagination. When the query shape allows it (single table,
+        /// no join/aggregate/group/distinct/having/modify) the total is folded
+        /// into the page statement as `COUNT(*) OVER() AS __zent_total`, so
+        /// the whole call is **one** SQL round trip. Other shapes fall back to
+        /// `Count()` + `All()` (two statements), preserving the unjoined-count
+        /// semantics of `Count` under `joinEdge`. An empty page past the first
+        /// also asks `Count()` for the real total.
+        ///
         /// Returns a `PagedResult`: rows live at `result.items.items` (the
         /// inner `std.array_list.Managed(Entity)`), `result.total` is the
         /// count, and `result.deinit()` frees both entities and the list —
         /// do NOT call `deinitEntity` per row yourself. Contrast with `All()`,
         /// which returns the plain `std.array_list.Managed(Entity)`.
-        /// Note `Count` never assembles `joinEdge` JOINs, so with a join whose
-        /// INNER scope filters rows, `total` counts the unjoined row set —
-        /// build the page without a join, or count separately, when that
-        /// distinction matters.
         ///
         /// Refuses `Modify`: `Count` ignores Modify while `All` runs it, so a
         /// callback that adds WHERE/LIMIT would make `total` and `items`
@@ -2563,6 +2599,36 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             // would then fail mid-call with AggregateRequiresScan.
             try self.refuseAggregateOrJoinGroup();
             if (self.modify_fn != null) return error.PagedIncompatibleWithModify;
+
+            if (self.pagedWindowEligible()) {
+                const offset = (page -| 1) * page_size;
+                const prev_limit = self.limit_val;
+                const prev_offset = self.offset_val;
+                const prev_window = self.want_total_window;
+                defer {
+                    self.limit_val = prev_limit;
+                    self.offset_val = prev_offset;
+                    self.want_total_window = prev_window;
+                }
+                self.limit_val = page_size;
+                self.offset_val = offset;
+                self.want_total_window = true;
+                const slice = try self.readAllCapture(self.allocator, true);
+                var items = std.array_list.Managed(Entity).fromOwnedSlice(self.allocator, slice);
+                if (items.items.len == 0 and offset > 0) {
+                    self.want_total_window = false;
+                    const total = self.Count() catch |err| {
+                        items.deinit();
+                        return err;
+                    };
+                    return .{ .items = items, .total = total };
+                }
+                return .{
+                    .items = items,
+                    .total = self.captured_total orelse 0,
+                };
+            }
+
             const total = try self.Count();
             if (total == 0) {
                 return .{ .items = std.array_list.Managed(Entity).init(self.allocator), .total = 0 };
@@ -2577,6 +2643,23 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             self.offset_val = (page -| 1) * page_size;
             const items = try self.All();
             return .{ .items = items, .total = total };
+        }
+
+        /// `COUNT(*) OVER()` is only equivalent to `Count()` over the same
+        /// rows when the page statement has no join/aggregate/group/distinct/
+        /// having/modify rewriting the row set or projection. Row-locking
+        /// reads (`FOR UPDATE` / `FOR SHARE`) are excluded too: PostgreSQL
+        /// rejects window functions in a locking SELECT, and the plain
+        /// `Count()` + `All()` split keeps the lock on the page statement.
+        fn pagedWindowEligible(self: *const Self) bool {
+            return self.join_edges.items.len == 0 and
+                self.aggregate_exprs.items.len == 0 and
+                self.group_cols.items.len == 0 and
+                self.having_pred == null and
+                !self.distinct and
+                !self.for_update and
+                !self.for_share and
+                self.modify_fn == null;
         }
 
         /// One GROUP BY query: `SELECT <col>, COUNT(*) FROM … WHERE … GROUP BY <col>`.
@@ -3274,6 +3357,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             errdefer selector.deinit();
             _ = selector.from(t);
             _ = selector.setDistinct(self.distinct);
+            if (self.want_total_window) {
+                _ = try selector.addColumn(sql.SelectExpr("COUNT(*) OVER()", paged_total_alias));
+            }
 
             var has_scope: HasScopeBuf = .{};
             defer has_scope.deinit(self.allocator);
@@ -5435,6 +5521,86 @@ test "OwnedRows deinit twice is a no-op, not a double free" {
     try std.testing.expectEqual(@as(usize, 0), owned.items.items.len);
     owned.deinit();
     try std.testing.expectEqual(@as(usize, 0), owned.items.items.len);
+}
+
+test "paged folds the total into one windowed statement (and falls back to Count on an empty later page)" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const migrate = @import("../migrate.zig");
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const ConnPool = @import("../sql/pool.zig").ConnPool;
+
+    const User = Schema("User", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{User});
+    const infos = graph.types;
+    const user_info = comptime fromSchema(User);
+
+    var pool = try ConnPool(sqlite_driver.SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !sqlite_driver.SQLiteDriver {
+                return sqlite_driver.SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 4,
+        .health_check_on_borrow = false,
+        .statement_cache = false,
+        .max_retries = 0,
+    });
+    defer pool.deinit();
+    const drv = pool.asDriver();
+    try migrate.migrateSchema(allocator, drv, infos);
+    const root = client_mod.makeClient(infos, allocator, drv);
+    for (0..3) |i| {
+        var b = try root.user.Create();
+        defer b.deinit();
+        const name = try allocator.print("u{d}", .{i});
+        defer allocator.free(name);
+        _ = try b.setFieldValue("name", name);
+        _ = try b.setFieldValue("age", 30);
+        var row = try b.Save();
+        defer deinitEntity(infos, user_info, &row, allocator);
+    }
+
+    // Eligible page: one statement carries both rows and total.
+    var stats: sql_driver.QueryStats = .{};
+    var q = root.user.Query();
+    defer q.deinit();
+    _ = q.withStats(&stats);
+    var page = try q.paged(1, 2);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(i64, 3), page.total);
+    try std.testing.expectEqual(@as(usize, 2), page.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), stats.statementCount());
+
+    // Offset past the end: windowed page returns no rows, so Count resolves
+    // the real total (two statements).
+    var stats_empty: sql_driver.QueryStats = .{};
+    var q2 = root.user.Query();
+    defer q2.deinit();
+    _ = q2.withStats(&stats_empty);
+    var empty = try q2.paged(3, 2);
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(i64, 3), empty.total);
+    try std.testing.expectEqual(@as(usize, 0), empty.items.items.len);
+    try std.testing.expectEqual(@as(usize, 2), stats_empty.statementCount());
+
+    // Row-locked reads cannot carry a window function on PostgreSQL, so they
+    // stay on the Count() + All() path.
+    var lock_q = root.user.Query();
+    defer lock_q.deinit();
+    _ = lock_q.ForUpdate();
+    try std.testing.expect(!lock_q.pagedWindowEligible());
+    var share_q = root.user.Query();
+    defer share_q.deinit();
+    _ = share_q.ForShare();
+    try std.testing.expect(!share_q.pagedWindowEligible());
 }
 
 test "an OwnedRows and a PagedResult release in either order" {
