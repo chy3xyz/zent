@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
 ### Added
 
 - **`QueryBuilder.apply(opts)` and `CreateBuilder` / `UpdateBuilder` / `BulkInsertBuilder` / `BulkUpdateBuilder` `setFields(fields)`.** `apply` configures runtime query options in one struct value (`where`, `where_entql`, `order_by`, `group_by`, `having`, `limit`, `offset`, `distinct`, `with_trashed`, `for_update*`, `timeout_ms`, `stats`; optional fields set to `null` are skipped, unknown fields are a compile error). `setFields` sets several entity fields through the existing `setFieldValue` path (compile-time name/type checks, JSON/vector encoding, immutable-field rejection and owned strings unchanged). Both return `!void` and leave existing fluent methods (`Where`, `OrderBy`, `setFieldValue`, `Limit`, ...) untouched.
