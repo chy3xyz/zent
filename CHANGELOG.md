@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **`QueryBuilder.apply(opts)` and `CreateBuilder` / `UpdateBuilder` / `BulkInsertBuilder` / `BulkUpdateBuilder` `setFields(fields)`.** `apply` configures runtime query options in one struct value (`where`, `where_entql`, `order_by`, `group_by`, `having`, `limit`, `offset`, `distinct`, `with_trashed`, `for_update*`, `timeout_ms`, `stats`; optional fields set to `null` are skipped, unknown fields are a compile error). `setFields` sets several entity fields through the existing `setFieldValue` path (compile-time name/type checks, JSON/vector encoding, immutable-field rejection and owned strings unchanged). Both return `!void` and leave existing fluent methods (`Where`, `OrderBy`, `setFieldValue`, `Limit`, ...) untouched.
 - **`ConnPool.Options.preserve_prepared_on_reset`** (default `false`, PostgreSQL only): keep cached named prepared statements across the release-path `resetSession` while still dropping temp objects, resetting GUCs/timeouts, unlocking advisory locks and restoring `client_encoding`. Intended for applications whose pooled borrowers never change `search_path`/role or use TEMP objects / DDL; default remains evict-on-reset so stale relation OIDs cannot cross borrowers. SQLite already preserves its cache; MySQL's `mysql_reset_connection` drops server-side prepared statements and cannot preserve them.
 
 ### Fixed

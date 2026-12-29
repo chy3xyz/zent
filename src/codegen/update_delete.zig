@@ -10,6 +10,7 @@ const softDeleteColumn = @import("graph.zig").softDeleteColumn;
 const graph_step = @import("../base/step.zig");
 const sql = @import("../sql/builder.zig");
 const field_value = @import("field_value.zig");
+const builder_util = @import("builder_util.zig");
 const sql_driver = @import("../sql/driver.zig");
 const Dialect = @import("../base/dialect.zig").Dialect;
 const Hook = @import("../runtime/hook.zig").Hook;
@@ -605,6 +606,20 @@ pub fn UpdateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo) 
             }
 
             return try self.set(field_name, field_value.toSqlValue(logical_type, value));
+        }
+
+        /// Set several column fields from a struct value in one call.
+        ///
+        /// Accepts an anonymous struct literal or a named struct whose field
+        /// names are entity field names; each field goes through
+        /// `setFieldValue`, so compile-time name/type checks, immutable-field
+        /// rejection, JSON/vector encoding and owned-string cleanup match.
+        /// Fields apply in struct declaration order; an empty struct is a no-op.
+        /// On error, fields already applied remain (discard/deinit the builder
+        /// on error). Expressions use `setExpr`/`setExprArgs`/`Modify`; edges
+        /// use the edge methods.
+        pub fn setFields(self: *Self, fields: anytype) !void {
+            try builder_util.setFields(self, fields);
         }
 
         /// Add predicates for WHERE clause.
@@ -2129,6 +2144,16 @@ pub fn BulkUpdateBuilder(comptime info: TypeInfo) type {
             }
 
             return try self.set(field_name, field_value.toSqlValue(logical_type, value));
+        }
+
+        /// Set several column fields from a struct value in one call.
+        ///
+        /// Accepts an anonymous struct literal or a named struct whose field
+        /// names are entity field names; each field delegates to
+        /// `setFieldValue`, so immutable-field rejection, type checks and
+        /// owned-string cleanup match. Fields apply in struct declaration order.
+        pub fn setFields(self: *Self, fields: anytype) !void {
+            try builder_util.setFields(self, fields);
         }
 
         /// Run the interceptor chain (`.update`). Interceptor errors
@@ -6779,5 +6804,90 @@ test "Wave2b BUG-13: soft_delete StorageKey across Update, Delete, Restore, Bulk
         defer rows.deinit();
         const row = rows.next() orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(i64, 2), row.getInt(0).?);
+    }
+}
+
+test "UpdateBuilder.setFields sets anonymous/named structs and BulkUpdate columns" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const deinitEntity = @import("entity.zig").deinitEntity;
+
+    const SetFieldItem = Schema("SetFieldItem", .{
+        .fields = &.{
+            field.String("name"),
+            field.Int("status"),
+            field.Int("stock"),
+        },
+    });
+    const graph = comptime buildGraph(&.{SetFieldItem});
+    const infos = graph.types;
+    const info = comptime fromSchema(SetFieldItem);
+    const preds = comptime @import("predicate.zig").makePredicates(infos, info);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    var item_id: i64 = 0;
+    {
+        var b = try root.set_field_item.Create();
+        defer b.deinit();
+        try b.setFields(.{ .name = "item", .status = 10, .stock = 5 });
+        var row = try b.Save();
+        defer deinitEntity(infos, info, &row, allocator);
+        item_id = row.id;
+    }
+
+    // Anonymous struct literal.
+    {
+        var u = root.set_field_item.Update();
+        defer u.deinit();
+        try u.setFields(.{ .status = 20, .stock = 7 });
+        _ = try u.Where(.{preds.idEQ(.{ .int = item_id })});
+        try std.testing.expectEqual(@as(usize, 1), try u.Save());
+    }
+    {
+        var q = root.set_field_item.Query();
+        defer q.deinit();
+        _ = try q.Where(.{preds.idEQ(.{ .int = item_id })});
+        var row = try q.Only();
+        defer root.set_field_item.deinitRow(&row);
+        try std.testing.expectEqual(@as(i64, 20), row.status);
+        try std.testing.expectEqual(@as(i64, 7), row.stock);
+    }
+
+    // Named struct + empty struct no-op.
+    const Named = struct { status: i64, stock: i64 };
+    {
+        var u = root.set_field_item.Update();
+        defer u.deinit();
+        try u.setFields(.{});
+        try u.setFields(Named{ .status = 30, .stock = 9 });
+        _ = try u.Where(.{preds.idEQ(.{ .int = item_id })});
+        try std.testing.expectEqual(@as(usize, 1), try u.Save());
+    }
+    // BulkUpdateBuilder.setFields sets columns for the current Row().
+    {
+        var bu = root.set_field_item.BulkUpdate();
+        defer bu.deinit();
+        const row_b = try bu.Row(item_id);
+        try row_b.setFields(.{ .status = 40, .stock = 11 });
+        try std.testing.expectEqual(@as(usize, 1), try bu.Save());
+    }
+    {
+        var q = root.set_field_item.Query();
+        defer q.deinit();
+        _ = try q.Where(.{preds.idEQ(.{ .int = item_id })});
+        var row = try q.Only();
+        defer root.set_field_item.deinitRow(&row);
+        try std.testing.expectEqual(@as(i64, 40), row.status);
+        try std.testing.expectEqual(@as(i64, 11), row.stock);
     }
 }

@@ -8,6 +8,7 @@ const pkColumn = @import("graph.zig").pkColumn;
 const resolveThroughColumns = @import("graph.zig").resolveThroughColumns;
 const sql = @import("../sql/builder.zig");
 const field_value = @import("field_value.zig");
+const builder_util = @import("builder_util.zig");
 const sql_driver = @import("../sql/driver.zig");
 const Dialect = @import("../base/dialect.zig").Dialect;
 const Hook = @import("../runtime/hook.zig").Hook;
@@ -231,6 +232,19 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
             }
 
             return try self.setValue(field_name, field_value.toSqlValue(logical_type, value));
+        }
+
+        /// Set several fields from a struct value in one call.
+        ///
+        /// Accepts an anonymous struct literal or a named struct whose field
+        /// names are entity field names; each field goes through
+        /// `setFieldValue`, so compile-time name/type checks, JSON/vector
+        /// encoding and owned-string cleanup are identical. Fields apply in
+        /// struct declaration order; an empty struct is a no-op. On error,
+        /// fields already applied remain (discard/deinit the builder on error).
+        /// Edges use the edge methods, not this helper.
+        pub fn setFields(self: *Self, fields: anytype) !void {
+            try builder_util.setFields(self, fields);
         }
 
         /// Add target IDs for an M2M edge.
@@ -1466,6 +1480,17 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
             }
 
             return try self.setValue(field_name, field_value.toSqlValue(logical_type, value));
+        }
+
+        /// Set several fields on the current batch row from a struct value.
+        ///
+        /// Accepts an anonymous struct literal or a named struct whose field
+        /// names are entity field names. The builder starts with one row; call
+        /// `Next()` between rows, exactly as for `setFieldValue`; each field
+        /// delegates to `setFieldValue`, so compile-time checks and string
+        /// ownership match.
+        pub fn setFields(self: *Self, fields: anytype) !void {
+            try builder_util.setFields(self, fields);
         }
 
         const SaveError = sql_driver.Error || HookError || error{ PrivacyDenied, TypeMismatch, ColumnCountMismatch, ValidationFailed, InterceptFailed, MissingLastInsertId, InconsistentRowFields };
@@ -4714,5 +4739,81 @@ test "Wave2b BUG-8a: fillAuditUser skips non-int and immutable created_by/update
         _ = try u.Where(sql.EQ("id", .{ .int = e.id }));
         const n = try u.Save();
         try std.testing.expectEqual(@as(usize, 1), n);
+    }
+}
+
+test "CreateBuilder.setFields sets anonymous/named structs and BulkInsert current rows" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const deinitEntity = @import("entity.zig").deinitEntity;
+
+    const SetFieldUser = Schema("SetFieldUser", .{
+        .fields = &.{
+            field.String("name"),
+            field.Int("age"),
+            field.String("nickname").Optional().Nillable(),
+        },
+    });
+    const graph = comptime buildGraph(&.{SetFieldUser});
+    const infos = graph.types;
+    const info = comptime fromSchema(SetFieldUser);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    // Anonymous struct literal, including an optional field explicitly set to null.
+    {
+        var b = try root.set_field_user.Create();
+        defer b.deinit();
+        try b.setFields(.{ .name = "alice", .age = 30, .nickname = null });
+        var row = try b.Save();
+        defer deinitEntity(infos, info, &row, allocator);
+        try std.testing.expectEqualStrings("alice", row.name);
+        try std.testing.expectEqual(@as(i64, 30), row.age);
+        try std.testing.expect(row.nickname == null);
+    }
+
+    // Named struct; an empty struct is a no-op.
+    const Named = struct { name: []const u8, age: i64 };
+    {
+        var b = try root.set_field_user.Create();
+        defer b.deinit();
+        try b.setFields(.{});
+        try b.setFields(Named{ .name = "bob", .age = 20 });
+        var row = try b.Save();
+        defer deinitEntity(infos, info, &row, allocator);
+        try std.testing.expectEqualStrings("bob", row.name);
+        try std.testing.expectEqual(@as(i64, 20), row.age);
+        // Omitted optional field stays NULL.
+        try std.testing.expect(row.nickname == null);
+    }
+
+    // BulkInsertBuilder.setFields targets the current row (first row exists after
+    // construction; Next() starts the next).
+    {
+        var b = try root.set_field_user.BulkInsert();
+        defer b.deinit();
+        try b.setFields(.{ .name = "carol", .age = 40, .nickname = "c" });
+        _ = try b.Next();
+        try b.setFields(.{ .name = "dave", .age = 50, .nickname = "d" });
+        var ids = try b.Save();
+        defer ids.deinit();
+        try std.testing.expectEqual(@as(usize, 2), ids.items.len);
+    }
+
+    {
+        var q = root.set_field_user.Query();
+        defer q.deinit();
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 4), rows.items.len);
     }
 }

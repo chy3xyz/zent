@@ -229,7 +229,48 @@ preferred for consistency. The builders normalize pointer-to-tuple,
 pointer-to-predicate, arrays, and slices at comptime, so pick one style and
 stick with it across the codebase.
 
-**`Limit`/`Offset` return `*Self`, not an error union** — don't `try` them.
+**`Limit`/`Offset` return `*Self`, not an error union** — don't `try` them. Since existing setters keep their fluent return types, the application-level spelling for discarding a pointer is `q = q.Limit(n);` (or `q = try q.Where(...)` for fallible methods).
+
+### One-call configuration: `QueryBuilder.apply` and `setFields`
+
+For a query with several configuration options, `q.apply(.{ ... })` applies a
+struct value in one place and returns `!void` (no `_ = try` per setter):
+
+```zig
+var q = client.user.Query();
+defer q.deinit();
+try q.apply(.{
+    .where = .{preds.app_idEQ(.{ .int = app_id })},
+    .order_by = &.{zent.sql.OrderDesc("create_time")},
+    .limit = 20,
+    .offset = 0,
+    .with_trashed = true,
+});
+```
+
+Supported fields: `where`, `where_entql`, `order_by`, `group_by`, `having`,
+`limit`, `offset`, `distinct`, `with_trashed`, `for_update`, `for_share`,
+`for_update_with`, `timeout_ms`, `stats`. Omitted fields are no-ops, optional
+fields set to `null` are skipped, and unknown field names are a `@compileError`.
+`where`/`where_entql`/`order_by`/`group_by` append like their individual
+methods; `limit`/`offset` overwrite. Comptime-parameter options (`Select`,
+`WithEdge`, `WithEdgeOptions`, `joinEdge`, `OrderByEdgeCount`, `Aggregate`,
+`Modify`, `CursorKeyset`) are intentionally called directly rather than
+configured through `apply`. As with a failed `Where`/`OrderBy`, options already
+applied stay on the builder if a later one errors; discard it via `deinit`.
+
+`CreateBuilder.setFields`, `UpdateBuilder.setFields`, and the bulk builders'
+`setFields` take a struct value whose field names are entity fields and route
+each entry through `setFieldValue`:
+
+```zig
+try b.setFields(.{ .name = "alice", .age = 20 });
+```
+
+They inherit all `setFieldValue` rules (compile-time name/type checking,
+JSON/vector encoding, owned-string cleanup, and `UpdateBuilder`'s immutable
+field rejection). An empty struct is a no-op; edges and SQL expressions still
+use the edge methods and `setExpr`/`setExprArgs`/`Modify`.
 
 **Eager edges: `WithEdgeOptions` (Z10, v0.31.0).** Default `WithEdge("posts")`
 is a LEFT join — parents without posts survive with `edges.posts == null`.

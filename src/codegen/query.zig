@@ -11,6 +11,7 @@ const entity_mod = @import("entity.zig");
 const sql = @import("../sql/builder.zig");
 const sql_driver = @import("../sql/driver.zig");
 const sql_scan = @import("../sql/scan.zig");
+const builder_util = @import("builder_util.zig");
 
 /// Alias of the windowed total column appended by `paged()` when it folds
 /// `COUNT(*) OVER()` into the page query. Reserved: `fillSelectValues` skips
@@ -1258,6 +1259,139 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         pub fn withStats(self: *Self, stats: *sql_driver.QueryStats) *Self {
             self.execution_context.stats = stats;
             return self;
+        }
+
+        fn isKnownApplyOption(comptime name: []const u8) bool {
+            inline for (.{
+                "where",
+                "where_entql",
+                "order_by",
+                "group_by",
+                "having",
+                "limit",
+                "offset",
+                "distinct",
+                "with_trashed",
+                "for_update",
+                "for_share",
+                "for_update_with",
+                "timeout_ms",
+                "stats",
+            }) |known| {
+                if (comptime std.mem.eql(u8, name, known)) return true;
+            }
+            return false;
+        }
+
+        /// Apply a group of query options in one call.
+        ///
+        /// `opts` is a struct value — an anonymous struct literal or a named
+        /// struct — whose field names are option names. Unknown field names
+        /// are a compile error. Omitted fields are no-ops; an optional field
+        /// set to `null` is also skipped. Supported fields:
+        ///
+        ///  * `where` — any shape accepted by `Where` (single predicate,
+        ///    tuple/array/slice, or a pointer to one)
+        ///  * `where_entql` — `[]const u8` passed to `WhereEntQL`
+        ///  * `order_by` — `[]const sql.Order` passed to `OrderBy`
+        ///  * `group_by` — `[]const []const u8` passed to `GroupBy`
+        ///  * `having` — `sql.Predicate` (or `?sql.Predicate`)
+        ///  * `limit` / `offset` — `usize` (or `?usize`), overwritten
+        ///  * `distinct`, `with_trashed`, `for_update`, `for_share` — `bool`;
+        ///    `true` applies the setter, `false` is a no-op
+        ///  * `for_update_with` — `sql.Selector.LockOpts` (or optional)
+        ///  * `timeout_ms` — `u32` (or `?u32`) set via `withTimeout`
+        ///  * `stats` — `*sql_driver.QueryStats` (or optional) set via
+        ///    `withStats`
+        ///
+        /// `where`, `where_entql`, `order_by` and `group_by` append, matching
+        /// the individual methods; `limit`/`offset` overwrite. `apply` may be
+        /// called more than once. Options that require comptime arguments
+        /// (`Select`, `WithEdge`, `WithEdgeOptions`, `joinEdge`,
+        /// `OrderByEdgeCount`, `Aggregate`, `Modify`, `CursorKeyset`) are
+        /// deliberately not fields here — call those methods directly.
+        ///
+        /// Fields are applied in a fixed order: timeout/stats, flags, `where`,
+        /// `where_entql`, `group_by`, `having`, `order_by`, `limit`, `offset`.
+        /// On error, options already applied remain on the builder; discard it
+        /// via `deinit`, the same contract as a failed `Where`/`OrderBy` call.
+        pub fn apply(self: *Self, opts: anytype) !void {
+            const Opts = @TypeOf(opts);
+            comptime {
+                switch (@typeInfo(Opts)) {
+                    .@"struct" => |oi| {
+                        for (oi.field_names) |name| {
+                            if (!isKnownApplyOption(name)) {
+                                @compileError("Unknown QueryBuilder.apply option: " ++ name);
+                            }
+                        }
+                    },
+                    else => @compileError("QueryBuilder.apply expects a struct of options, got " ++ @typeName(Opts)),
+                }
+            }
+
+            if (comptime @hasField(Opts, "timeout_ms")) {
+                if (builder_util.optionValue(@TypeOf(opts.timeout_ms), opts.timeout_ms)) |ms| {
+                    _ = self.withTimeout(ms);
+                }
+            }
+            if (comptime @hasField(Opts, "stats")) {
+                if (builder_util.optionValue(@TypeOf(opts.stats), opts.stats)) |st| {
+                    _ = self.withStats(st);
+                }
+            }
+            if (comptime @hasField(Opts, "distinct")) {
+                if (opts.distinct) _ = self.Distinct();
+            }
+            if (comptime @hasField(Opts, "with_trashed")) {
+                if (opts.with_trashed) _ = self.WithTrashed();
+            }
+            if (comptime @hasField(Opts, "for_update")) {
+                if (opts.for_update) _ = self.ForUpdate();
+            }
+            if (comptime @hasField(Opts, "for_share")) {
+                if (opts.for_share) _ = self.ForShare();
+            }
+            if (comptime @hasField(Opts, "for_update_with")) {
+                if (builder_util.optionValue(@TypeOf(opts.for_update_with), opts.for_update_with)) |lock| {
+                    _ = self.ForUpdateWith(lock);
+                }
+            }
+            if (comptime @hasField(Opts, "where")) {
+                if (builder_util.optionValue(@TypeOf(opts.where), opts.where)) |preds| {
+                    _ = try self.Where(preds);
+                }
+            }
+            if (comptime @hasField(Opts, "where_entql")) {
+                if (builder_util.optionValue(@TypeOf(opts.where_entql), opts.where_entql)) |input| {
+                    _ = try self.WhereEntQL(input);
+                }
+            }
+            if (comptime @hasField(Opts, "group_by")) {
+                if (builder_util.optionValue(@TypeOf(opts.group_by), opts.group_by)) |cols| {
+                    _ = try self.GroupBy(cols);
+                }
+            }
+            if (comptime @hasField(Opts, "having")) {
+                if (builder_util.optionValue(@TypeOf(opts.having), opts.having)) |pred| {
+                    _ = self.Having(pred);
+                }
+            }
+            if (comptime @hasField(Opts, "order_by")) {
+                if (builder_util.optionValue(@TypeOf(opts.order_by), opts.order_by)) |terms| {
+                    _ = try self.OrderBy(terms);
+                }
+            }
+            if (comptime @hasField(Opts, "limit")) {
+                if (builder_util.optionValue(@TypeOf(opts.limit), opts.limit)) |n| {
+                    _ = self.Limit(n);
+                }
+            }
+            if (comptime @hasField(Opts, "offset")) {
+                if (builder_util.optionValue(@TypeOf(opts.offset), opts.offset)) |n| {
+                    _ = self.Offset(n);
+                }
+            }
         }
 
         fn ensureDeadline(self: *Self) void {
@@ -10027,4 +10161,190 @@ test "Wave2b #7b: AllIn WithEdge keeps loadEdgePath scratch off the row arena" {
     const comments = posts[0].edges.comments orelse return error.MissingComments;
     try std.testing.expectEqual(@as(usize, 1), comments.len);
     try std.testing.expectEqualStrings("nice", comments[0].body);
+}
+
+test "QueryBuilder.apply configures options from anonymous and named structs" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const sqlite_driver = @import("../sql/sqlite.zig");
+    const client_mod = @import("client.zig");
+    const migrate = @import("../migrate.zig");
+    const SoftDeleteMixin = @import("../core/mixin.zig").SoftDeleteMixin;
+
+    const ApplyUser = Schema("ApplyUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+        .mixins = &.{SoftDeleteMixin},
+        .soft_delete = true,
+    });
+    const graph = comptime buildGraph(&.{ApplyUser});
+    const infos = graph.types;
+    const info = comptime fromSchema(ApplyUser);
+    const preds = comptime @import("predicate.zig").makePredicates(infos, info);
+
+    var driver = try sqlite_driver.SQLiteDriver.open(allocator, ":memory:");
+    defer driver.close();
+    try migrate.migrateSchema(allocator, driver.asDriver(), infos);
+    const root = client_mod.makeClient(infos, allocator, driver.asDriver());
+
+    const Seed = struct { name: []const u8, age: i64 };
+    for (&[_]Seed{
+        .{ .name = "alice", .age = 30 },
+        .{ .name = "bob", .age = 20 },
+        .{ .name = "carol", .age = 40 },
+    }) |seed| {
+        var b = try root.apply_user.Create();
+        defer b.deinit();
+        try b.setFields(.{ .name = seed.name, .age = seed.age });
+        var row = try b.Save();
+        deinitEntity(infos, info, &row, allocator);
+    }
+    {
+        var d = root.apply_user.Delete();
+        defer d.deinit();
+        _ = try d.Where(.{preds.nameEQ(.{ .string = "bob" })});
+        try std.testing.expectEqual(@as(usize, 1), try d.Exec());
+    }
+
+    // Anonymous options struct: where + order_by + limit + offset.
+    {
+        var q = root.apply_user.Query();
+        defer q.deinit();
+        try q.apply(.{
+            .where = .{preds.ageGTE(.{ .int = 20 })},
+            .order_by = &.{sql.OrderDesc("age")},
+            .limit = 2,
+            .offset = 0,
+            .with_trashed = false,
+        });
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("carol", rows.items[0].name);
+        try std.testing.expectEqualStrings("alice", rows.items[1].name);
+    }
+
+    // `with_trashed` includes the soft-deleted row; offset/limit apply after order.
+    {
+        var q = root.apply_user.Query();
+        defer q.deinit();
+        try q.apply(.{
+            .where = .{preds.ageGTE(.{ .int = 20 })},
+            .order_by = &.{sql.OrderDesc("age")},
+            .limit = 2,
+            .offset = 1,
+            .with_trashed = true,
+        });
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("alice", rows.items[0].name);
+        try std.testing.expectEqualStrings("bob", rows.items[1].name);
+    }
+
+    // `where_entql` appends an EntQL predicate; `apply` can be called repeatedly.
+    {
+        var q = root.apply_user.Query();
+        defer q.deinit();
+        try q.apply(.{ .where_entql = "age >= 30" });
+        try q.apply(.{ .order_by = &.{sql.OrderDesc("age")} });
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("carol", rows.items[0].name);
+        try std.testing.expectEqualStrings("alice", rows.items[1].name);
+    }
+
+    // Named options struct with optional/nullable fields: null/empty fields are
+    // skipped and do not clobber an earlier apply; stats/timeout/flags land.
+    const NamedOpts = struct {
+        where: ?sql.Predicate = null,
+        order_by: ?[]const sql.Order = null,
+        limit: ?usize = null,
+        offset: ?usize = null,
+        timeout_ms: ?u32 = null,
+        stats: ?*sql_driver.QueryStats = null,
+        distinct: bool = false,
+        with_trashed: bool = false,
+        for_update: bool = false,
+        for_share: bool = false,
+    };
+    {
+        var stats: sql_driver.QueryStats = .{};
+        var q = root.apply_user.Query();
+        defer q.deinit();
+        try q.apply(.{ .limit = 2 });
+        try q.apply(NamedOpts{
+            .order_by = &.{sql.OrderDesc("age")},
+            .timeout_ms = 250,
+            .stats = &stats,
+            .distinct = true,
+        });
+        try std.testing.expectEqual(@as(?usize, 2), q.limit_val);
+        try std.testing.expectEqual(@as(?u32, 250), q.timeout_ms);
+        try std.testing.expect(q.distinct);
+        try std.testing.expect(!q.for_update and !q.for_share);
+        try std.testing.expectEqual(@as(?*sql_driver.QueryStats, &stats), q.execution_context.stats);
+        var rows = try q.All();
+        defer q.deinitRows(&rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+        try std.testing.expectEqualStrings("carol", rows.items[0].name);
+        try std.testing.expectEqualStrings("alice", rows.items[1].name);
+    }
+}
+
+test "QueryBuilder.apply supports grouping, having, locks and nullable option fields" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const EntityType = @import("entity.zig").Entity;
+
+    const ApplyOptsUser = Schema("ApplyOptsUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{ApplyOptsUser});
+    const infos = graph.types;
+    const info = comptime fromSchema(ApplyOptsUser);
+    const Entity = comptime EntityType(infos, info);
+    const Builder = QueryBuilder(infos, info, Entity);
+
+    const Opts = struct {
+        group_by: ?[]const []const u8 = null,
+        having: ?sql.Predicate = null,
+        for_update: bool = false,
+        for_share: bool = false,
+        for_update_with: ?sql.Selector.LockOpts = null,
+    };
+
+    var q = Builder.init(allocator, undefined, null);
+    defer q.deinit();
+    // Nullable fields left at defaults are skipped.
+    try q.apply(Opts{});
+    try std.testing.expectEqual(@as(usize, 0), q.group_cols.items.len);
+    try std.testing.expect(q.having_pred == null);
+    try std.testing.expect(!q.for_update and !q.for_share);
+
+    try q.apply(.{
+        .group_by = &.{"age"},
+        .having = sql.GT("age", .{ .int = 1 }),
+        .for_update = true,
+        .for_share = false,
+    });
+    try std.testing.expectEqual(@as(usize, 1), q.group_cols.items.len);
+    try std.testing.expect(q.having_pred != null);
+    try std.testing.expect(q.for_update);
+    try std.testing.expect(!q.for_share);
+
+    var q2 = Builder.init(allocator, undefined, null);
+    defer q2.deinit();
+    try q2.apply(.{
+        .for_update_with = sql.Selector.LockOpts{ .skip_locked = true, .nowait = true },
+    });
+    try std.testing.expect(q2.for_update);
+    try std.testing.expect(q2.skip_locked);
+    try std.testing.expect(q2.nowait);
 }
