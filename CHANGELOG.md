@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Pool cache counters stay monotonic across connection churn.** `ConnPool.Stats.cache_*` (and the `zent_pool_prepare_*` / `zent_pool_statement_*` Prometheus counters) used to sum only *live* connections, so reaping an idle connection, evicting one at max lifetime, or dropping a dead one made exported `*_total` counters go backwards. Closed connections' counters are now retired into the pool's lifetime totals.
+- **`Lease.asDriver().ping()` refreshes the health-check timestamp.** The ping already counted in `Stats.ping_total`; it now also updates `last_health_check_at`, so `Stats.last_health_check_age_ms` and `health_check_interval_ms` observe a successful explicit lease ping.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

@@ -232,6 +232,42 @@ pub fn ConnPool(comptime D: type) type {
             }
         };
 
+        /// Cumulative prepared-statement cache counters for the pool.
+        ///
+        /// `Stats.cache_*` reports live connections plus the counters retired
+        /// with closed connections: a driver's cache dies with its connection,
+        /// so summing only live connections would make the exported Prometheus
+        /// `*_total` counters go *backwards* whenever a connection is reaped,
+        /// evicted by max lifetime, or dropped as dead.
+        const CacheTotals = struct {
+            hits: usize = 0,
+            misses: usize = 0,
+            taken_misses: usize = 0,
+            prepares: usize = 0,
+            evictions: usize = 0,
+            invalidations: usize = 0,
+            oversized_bypass: usize = 0,
+            uncached_inserts: usize = 0,
+            returned: usize = 0,
+            stale_returns: usize = 0,
+            released_uncached: usize = 0,
+
+            fn add(self: *CacheTotals, other: anytype) void {
+                const T = @TypeOf(other);
+                self.hits += other.hits;
+                self.misses += other.misses;
+                self.taken_misses += other.taken_misses;
+                self.prepares += other.prepares;
+                self.evictions += other.evictions;
+                self.invalidations += other.invalidations;
+                self.oversized_bypass += if (comptime @hasField(T, "oversized_bypass")) other.oversized_bypass else 0;
+                self.uncached_inserts += if (comptime @hasField(T, "uncached_inserts")) other.uncached_inserts else 0;
+                self.returned += if (comptime @hasField(T, "returned")) other.returned else 0;
+                self.stale_returns += if (comptime @hasField(T, "stale_returns")) other.stale_returns else 0;
+                self.released_uncached += if (comptime @hasField(T, "released_uncached")) other.released_uncached else 0;
+            }
+        };
+
         /// A pooled connection entry wrapping the driver with bookkeeping metadata.
         pub const PooledEntry = struct {
             /// The actual driver instance.
@@ -288,6 +324,10 @@ pub fn ConnPool(comptime D: type) type {
         /// Health-check pings performed by this pool (see `Stats.ping_total`).
         /// Atomic because the ping itself runs outside the pool mutex.
         ping_total: std.atomic.Value(u64) = .init(0),
+        /// Cache counters carried over from connections that have been closed,
+        /// so `Stats.cache_*` stays monotonic across connection churn.
+        /// Written and read under the mutex.
+        cache_retired: CacheTotals = .{},
         /// Why the most recent borrow attempt produced nothing. `tryBorrowNoLock`
         /// can fail for reasons that are *not* exhaustion — a refused connection,
         /// bad credentials, OOM — and folding all of them into `PoolExhausted`
@@ -478,9 +518,31 @@ pub fn ConnPool(comptime D: type) type {
             return entry;
         }
 
+        /// Carry a connection's cache counters into the pool's retired totals
+        /// before its driver is closed. Called without `self.mutex`, so the
+        /// driver read is uncontended and the lock only guards the sum.
+        fn retireCacheStats(self: *Self, entry: *PooledEntry) void {
+            if (comptime @hasDecl(D, "cacheStats")) {
+                if (entry.conn.cacheStats()) |cs| {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+                    self.cache_retired.add(cs);
+                }
+            }
+        }
+
+        /// `retireCacheStats` for the cold `unlinkForDestroy` OOM path that
+        /// already holds `self.mutex`.
+        fn retireCacheStatsLocked(self: *Self, entry: *PooledEntry) void {
+            if (comptime @hasDecl(D, "cacheStats")) {
+                if (entry.conn.cacheStats()) |cs| self.cache_retired.add(cs);
+            }
+        }
+
         /// Close the driver and free the entry. Must **not** hold `self.mutex`
         /// — `conn.close()` may block on the socket.
         fn destroyConnection(self: *Self, entry: *PooledEntry) void {
+            self.retireCacheStats(entry);
             entry.conn.close();
             self.allocator.destroy(entry);
         }
@@ -497,6 +559,7 @@ pub fn ConnPool(comptime D: type) type {
         fn unlinkForDestroy(self: *Self, entry: *PooledEntry, doomed: *std.ArrayListUnmanaged(*PooledEntry)) void {
             const e = self.unlinkConnection(entry);
             doomed.append(self.allocator, e) catch {
+                self.retireCacheStatsLocked(e);
                 e.conn.close();
                 self.allocator.destroy(e);
             };
@@ -1467,8 +1530,10 @@ pub fn ConnPool(comptime D: type) type {
             /// Milliseconds since the newest successful health-check ping, or
             /// `null` when no pooled connection has been checked yet.
             last_health_check_age_ms: ?i64 = null,
-            /// Prepared-statement cache counters summed across every connection
-            /// in the pool. Zero when the driver has no cache (`cacheStats`).
+            /// Prepared-statement cache counters accumulated across live and
+            /// retired connections, so exported `*_total` counters never go
+            /// backwards when a connection is evicted or dropped. Zero when the
+            /// driver has no cache (`cacheStats`).
             cache_hits: usize = 0,
             cache_misses: usize = 0,
             cache_taken_misses: usize = 0,
@@ -1488,34 +1553,11 @@ pub fn ConnPool(comptime D: type) type {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             var newest_check: i64 = 0;
-            var cache_hits: usize = 0;
-            var cache_misses: usize = 0;
-            var cache_taken_misses: usize = 0;
-            var cache_prepares: usize = 0;
-            var cache_evictions: usize = 0;
-            var cache_invalidations: usize = 0;
-            var cache_oversized_bypass: usize = 0;
-            var cache_uncached_inserts: usize = 0;
-            var cache_returned: usize = 0;
-            var cache_stale_returns: usize = 0;
-            var cache_released_uncached: usize = 0;
+            var totals: CacheTotals = self.cache_retired;
             for (self.all.items) |entry| {
                 if (entry.last_health_check_at > newest_check) newest_check = entry.last_health_check_at;
                 if (comptime @hasDecl(D, "cacheStats")) {
-                    if (entry.conn.cacheStats()) |cs| {
-                        const CS = @TypeOf(cs);
-                        cache_hits += cs.hits;
-                        cache_misses += cs.misses;
-                        cache_taken_misses += cs.taken_misses;
-                        cache_prepares += cs.prepares;
-                        cache_evictions += cs.evictions;
-                        cache_invalidations += cs.invalidations;
-                        cache_oversized_bypass += if (comptime @hasField(CS, "oversized_bypass")) cs.oversized_bypass else 0;
-                        cache_uncached_inserts += if (comptime @hasField(CS, "uncached_inserts")) cs.uncached_inserts else 0;
-                        cache_returned += if (comptime @hasField(CS, "returned")) cs.returned else 0;
-                        cache_stale_returns += if (comptime @hasField(CS, "stale_returns")) cs.stale_returns else 0;
-                        cache_released_uncached += if (comptime @hasField(CS, "released_uncached")) cs.released_uncached else 0;
-                    }
+                    if (entry.conn.cacheStats()) |cs| totals.add(cs);
                 }
             }
             const now = unixTimestamp();
@@ -1532,17 +1574,17 @@ pub fn ConnPool(comptime D: type) type {
                 .oldest_borrow_ms = self.oldestBorrowMsNoLock(),
                 .ping_total = self.ping_total.load(.monotonic),
                 .last_health_check_age_ms = last_age_ms,
-                .cache_hits = cache_hits,
-                .cache_misses = cache_misses,
-                .cache_taken_misses = cache_taken_misses,
-                .cache_prepares = cache_prepares,
-                .cache_evictions = cache_evictions,
-                .cache_invalidations = cache_invalidations,
-                .cache_oversized_bypass = cache_oversized_bypass,
-                .cache_uncached_inserts = cache_uncached_inserts,
-                .cache_returned = cache_returned,
-                .cache_stale_returns = cache_stale_returns,
-                .cache_released_uncached = cache_released_uncached,
+                .cache_hits = totals.hits,
+                .cache_misses = totals.misses,
+                .cache_taken_misses = totals.taken_misses,
+                .cache_prepares = totals.prepares,
+                .cache_evictions = totals.evictions,
+                .cache_invalidations = totals.invalidations,
+                .cache_oversized_bypass = totals.oversized_bypass,
+                .cache_uncached_inserts = totals.uncached_inserts,
+                .cache_returned = totals.returned,
+                .cache_stale_returns = totals.stale_returns,
+                .cache_released_uncached = totals.released_uncached,
                 .closed = self.closed,
             };
         }
@@ -1769,7 +1811,15 @@ pub fn ConnPool(comptime D: type) type {
 
             fn leasePing(ptr: *anyopaque) driver.Error!void {
                 const self: *Lease = @ptrCast(@alignCast(ptr));
-                return self.pool.pingConnection(self.conn.?);
+                const conn = self.conn.?;
+                try self.pool.pingConnection(conn);
+                // An explicit lease ping is also a successful health check:
+                // stamp the entry so `Stats.last_health_check_age_ms` and
+                // `health_check_interval_ms` see it too.
+                const entry: *PooledEntry = @fieldParentPtr("conn", conn);
+                self.pool.mutex.lockUncancelable(self.pool.io);
+                defer self.pool.mutex.unlock(self.pool.io);
+                entry.last_health_check_at = unixTimestamp();
             }
 
             fn leaseInTransaction(ptr: *anyopaque) bool {
@@ -6471,4 +6521,57 @@ test "Pool.Stats aggregates prepared-cache counters and health-check ping totals
     try std.testing.expect(stats.cache_hits >= 1);
     try std.testing.expect(stats.ping_total >= 1);
     try std.testing.expect(stats.last_health_check_age_ms != null);
+
+    // A successful lease ping is a health check too: it counts in `ping_total`
+    // and refreshes the entry's health-check timestamp.
+    {
+        var lease = try pool.lease();
+        defer lease.release();
+        pool.all.items[0].last_health_check_at = 0;
+        const before_ping = pool.stats().ping_total;
+        try lease.asDriver().ping();
+        try std.testing.expect(pool.all.items[0].last_health_check_at != 0);
+        try std.testing.expectEqual(before_ping + 1, pool.stats().ping_total);
+    }
+}
+
+test "Pool.Stats cache counters stay monotonic when a connection is retired" {
+    const SQLiteDriver = @import("sqlite.zig").SQLiteDriver;
+    const allocator = std.testing.allocator;
+
+    var pool = try ConnPool(SQLiteDriver).init(allocator, .{
+        .connect = struct {
+            fn f(a: std.mem.Allocator) !SQLiteDriver {
+                return SQLiteDriver.open(a, ":memory:");
+            }
+        }.f,
+        .min_connections = 1,
+        .max_connections = 1,
+        .health_check_on_borrow = false,
+        .statement_cache = true,
+        .reset_session_on_release = false,
+    });
+    defer pool.deinit();
+
+    const drv = pool.asDriver();
+    for (0..2) |_| {
+        var rows = try drv.query("SELECT 1", &.{});
+        rows.deinit();
+    }
+    const before = pool.stats();
+    try std.testing.expect(before.cache_prepares >= 1);
+    try std.testing.expect(before.cache_hits >= 1);
+
+    // Evict the cached connection (the shape idle reaping / lifetime eviction /
+    // dead-connection drops all use). The next borrow opens a fresh driver
+    // whose cache starts at zero; the pool's exported counters must not.
+    const doomed = pool.unlinkConnection(pool.all.items[0]);
+    pool.destroyConnection(doomed);
+    var rows = try drv.query("SELECT 1", &.{});
+    rows.deinit();
+
+    const after = pool.stats();
+    try std.testing.expect(after.cache_prepares >= before.cache_prepares);
+    try std.testing.expect(after.cache_hits >= before.cache_hits);
+    try std.testing.expect(after.cache_misses >= before.cache_misses);
 }
