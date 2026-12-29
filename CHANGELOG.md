@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-29
+
 ### Fixed
 
 - **Pool cache counters stay monotonic across connection churn.** `ConnPool.Stats.cache_*` (and the `zent_pool_prepare_*` / `zent_pool_statement_*` Prometheus counters) used to sum only *live* connections, so reaping an idle connection, evicting one at max lifetime, or dropping a dead one made exported `*_total` counters go backwards. Closed connections' counters are now retired into the pool's lifetime totals.
