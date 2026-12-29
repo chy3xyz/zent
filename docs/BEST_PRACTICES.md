@@ -208,16 +208,20 @@ defer client.user.deinitRows(&users);
 
 ## 3. Typed query builder
 
+Two equivalent styles are supported: direct fluent calls for one or two
+clauses, and `q.apply(.{ … })` when several options come from one
+request/filter object.
+
 ```zig
 var q = client.order.Query();
 defer q.deinit();
-_ = try q.Where(.{
+q = try q.Where(.{
     client.order.predicates.app_idEQ(.{ .int = app_id }),
     client.order.predicates.pay_statusEQ(.{ .int = 20 }),
 });
-_ = try q.OrderBy(&.{zent.sql.Order{ .column = .{ .name = "create_time", .desc = true } }});
-_ = q.Limit(page_size);
-_ = q.Offset(offset);
+q = try q.OrderBy(&.{zent.sql.OrderDesc("create_time")});
+q = q.Limit(page_size);
+q = q.Offset(offset);
 const rows = try q.All();
 defer crud_helpers.deinitRows(ORDER_INFO_accessor_infos, ORDER_INFO, rows, alloc);
 for (rows.items) |*e| { /* dupe strings with alloc */ }
@@ -229,48 +233,200 @@ preferred for consistency. The builders normalize pointer-to-tuple,
 pointer-to-predicate, arrays, and slices at comptime, so pick one style and
 stick with it across the codebase.
 
-**`Limit`/`Offset` return `*Self`, not an error union** — don't `try` them. Since existing setters keep their fluent return types, the application-level spelling for discarding a pointer is `q = q.Limit(n);` (or `q = try q.Where(...)` for fallible methods).
+**`Limit`/`Offset` return `*Self`, not an error union** — don't `try` them.
+Since existing setters keep their fluent return types, the application-level
+spelling for discarding a pointer is `q = q.Limit(n);` (or
+`q = try q.Where(...)` for fallible methods). The new bulk helpers return
+`!void`, so they need neither `_ =` nor reassignment.
 
-### One-call configuration: `QueryBuilder.apply` and `setFields`
+### Query options: when to use `apply`
 
-For a query with several configuration options, `q.apply(.{ ... })` applies a
-struct value in one place and returns `!void` (no `_ = try` per setter):
+`QueryBuilder.apply(.{ … })` configures several runtime options from one
+struct value in one place. Use it when options come from request parameters or
+a reusable filter object; use `crud_helpers` for plain single-table CRUD, and
+call comptime-shaped methods directly (see below).
 
 ```zig
+const ListUsers = struct {
+    where: ?zent.sql.Predicate = null,
+    order_by: ?[]const zent.sql.Order = null,
+    limit: ?usize = null,
+    offset: ?usize = null,
+    with_trashed: bool = false,
+    stats: ?*zent.sql_driver.QueryStats = null,
+};
+
+var stats: zent.sql_driver.QueryStats = .{};
 var q = client.user.Query();
 defer q.deinit();
-try q.apply(.{
-    .where = .{preds.app_idEQ(.{ .int = app_id })},
+try q.apply(ListUsers{
+    .where = client.user.predicates.app_idEQ(.{ .int = app_id }),
     .order_by = &.{zent.sql.OrderDesc("create_time")},
-    .limit = 20,
-    .offset = 0,
     .with_trashed = true,
+    .stats = &stats,
 });
 ```
 
 Supported fields: `where`, `where_entql`, `order_by`, `group_by`, `having`,
 `limit`, `offset`, `distinct`, `with_trashed`, `for_update`, `for_share`,
-`for_update_with`, `timeout_ms`, `stats`. Omitted fields are no-ops, optional
-fields set to `null` are skipped, and unknown field names are a `@compileError`.
-`where`/`where_entql`/`order_by`/`group_by` append like their individual
-methods; `limit`/`offset` overwrite. Comptime-parameter options (`Select`,
-`WithEdge`, `WithEdgeOptions`, `joinEdge`, `OrderByEdgeCount`, `Aggregate`,
-`Modify`, `CursorKeyset`) are intentionally called directly rather than
-configured through `apply`. As with a failed `Where`/`OrderBy`, options already
-applied stay on the builder if a later one errors; discard it via `deinit`.
+`for_update_with`, `timeout_ms`, `stats`. Rules and best practices:
 
-`CreateBuilder.setFields`, `UpdateBuilder.setFields`, and the bulk builders'
-`setFields` take a struct value whose field names are entity fields and route
-each entry through `setFieldValue`:
+- `opts` is an anonymous or named struct value. Unknown field names and
+  non-struct arguments are a `@compileError`; optional fields whose value is
+  `null` are skipped, and omitted fields are no-ops.
+- A named options struct's `where` field needs a concrete type:
+  `?zent.sql.Predicate` for one predicate, `?[]const zent.sql.Predicate` for a
+  slice. Anonymous options literals can use `Where`'s tuple form directly
+  (`.where = .{ pred1, pred2 }`).
+- `where`, `where_entql`, `order_by` and `group_by` **append**, like their
+  individual methods; `limit`/`offset` **overwrite**. Configure a query once
+  rather than calling `apply` repeatedly with overlapping predicates.
+- Flags (`distinct`, `with_trashed`, `for_update`, `for_share`) apply when
+  `true`; `false` is a no-op. They do not turn off flags already set on the
+  builder.
+- Use `?T = null` on reusable options structs to distinguish "not provided"
+  from a value such as `limit = 0`. Avoid putting dynamic filters into
+  `(? = 0 OR col = ?)` sentinel SQL; build the predicate list in Zig and pass
+  it as `where`:
 
 ```zig
-try b.setFields(.{ .name = "alice", .age = 20 });
+var conditions: [2]zent.sql.Predicate = undefined;
+var n: usize = 0;
+conditions[n] = client.user.predicates.app_idEQ(.{ .int = app_id });
+n += 1;
+if (status) |s| {
+    conditions[n] = client.user.predicates.statusEQ(.{ .int = s });
+    n += 1;
+}
+try q.apply(.{ .where = conditions[0..n] });
 ```
 
-They inherit all `setFieldValue` rules (compile-time name/type checking,
-JSON/vector encoding, owned-string cleanup, and `UpdateBuilder`'s immutable
-field rejection). An empty struct is a no-op; edges and SQL expressions still
-use the edge methods and `setExpr`/`setExprArgs`/`Modify`.
+  The slice must stay alive until `All()` / `paged()` / `Scan*()` runs — a
+  stack array in the same function is the usual shape.
+- Do not combine `limit`/`offset` with `paged(page, page_size)`: `paged()`
+  manages the window itself. Choose one: `apply` options plus `All()` for
+  manual pagination, or `paged()` for the combined count+page query.
+- `timeout_ms` feeds `withTimeout`; `stats` (a `*QueryStats`) feeds `withStats`
+  and is how a request-level `apply` feeds per-request query accounting.
+- Comptime/callback-shaped options are **not** fields of `apply`: call
+  `Select`, `WithEdge`, `WithEdgeOptions`, `joinEdge`, `OrderByEdgeCount`,
+  `Aggregate`, `Modify` and `CursorKeyset` directly, before or after `apply`.
+- As with a failed `Where`/`OrderBy`, options already applied stay on the
+  builder if a later option errors; discard it via `defer q.deinit()`. Do not
+  catch the error and reuse a partially configured builder.
+
+### Setting several fields: `setFields`
+
+`CreateBuilder.setFields`, `UpdateBuilder.setFields`, `BulkInsertBuilder.setFields`
+and `BulkUpdateBuilder.setFields` take a struct value — anonymous literal or
+named struct — whose field names are entity field names and route each entry
+through `setFieldValue`:
+
+```zig
+var b = try client.user.Create();
+defer b.deinit();
+try b.setFields(.{
+    .name = "alice",
+    .age = 20,
+    .nickname = null, // explicit SQL NULL for an optional field
+});
+var created = try b.Save();
+defer client.user.deinitRow(&created);
+
+var u = client.user.Update();
+defer u.deinit();
+try u.setFields(NamedPatch{ .status = 20, .update_time = now });
+_ = try u.Where(.{client.user.predicates.idEQ(.{ .int = id })});
+try u.Save();
+```
+
+They inherit every `setFieldValue` rule: compile-time field-name and type
+checking, JSON/Vector encoding, owned-string cleanup, and `UpdateBuilder`'s
+rejection of immutable fields. An empty struct is a no-op. Edges still use the
+edge methods; expression updates still use `setExpr` / `setExprArgs` /
+`Modify`.
+
+Important semantics:
+
+- **`null` is not "skip".** `setFields(.{ .nickname = null })` writes SQL
+  NULL. For partial updates where omitted fields must stay untouched, test the
+  optional input and set only provided fields (`if (patch.nickname) |v|
+  _ = try u.setFieldValue("nickname", v);`), or use a separate patch shape.
+- **String values are borrowed.** As with `setFieldValue`, a string passed
+  through `setFields` must stay alive until `Save()` / `SaveExec()` / `Exec()`
+  finishes. JSON/Vector serialized strings are owned by the builder and freed
+  by its `deinit()`.
+- **Errors leave earlier fields applied.** The contract matches repeated
+  `setFieldValue` calls; discard/deinit the builder after an error.
+- **Bulk builders:** `BulkInsertBuilder` starts with one current row — call
+  `setFields` for it, then `Next()` between subsequent rows. Every row in a
+  batch must set the same fields in the same order (set `.nickname = null`
+  explicitly for rows missing an optional value) or `Save()` answers
+  `error.InconsistentRowFields`. `BulkUpdateBuilder` sets the current row after
+  `Row(id)`:
+
+```zig
+var bi = try client.user.BulkInsert();
+defer bi.deinit();
+try bi.setFields(.{ .name = "a", .age = 1, .nickname = null });
+_ = try bi.Next();
+try bi.setFields(.{ .name = "b", .age = 2, .nickname = "bee" });
+var ids = try bi.Save();
+defer ids.deinit();
+
+var bu = client.user.BulkUpdate();
+defer bu.deinit();
+const row = try bu.Row(id);
+try row.setFields(.{ .status = 40 });
+try bu.Save();
+```
+
+### Request-level combination
+
+A typical request combines the helpers rather than mixing styles per call:
+
+```zig
+var lease = try pool.leaseCtx(&ctx);
+defer lease.release();
+
+var stats: zent.sql_driver.QueryStats = .{};
+var q = client.user.Query();
+defer q.deinit();
+try q.apply(.{
+    .where = conditions[0..n],
+    .order_by = &.{zent.sql.OrderDesc("create_time")},
+    .stats = &stats,
+});
+var page = try q.paged(page_num, page_size);
+defer page.deinit();
+
+try zent.crud_helpers.withTx(client, struct {
+    fn run(tx: anytype) !void {
+        var u = tx.user.Update();
+        defer u.deinit();
+        try u.setFields(.{ .status = 30, .update_time = now });
+        _ = try u.Where(.{tx.user.predicates.idEQ(.{ .int = user_id })});
+        try u.Save();
+    }
+}.run);
+```
+
+`Lease` keeps one connection and prepared-statement cache for the request;
+`QueryStats` records query count/duration/wait; `apply` centralises query
+conditions; `paged()` folds count and page into one statement where eligible;
+`withTx` + `setFields` keep multi-write changes consistent.
+
+### Anti-patterns for the bulk helpers
+
+| Anti-pattern | Do this instead |
+|---|---|
+| Using `apply`'s `limit`/`offset` and also `paged()` | Pick one: manual window + `All()`, or `paged()` |
+| Passing a DTO with `?T` fields to `setFields` and expecting `null` to be skipped | `null` writes SQL NULL; filter optional inputs and call `setFieldValue` per present field |
+| `setFields` on immutable `UpdateBuilder` fields | Fix the schema/call site; compile-time check rejects it |
+| `Select`/`WithEdge`/`Aggregate`/`Modify` as `apply` options | Call those methods directly (comptime arguments/callbacks) |
+| Bulk insert rows with different field sets | Set the same fields in every row; write `null` explicitly for missing optionals |
+| Reusing a builder after `apply`/`setFields` returned an error | Discard it; earlier options/fields remain applied |
+| Repeating `_ = try q.Where(...)` across a function | Use a named options struct with `apply`, or a repository query builder |
 
 **Eager edges: `WithEdgeOptions` (Z10, v0.31.0).** Default `WithEdge("posts")`
 is a LEFT join — parents without posts survive with `edges.posts == null`.
