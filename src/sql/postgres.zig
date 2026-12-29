@@ -142,6 +142,15 @@ pub const PostgresDriver = struct {
     /// `resetSession` when this is still false. `ping` uses `PQexec` directly
     /// and does not set it.
     session_dirty: bool = false,
+    /// Keep cached named prepared statements across `resetSession` instead of
+    /// evicting them. Defaults to `false`: named statements bind relation OIDs
+    /// against the `search_path`/temp objects in effect at `PQprepare` time, so
+    /// a later borrower must not inherit a statement bound to a previous
+    /// borrower's schema. Set by `ConnPool.Options.preserve_prepared_on_reset`
+    /// for applications that never change `search_path`/role or use TEMP
+    /// objects on pooled connections; `resetSession` still drops temp objects,
+    /// resets GUCs/timeouts, unlocks advisory locks and restores encoding.
+    preserve_prepared_on_reset: bool = false,
     /// Wire format requested for query result columns (`resultFormat` passed to
     /// `PQexecParams` / `PQexecPrepared`). Defaults to `.text` for broadest
     /// server compatibility (including partial PG-wire servers); set `.binary`
@@ -262,7 +271,9 @@ pub const PostgresDriver = struct {
 
     pub fn close(self: *PostgresDriver) void {
         if (self.cache) |*cch| {
-            cch.evictAll(self, releaseStmt);
+            // PQfinish ends the session and drops its prepared statements
+            // server-side; only the local handles need releasing here.
+            cch.evictAll(self, releaseStmtLocal);
         }
         c.PQfinish(self.conn);
     }
@@ -274,18 +285,38 @@ pub const PostgresDriver = struct {
     /// re-resolve them. Evicting `self.cache` here prevents a subsequent
     /// borrower from hitting a plan bound to a previous borrower's `search_path`
     /// (cross-tenant read/write) or a dropped `TEMP TABLE` (SQLSTATE `0A000`).
+    ///
+    /// Eviction runs in the **same single round trip** as the session cleanup:
+    /// `DEALLOCATE ALL` clears the server-side statements, then the local cache
+    /// handles are dropped without one `DEALLOCATE` per entry. Applications
+    /// that never change `search_path`/role or use TEMP objects on pooled
+    /// connections can set `preserve_prepared_on_reset` to skip eviction (the
+    /// cleanup still runs, so cached statements bound to a changed search_path
+    /// or a dropped temp table are the caller's contract to avoid).
     pub fn resetSession(self: *PostgresDriver) !void {
         try self.ensureAlive();
-        if (self.cache) |*cch| {
-            cch.evictAll(self, releaseStmt);
+        // Execute all cleanup in one simple-query round trip. Drop temp
+        // objects and reset GUCs (search_path, role, statement_timeout) BEFORE
+        // unlocking advisory locks, and schema-qualify `pg_catalog.` so a
+        // previous borrower cannot shadow `pg_advisory_unlock_all()` via
+        // pg_temp. `DISCARD ALL` cannot join this multi-statement query
+        // (PostgreSQL refuses it inside a transaction block), so the eviction
+        // path prepends `DEALLOCATE ALL` instead.
+        if (self.preserve_prepared_on_reset) {
+            try self.execSimple(
+                "DISCARD TEMP; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); SET client_encoding TO 'UTF8'",
+            );
+        } else {
+            try self.execSimple(
+                "DEALLOCATE ALL; DISCARD TEMP; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); SET client_encoding TO 'UTF8'",
+            );
+            if (self.cache) |*cch| {
+                // Server-side statements are already gone; release only the
+                // local PGresult/handles. Doing this after a successful cleanup
+                // keeps the local cache consistent if the cleanup query fails.
+                cch.evictAll(self, releaseStmtLocal);
+            }
         }
-        // Execute all four cleanup statements in one simple-query round trip.
-        // Drop temp objects and reset GUCs (search_path, role, statement_timeout)
-        // BEFORE unlocking advisory locks, and schema-qualify `pg_catalog.` so a
-        // previous borrower cannot shadow `pg_advisory_unlock_all()` via pg_temp.
-        try self.execSimple(
-            "DISCARD TEMP; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); SET client_encoding TO 'UTF8'",
-        );
         self.current_statement_timeout = .default;
         self.result_format = .text;
         self.session_dirty = false;

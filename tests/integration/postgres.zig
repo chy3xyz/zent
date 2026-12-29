@@ -5846,6 +5846,101 @@ test "Postgres: pool session reset clears leftover SET and temp table" {
     }
 }
 
+test "Postgres: pool reset evicts prepared cache by default and keeps it when opted in" {
+    const allocator = testing.allocator;
+    var probe = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer probe.close();
+    // Partial PG-wire servers may not implement DEALLOCATE ALL.
+    _ = probe.exec("DEALLOCATE ALL", &.{}) catch return error.SkipZigTest;
+
+    const connectFn = struct {
+        fn f(a: std.mem.Allocator) !PostgresDriver {
+            if (std.process.Environ.getPosix(std.testing.environ, "PG_DSN")) |dsn| {
+                return PostgresDriver.connect(a, dsn);
+            }
+            const user = std.process.Environ.getPosix(std.testing.environ, "USER") orelse "n0x";
+            const conninfo = try a.print("host=localhost dbname=zent_test user={s}", .{user});
+            defer a.free(conninfo);
+            return PostgresDriver.connect(a, conninfo);
+        }
+    }.f;
+
+    // Default: a release evicts the cache, so the next borrow re-prepares the
+    // same parameterised SQL (issue #14's reproduction shape).
+    {
+        var pool = try ConnPool(PostgresDriver).init(allocator, .{
+            .connect = connectFn,
+            .min_connections = 1,
+            .max_connections = 1,
+            .health_check_on_borrow = false,
+            .statement_cache = true,
+            .reset_session_on_release = true,
+        });
+        defer pool.deinit();
+
+        {
+            const conn = try pool.borrow();
+            defer pool.release(conn);
+            _ = try conn.exec("SELECT $1::int", &.{.{ .int = 1 }});
+        }
+        const first = pool.stats();
+        try testing.expectEqual(@as(usize, 1), first.cache_prepares);
+        try testing.expectEqual(@as(usize, 0), first.cache_hits);
+        try testing.expect(first.cache_invalidations >= 1);
+
+        {
+            const conn = try pool.borrow();
+            defer pool.release(conn);
+            var rows = try conn.query("SELECT $1::int", &.{.{ .int = 2 }});
+            defer rows.deinit();
+            const row = rows.next() orelse return error.NoRow;
+            if (rows.nextError()) |err| return err;
+            try testing.expectEqual(@as(i64, 2), row.getInt(0) orelse return error.UnexpectedNull);
+        }
+        const second = pool.stats();
+        try testing.expectEqual(@as(usize, 2), second.cache_prepares);
+        try testing.expectEqual(@as(usize, 0), second.cache_hits);
+    }
+
+    // Opt-in: release still resets the session, but the named statement stays
+    // cached and the next borrow hits it instead of re-preparing.
+    {
+        var pool = try ConnPool(PostgresDriver).init(allocator, .{
+            .connect = connectFn,
+            .min_connections = 1,
+            .max_connections = 1,
+            .health_check_on_borrow = false,
+            .statement_cache = true,
+            .reset_session_on_release = true,
+            .preserve_prepared_on_reset = true,
+        });
+        defer pool.deinit();
+
+        {
+            const conn = try pool.borrow();
+            defer pool.release(conn);
+            _ = try conn.exec("SELECT $1::int", &.{.{ .int = 1 }});
+        }
+        const first = pool.stats();
+        try testing.expectEqual(@as(usize, 1), first.cache_prepares);
+        try testing.expectEqual(@as(usize, 0), first.cache_invalidations);
+
+        {
+            const conn = try pool.borrow();
+            defer pool.release(conn);
+            var rows = try conn.query("SELECT $1::int", &.{.{ .int = 2 }});
+            defer rows.deinit();
+            const row = rows.next() orelse return error.NoRow;
+            if (rows.nextError()) |err| return err;
+            try testing.expectEqual(@as(i64, 2), row.getInt(0) orelse return error.UnexpectedNull);
+        }
+        const second = pool.stats();
+        try testing.expectEqual(@as(usize, 1), second.cache_prepares);
+        try testing.expect(second.cache_hits >= 1);
+        try testing.expectEqual(@as(usize, 0), second.cache_invalidations);
+    }
+}
+
 test "PostgreSQL: Tx.savepoint / savepointRollback / savepointRelease round-trip" {
     const allocator = testing.allocator;
     var drv = connect(allocator) catch |err| return skipIfNoServer(err);

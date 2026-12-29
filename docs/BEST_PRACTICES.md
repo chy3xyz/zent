@@ -1333,8 +1333,16 @@ const drv = pool.asDriver();
   GUCs / user variables, advisory locks and timeouts do not leak to the next
   borrower. A reset that fails drops the connection. The round trip is
   skipped when the borrower issued no statement (`session_dirty` stays
-  false after a ping-only borrow). PostgreSQL uses `RESET ALL` (not
-  `DISCARD ALL`) so named prepared statements survive; MySQL
+  false after a ping-only borrow). PostgreSQL resets with `RESET ALL`
+  (not `DISCARD ALL`, which refuses to run in a multi-statement round trip)
+  and evicts cached named statements on release by default, because they
+  bind relation OIDs to the previous borrower's `search_path` / temp
+  objects; the eviction is folded into the same cleanup round trip via
+  `DEALLOCATE ALL`. Set
+  `Options.preserve_prepared_on_reset = true` if pooled borrowers never
+  change `search_path`/`ROLE` or use TEMP objects / DDL, so prepared
+  statements survive release and repeated short transactions skip
+  re-prepare. SQLite keeps its cache across the reset; MySQL
   `mysql_reset_connection` drops prepared statements, so that connection's
   cache is evicted on release — hold a `Lease` across the request if MySQL
   cache hits between statements matter.
@@ -2120,7 +2128,12 @@ failures, memory leaks, and multi-tenant leaks in application code.
 - **Hold a `Lease` or `Tx` when you want prepared-statement reuse on PostgreSQL:**
   `PostgresDriver.resetSession` evicts the per-connection statement cache on
   pool release so a previous borrower's `search_path` or `TEMP TABLE` cannot
-  leak relation OIDs across tenants or trigger SQLSTATE `0A000`.
+  leak relation OIDs across tenants or trigger SQLSTATE `0A000`. If the
+  application never changes `search_path`/`ROLE` and never uses TEMP objects
+  on pooled connections, `Options.preserve_prepared_on_reset = true` keeps
+  named statements across release (still resetting temp objects, GUCs,
+  advisory locks and encoding) so short per-statement/per-transaction borrows
+  do not re-prepare every time.
 - **Do not leave raw `BEGIN` open on pooled connections:** All three drivers
   (including MySQL via `SERVER_STATUS_IN_TRANS`) detect ambient transactions on
   `release()` and roll them back, and PostgreSQL skips `SET statement_timeout`

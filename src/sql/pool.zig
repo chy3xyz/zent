@@ -124,12 +124,28 @@ pub fn ConnPool(comptime D: type) type {
             /// timeouts and advisory locks). **On by default.** A reset that
             /// fails drops the connection instead of handing the next borrower
             /// someone else's session. Skipped when the borrower issued no
-            /// statement (`session_dirty` is still false). PostgreSQL and SQLite keep prepared
+            /// statement (`session_dirty` is still false). PostgreSQL resets
+            /// session state and evicts cached named statements by default
+            /// (see `preserve_prepared_on_reset`); SQLite keeps prepared
             /// statements across the reset; MySQL `mysql_reset_connection`
             /// drops them, so that connection's cache is evicted and the next
             /// statements refill it. Hold a `Lease` (or a transaction) across a
             /// request when MySQL cache hits between statements matter.
             reset_session_on_release: bool = true,
+            /// Keep prepared statements cached across the release-path
+            /// `resetSession` instead of evicting them. **Off by default**:
+            /// PostgreSQL named statements bind relation OIDs to the
+            /// `search_path` / temp objects active when prepared, so evicting
+            /// on reset prevents a later borrower from resolving against a
+            /// previous borrower's schema (or a dropped `TEMP TABLE`). Enable
+            /// only when borrowers never change `search_path`, `ROLE` /
+            /// `SESSION AUTHORIZATION` or use TEMP objects / DDL on pooled
+            /// connections; reset still drops temp objects, resets GUCs and
+            /// timeouts, releases advisory locks and restores client_encoding.
+            /// PostgreSQL only: SQLite already keeps its cache across reset,
+            /// and MySQL's `mysql_reset_connection` deallocates server-side
+            /// prepared statements so its cache is always evicted.
+            preserve_prepared_on_reset: bool = false,
             /// Factory that opens a new connection. Omit when `connectCtx`
             /// is provided (e.g. a factory closing over runtime config).
             connect: ?ConnectFn = null,
@@ -488,9 +504,13 @@ pub fn ConnPool(comptime D: type) type {
         /// attached a cache keeps it; otherwise `statement_cache` installs the
         /// driver's default empty cache.
         fn configureOpened(self: *Self, conn: *D) void {
-            if (!self.options.statement_cache) return;
-            if (comptime @hasField(D, "cache")) {
-                if (conn.cache == null) conn.cache = .{};
+            if (self.options.statement_cache) {
+                if (comptime @hasField(D, "cache")) {
+                    if (conn.cache == null) conn.cache = .{};
+                }
+            }
+            if (comptime @hasField(D, "preserve_prepared_on_reset")) {
+                conn.preserve_prepared_on_reset = self.options.preserve_prepared_on_reset;
             }
         }
 
@@ -2637,6 +2657,8 @@ test "ConnPool.Options.productionRecommended queues on saturation" {
     try std.testing.expectEqual(@as(u32, 2_000), opts.max_wait_ms);
     try std.testing.expect(opts.health_check_on_borrow);
     try std.testing.expectEqual(@as(u64, 5_000), opts.health_check_interval_ms);
+    // Safe default: PostgreSQL resets evict cached prepared statements.
+    try std.testing.expect(!opts.preserve_prepared_on_reset);
     opts.connect = struct {
         fn f(a: std.mem.Allocator) !SQLiteDriver {
             return SQLiteDriver.open(a, ":memory:");

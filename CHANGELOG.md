@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`ConnPool.Options.preserve_prepared_on_reset`** (default `false`, PostgreSQL only): keep cached named prepared statements across the release-path `resetSession` while still dropping temp objects, resetting GUCs/timeouts, unlocking advisory locks and restoring `client_encoding`. Intended for applications whose pooled borrowers never change `search_path`/role or use TEMP objects / DDL; default remains evict-on-reset so stale relation OIDs cannot cross borrowers. SQLite already preserves its cache; MySQL's `mysql_reset_connection` drops server-side prepared statements and cannot preserve them.
+
+### Fixed
+
+- **PostgreSQL release reset no longer sends one `DEALLOCATE` per cached statement (issue #14).** `resetSession` now folds `DEALLOCATE ALL` into the existing single cleanup round trip and releases the local cache handles without a network call, so resetting a connection with N cached statements costs 1 round trip instead of N+1; closing a connection likewise only releases local handles (session close drops server-side statements). Repeated short borrow/transaction workloads on PostgreSQL can opt into prepared-statement reuse across releases with `Options.preserve_prepared_on_reset = true`.
+
 ## [1.1.1] - 2026-12-29
 
 ### Fixed
