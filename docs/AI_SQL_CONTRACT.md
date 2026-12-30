@@ -118,6 +118,8 @@ bash scripts/check-version.sh                    # 版本一致性
 
 ## 7. Golden 模板索引（复制这些，别从零发明）
 
+按「自然语言意图 → API → 三方言生成 SQL」查找时，先看 `docs/SQL_COOKBOOK.md`，再按下面的 `file:line` 读可运行代码。
+
 | 模式 | 权威位置 | 它钉住什么 |
 |---|---|---|
 | Schema / comptime graph | `examples/start/main.zig:23`；`src/codegen/graph.zig` (`toSnakeCase`, `buildGraph`) | 名称派生四层一致、comptime 内省 |

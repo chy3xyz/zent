@@ -325,6 +325,13 @@ pub fn previewStatement(
     };
     defer gpa.free(translated.sql);
     stats.statements += 1;
+    if (translated.placeholders > 0 and translated.numbered > 0) {
+        stats.failed += 1;
+        try err.print("check_sql: {s}:{d}: failed problem=mixed_placeholders question={d} numbered={d}\n", .{
+            label, statement.line, translated.placeholders, translated.numbered,
+        });
+        return .done;
+    }
     if (translated.placeholders != param_count) {
         stats.failed += 1;
         try err.print("check_sql: {s}:{d}: failed problem=parameter_mismatch params={d} expected={d}\n", .{
@@ -1282,4 +1289,12 @@ test "previewStatement renders all three dialects offline and fails on a param m
     try std.testing.expectEqual(@as(usize, 1), stats2.failed);
     try std.testing.expectEqual(@as(usize, 0), out2.written().len);
     try std.testing.expect(std.mem.indexOf(u8, err_out.written(), "problem=parameter_mismatch params=1 expected=2") != null);
+
+    var err_mixed = std.Io.Writer.Allocating.init(allocator);
+    defer err_mixed.deinit();
+    var stats3 = Stats{};
+    const mixed = Statement{ .text = "SELECT '$1' WHERE a = $1 AND b = ?", .line = 3 };
+    try std.testing.expectEqual(.done, try previewStatement(allocator, "m.sql", mixed, 1, &out2.writer, &err_mixed.writer, &stats3));
+    try std.testing.expectEqual(@as(usize, 1), stats3.failed);
+    try std.testing.expect(std.mem.indexOf(u8, err_mixed.written(), "problem=mixed_placeholders question=1 numbered=1") != null);
 }

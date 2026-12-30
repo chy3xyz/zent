@@ -46,6 +46,11 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src examples tests build.zig
 
+      - name: AI SQL scope/dialect lint
+        run: |
+          bash scripts/check-ai-sql.sh --self-test
+          bash scripts/check-ai-sql.sh examples
+
       - name: Build
         run: zig build
 

@@ -98,8 +98,11 @@ pub const Rendered = struct {
 /// mismatch between the number of placeholders and `args.len` returns
 /// `error.ParamCountMismatch` before the statement reaches the server — the
 /// same fail-loud contract as SQLite's `bindArgs`, so an absent binding can
-/// never silently become NULL. This function does **not** quote identifiers or
-/// apply privacy/interceptors: pair it with `zent.scope` for tenant-scoped SQL.
+/// never silently become NULL. A template already carrying native `$n`
+/// placeholders plus `?` returns `error.MixedPlaceholders`, because the
+/// rewritten numbers would collide. This function does **not** quote
+/// identifiers or apply privacy/interceptors: pair it with `zent.scope` for
+/// tenant-scoped SQL.
 pub fn render(
     dialect: Dialect,
     allocator: std.mem.Allocator,
@@ -108,6 +111,7 @@ pub fn render(
 ) !Rendered {
     const translated = try dialect_mod.translatePlaceholdersWithCountAlloc(dialect, allocator, template);
     errdefer allocator.free(translated.sql);
+    if (translated.placeholders > 0 and translated.numbered > 0) return error.MixedPlaceholders;
     if (translated.placeholders != args.len) return error.ParamCountMismatch;
     return .{ .sql = translated.sql, .args = args };
 }
@@ -739,6 +743,7 @@ test "render numbers portable ? templates per dialect and refuses an argument mi
 
     try std.testing.expectError(error.ParamCountMismatch, render(Dialect.postgres, allocator, template, &[_]Value{args[0]}));
     try std.testing.expectError(error.ParamCountMismatch, render(Dialect.sqlite, allocator, "SELECT ?", &.{}));
+    try std.testing.expectError(error.MixedPlaceholders, render(Dialect.postgres, allocator, "SELECT '$1' WHERE a = $1 AND b = ?", &[_]Value{ args[0], args[1] }));
 }
 
 test "checkStatement classifies comment-only SQL as empty and MySQL 1065 as empty" {

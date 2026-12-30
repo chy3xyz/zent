@@ -111,6 +111,7 @@ Modify/Agg/TryBulkUpdate harden; Insert/`setExprArgs` OOM + DDL doc audit;
 - `docs/RELEASING.md` — release flow + consumer hash-sync
 - `docs/ARCHITECTURE.md` — layer map + memory ownership contract
 - `docs/AI_SQL_CONTRACT.md` — hard constraints, verification loop and golden template index for AI agents writing zent SQL
+- `docs/SQL_COOKBOOK.md` — intent → API → generated SQL / golden file map
 - `docs/superpowers/specs/` — design specs (benchmark, …)
 - `CHANGELOG.md` — Keep a Changelog (release discipline)
 
