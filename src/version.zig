@@ -17,7 +17,7 @@
 //!     if (!std.mem.eql(u8, zent.version, "0.38.0")) @compileError("zent pin drift");
 //! }
 //! ```
-pub const version = "1.2.0";
+pub const version = "1.2.1";
 
 const std = @import("std");
 

@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-30
+
 ### Added
 
 - **`docs/AI_SQL_CONTRACT.md`** — a machine-oriented contract for AI agents writing zent SQL: 0.17.1/zbp preflight, API-selection table, builder/ownership/security/dialect red lines, mandatory verification loop (`checkStatement`, SQLite/Golden tests, `zig_zbp_lint`), a `file:line` golden template index and a copyable PR self-check list. Linked from `AGENTS.md` Docs map.
