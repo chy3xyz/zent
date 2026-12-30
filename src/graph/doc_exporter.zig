@@ -76,6 +76,168 @@ pub fn toMarkdownDoc(allocator: std.mem.Allocator, comptime infos: []const TypeI
     return allocator.dupe(u8, buf.items);
 }
 
+/// A machine-readable schema snapshot for AI agents and tooling: logical field
+/// names, physical `column_name`s, per-dialect SQL types, edges, indexes and
+/// views in one JSON document. Prefer this over grepping `schema.zig` when
+/// generating SQL — every spelling the codegen emits is here.
+///
+/// Caller owns the returned string and frees it with `allocator.free()`.
+/// Temporary strings (formatted defaults, arrays) live in an arena and are
+/// released before this function returns.
+pub fn toJsonDoc(allocator: std.mem.Allocator, comptime infos: []const TypeInfo) ![]u8 {
+    @setEvalBranchQuota(comptime budget.graph(infos.len));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const SqlTypes = struct {
+        sqlite3: []const u8,
+        postgres: []const u8,
+        mysql: []const u8,
+    };
+    const FieldDoc = struct {
+        name: []const u8,
+        column_name: []const u8,
+        field_type: []const u8,
+        zig_type: []const u8,
+        sql_types: SqlTypes,
+        optional: bool,
+        nillable: bool,
+        unique: bool,
+        immutable: bool,
+        is_id: bool,
+        is_version: bool,
+        sensitive: bool,
+        max_length: ?usize,
+        vector_dims: ?usize,
+        sql_type_override: ?[]const u8,
+        default: ?[]const u8,
+        enum_values: []const []const u8,
+    };
+    const EdgeDoc = struct {
+        name: []const u8,
+        target_name: []const u8,
+        relation: []const u8,
+        kind: []const u8,
+        required: bool,
+        unique: bool,
+        inverse_name: ?[]const u8,
+        ref: ?[]const u8,
+        field_name: ?[]const u8,
+        through_name: ?[]const u8,
+        order_by: ?[]const u8,
+        desc: bool,
+        limit: ?usize,
+    };
+    const IndexDoc = struct {
+        name: []const u8,
+        columns: []const []const u8,
+        unique: bool,
+        method: ?[]const u8,
+        opclass: ?[]const u8,
+    };
+    const EntityDoc = struct {
+        name: []const u8,
+        table_name: []const u8,
+        pk_field: []const u8,
+        is_view: bool,
+        view_sql: ?[]const u8,
+        soft_delete: bool,
+        fields: []const FieldDoc,
+        edges: []const EdgeDoc,
+        indexes: []const IndexDoc,
+    };
+    const Root = struct {
+        schema_version: u32 = 1,
+        entities: []const EntityDoc,
+    };
+
+    const entities = try a.alloc(EntityDoc, infos.len);
+    inline for (infos, 0..) |info, i| {
+        const fields = try a.alloc(FieldDoc, info.fields.len);
+        inline for (info.fields, 0..) |f, fi| {
+            const default_text: ?[]const u8 = switch (f.default) {
+                .none => null,
+                .bool => |b| if (b) "true" else "false",
+                .int => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
+                .float => |x| try std.fmt.allocPrint(a, "{d}", .{x}),
+                .string => |s| s,
+            };
+            fields[fi] = .{
+                .name = f.name,
+                .column_name = f.column_name,
+                .field_type = @tagName(f.field_type),
+                .zig_type = @typeName(f.zig_type),
+                .sql_types = .{
+                    .sqlite3 = f.sqlType(Dialect.sqlite),
+                    .postgres = f.sqlType(Dialect.postgres),
+                    .mysql = f.sqlType(Dialect.mysql),
+                },
+                .optional = f.optional,
+                .nillable = f.nillable,
+                .unique = f.unique,
+                .immutable = f.immutable,
+                .is_id = f.is_id,
+                .is_version = f.is_version,
+                .sensitive = f.sensitive,
+                .max_length = f.max_length,
+                .vector_dims = f.vector_dims,
+                .sql_type_override = f.sql_type_override,
+                .default = default_text,
+                .enum_values = f.enum_values,
+            };
+        }
+        const edges = try a.alloc(EdgeDoc, info.edges.len);
+        inline for (info.edges, 0..) |e, ei| {
+            edges[ei] = .{
+                .name = e.name,
+                .target_name = e.target_name,
+                .relation = @tagName(e.relation),
+                .kind = @tagName(e.kind),
+                .required = e.required,
+                .unique = e.unique,
+                .inverse_name = e.inverse_name,
+                .ref = e.ref,
+                .field_name = e.field_name,
+                .through_name = e.through_name,
+                .order_by = e.order_by,
+                .desc = e.desc,
+                .limit = e.limit,
+            };
+        }
+        const indexes = try a.alloc(IndexDoc, info.indexes.len);
+        inline for (info.indexes, 0..) |ix, ii| {
+            indexes[ii] = .{
+                .name = ix.name,
+                .columns = ix.columns,
+                .unique = ix.unique,
+                .method = ix.method,
+                .opclass = ix.opclass,
+            };
+        }
+        entities[i] = .{
+            .name = info.name,
+            .table_name = info.table_name,
+            .pk_field = info.pk_field,
+            .is_view = info.is_view,
+            .view_sql = info.view_sql,
+            .soft_delete = info.soft_delete,
+            .fields = fields,
+            .edges = edges,
+            .indexes = indexes,
+        };
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var stringify: std.json.Stringify = .{
+        .writer = &out.writer,
+        .options = .{ .whitespace = .indent_2 },
+    };
+    try stringify.write(Root{ .entities = entities });
+    return out.toOwnedSlice();
+}
+
 // ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
@@ -184,4 +346,38 @@ test "Markdown data dictionary handles 64-table graph without exceeding eval bra
 
     try std.testing.expect(std.mem.indexOf(u8, doc, "## Entity: `Entity0`") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "## Entity: `Entity63`") != null);
+}
+
+test "toJsonDoc emits a parseable schema snapshot with column names and dialect types" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const Item = schema("Item", .{
+        .table_name = "shop_item",
+        .fields = &.{
+            field.Int("id"),
+            field.String("sku").StorageKey("sku_code").VarChar(64).Default("none"),
+        },
+    });
+    const info = comptime fromSchema(Item);
+
+    const doc = try toJsonDoc(allocator, &.{info});
+    defer allocator.free(doc);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, doc, .{});
+    defer parsed.deinit();
+    const entities = parsed.value.object.get("entities").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), entities.len);
+    const entity = entities[0].object;
+    try std.testing.expectEqualStrings("shop_item", entity.get("table_name").?.string);
+    const fields = entity.get("fields").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), fields.len);
+    try std.testing.expectEqualStrings("sku_code", fields[1].object.get("column_name").?.string);
+    try std.testing.expectEqualStrings("none", fields[1].object.get("default").?.string);
+    try std.testing.expectEqual(@as(i64, 64), fields[1].object.get("max_length").?.integer);
+    const sql_types = fields[1].object.get("sql_types").?.object;
+    try std.testing.expectEqualStrings("VARCHAR(64)", sql_types.get("mysql").?.string);
+    try std.testing.expectEqualStrings("TEXT", sql_types.get("postgres").?.string);
 }

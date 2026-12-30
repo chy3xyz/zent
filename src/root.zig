@@ -120,6 +120,7 @@ pub const services = struct {
     pub const shard = @import("services/shard.zig");
     /// Environment assemblers: single-store, pooled, sharded, test.
     pub const helpers = @import("services/helpers.zig");
+    pub const testing = @import("services/testing.zig");
 };
 
 pub const crud = services.crud;
@@ -127,6 +128,7 @@ pub const crud_helpers = services.crud_helpers;
 pub const outbox = services.outbox;
 pub const shard = services.shard;
 pub const helpers = services.helpers;
+pub const sql_testing = services.testing;
 
 /// The shared vocabulary below every layer: no module in here imports another
 /// package, so it is safe for `core`, `codegen`, `sql` and the services to use

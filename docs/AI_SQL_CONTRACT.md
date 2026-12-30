@@ -12,6 +12,7 @@
 2. 通过 zig-mcp 加载速查卡：`zbp_guide(topic="quick")`（或读 `zig://zbp/quick-card`）；深入主题按需 `leak` / `memory` / `errors` / `comptime` / `migration`。
 3. 不确定语言或 stdlib API 时，**先查** `langref_search` / `langref_section`、本地 `lib/std` 或 ZLS（`zig_hover`、`zig_completion`、`zig_signature_help`、`zig_definition`），再写代码。禁止「先写再等编译器报错」来试探 API。
 4. 按查询形状先读 `docs/BEST_PRACTICES.md` 对应章节和本文 §7 的 golden 模板，**优先复制已通过测试的模式**，不要自创 API 拼写。
+5. 写 SQL 前先拿 schema 快照：`zig build export-schema > schema.json`（`zent.graph.doc_exporter.toJsonDoc`，§7），直接查物理 `table_name` / `column_name` / 三方言 SQL 类型 / 边 / 索引，而不是 grep `schema.zig` 猜列名。
 
 > 给 AI 的硬要求：回复里先列出「依据的文档/源码位置」和「准备改动的单个文件/函数」，再动手。
 
@@ -107,7 +108,7 @@ bash scripts/check-version.sh                    # 版本一致性
    - `sql_statement.checkStatement`（`src/sql/statement.zig:204`）再对真实连接做 prepare-only 验证，不 step/execute；CLI 见 `examples/check_sql/cli.zig:99` 与 `zig build run-check-sql`。
    - `bash scripts/check-ai-sql.sh --self-test && bash scripts/check-ai-sql.sh examples`：静态检查裸调用是否接了 `zent.scope`，以及 PG/MySQL 方言混用与 JOIN 中未限定的共享列；确有正当直通的调用标注 `// zent-scope: pass-through <reason>`。
 2. **断言生成的 SQL 文本**：typed builder 用 `Selector.query()` / 测试 spy driver 的 `last_sql_owned`；裸 SQL 用 `zent.scope.withClause` 的输出字符串断言参数顺序、括号与表限定。
-3. **真实结果闭环**：SQLite `:memory:` + `migrateSchema` 做 hermetic 测试；真实 PG 用 `beginTx` + `defer rollback` 探针，并在事务外断言无残留；跨方言差异进 `tests/integration/dialect_matrix.zig`。
+3. **真实结果闭环**：`zent.sql_testing.withSqliteMemory(std.testing.allocator, infos, body)`（`src/services/testing.zig`）一行完成 `:memory:` + `migrateSchema` + 关闭，0-leak 验证；真实 PG 用 `beginTx` + `defer rollback` 探针，并在事务外断言无残留；跨方言差异进 `tests/integration/dialect_matrix.zig`。
 4. **静态形状扫描**：`zig_ast_query`（`empty_catch` / `catch_unreachable` / `undefined_init` / `unreachable_literal` / `panic`）+ `zig_zbp_lint`。
 5. **OOM 泄漏回归**：新写装配路径补进 `src/test/allocation_failures*.zig`；列表增长 sweep 需要 `NoRemap` 包装以避免 Linux `mremap` 导致的 `NondeterministicMemoryUsage`。
 
@@ -118,6 +119,8 @@ bash scripts/check-version.sh                    # 版本一致性
 | 模式 | 权威位置 | 它钉住什么 |
 |---|---|---|
 | Schema / comptime graph | `examples/start/main.zig:23`；`src/codegen/graph.zig` (`toSnakeCase`, `buildGraph`) | 名称派生四层一致、comptime 内省 |
+| 机器可读 schema JSON | `src/graph/doc_exporter.zig` (`toJsonDoc`)；`examples/export_schema/main.zig` | logical/物理列名、三方言类型、边/索引/视图 |
+| SQLite 测试脚手架 | `src/services/testing.zig` (`withSqliteMemory`)；`docs/BEST_PRACTICES.md` §8 | `:memory:` + `migrateSchema` + 0-leak 收尾 |
 | 单表 CRUD / matched vs changed rows | `src/services/crud_helpers.zig:1143`、`:1230` | tuple predicate、MySQL 幂等写语义 |
 | 分页与游标 | `src/codegen/query.zig:2743`、`:5673`；`src/services/crud_helpers.zig:831`、`:1856`、`:2525` | 窗口统计分页与回退、溢出钳制、keyset |
 | `withStats` / `QueryStats` | `src/codegen/query.zig:1259`；`src/sql/driver.zig:566`；`src/sql/pool.zig:6437` | 每请求统计与事务计数 |

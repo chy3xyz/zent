@@ -2130,7 +2130,10 @@ try tx.commit();
 - **Logic** (no DB): pure functions only — test pricing, state machines,
   commission math directly.
 - **Typed surface**: sqlite in-memory (`SQLiteDriver.open(allocator, ":memory:")`
-  + `migrateSchema`) — fast, hermetic. See `crud_helpers` tests.
+  + `migrateSchema`) — fast, hermetic. See `crud_helpers` tests. The one-call
+  `zent.sql_testing.withSqliteMemory(std.testing.allocator, infos, body)`
+  (`src/services/testing.zig`) opens, migrates and closes the fixture for you,
+  so an SQL test is ~10 lines instead of 60.
 - **Real PG, rolled back**: `beginTx` + `defer rollback` — writes never
   persist; probe connectivity first and `return error.SkipZigTest` when the
   DB is down. Use unique fixture IDs (e.g. `9_999_xxx`) to avoid colliding

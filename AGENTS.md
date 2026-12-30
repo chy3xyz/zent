@@ -20,6 +20,7 @@
 - `zig build run-pool` — run the `examples/pool` connection-pool demo
 - `zig build run-interceptor` — run the `examples/interceptor` multi-tenant demo
 - `zig build run-check-sql` — run the `examples/check_sql` raw-SQL checker (Z28 CLI)
+- `zig build export-schema` — print a machine-readable JSON schema snapshot for the `examples/start` graph (redirect to a file)
 - `zig fmt --check src examples tests build.zig` — formatting
 - `bash scripts/check-version.sh` — release-consistency gate (CI)
 - `bash scripts/check-ai-sql.sh [--self-test] [path ...]` — static linter for AI-written raw SQL: unscoped `driver.query/exec` / `queryRows` and non-portable dialect constructs (default path `examples`)

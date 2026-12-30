@@ -329,6 +329,33 @@ pub fn build(b: *std.Build) void {
     check_sql_step.dependOn(&run_check_sql.step);
 
     // -------------------------------------------------------------
+    // Example: export_schema (machine-readable schema snapshot for AI/tooling)
+    // -------------------------------------------------------------
+    const start_schema_mod = b.createModule(.{
+        .root_source_file = b.path("examples/start/schema.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    start_schema_mod.addImport("zent", zent_mod);
+
+    const export_schema_mod = b.createModule(.{
+        .root_source_file = b.path("examples/export_schema/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    export_schema_mod.addImport("zent", zent_mod);
+    export_schema_mod.addImport("start_schema", start_schema_mod);
+    const export_schema_exe = b.addExecutable(.{
+        .name = "export_schema",
+        .root_module = export_schema_mod,
+    });
+    b.installArtifact(export_schema_exe);
+
+    const run_export_schema = b.addRunArtifact(export_schema_exe);
+    const export_schema_step = b.step("export-schema", "Print a JSON schema snapshot for the start example graph (redirect to a file)");
+    export_schema_step.dependOn(&run_export_schema.step);
+
+    // -------------------------------------------------------------
     // Example: gen_schema (SQL DDL / live DB -> Zig zent Schema)
     // -------------------------------------------------------------
     const gen_schema_cli_mod = b.createModule(.{
