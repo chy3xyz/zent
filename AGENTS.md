@@ -106,6 +106,7 @@ Modify/Agg/TryBulkUpdate harden; Insert/`setExprArgs` OOM + DDL doc audit;
   and file:line evidence
 - `docs/RELEASING.md` — release flow + consumer hash-sync
 - `docs/ARCHITECTURE.md` — layer map + memory ownership contract
+- `docs/AI_SQL_CONTRACT.md` — hard constraints, verification loop and golden template index for AI agents writing zent SQL
 - `docs/superpowers/specs/` — design specs (benchmark, …)
 - `CHANGELOG.md` — Keep a Changelog (release discipline)
 
@@ -418,3 +419,12 @@ see `docs/ARCHITECTURE.md`).
 - `examples/interceptor/` — multi-tenant query-rewriting demo (`UseInterceptor`)
 - `examples/check_sql/` — raw-SQL checker CLI: `checkStatement` over `.sql` files / `--sql`, exit 1 on a failed statement, 0 when only `not_checkable`
 - `tests/integration/` — end-to-end tests
+
+<!-- ZBP_MCP_BIND_START -->
+## Zig 0.17.1 + zbp + zig-mcp 绑定规则
+
+- 本机工具链固定为 **Zig 0.17.1 stable**（`/Users/nx3/DevTools/zig/zig`）；不要凭训练记忆判断 stdlib API，也不要否认 0.17 的存在。
+- 写/改/审查 `.zig` 前，先调用 MCP 工具 `zbp_guide(topic="quick")`（或读取资源 `zig://zbp/quick-card`）加载 0.17 速查卡；深入规则用 `zbp_guide` 的 `leak`/`memory`/`errors`/`comptime`/`migration` 主题，或读取 `zig://zbp/skill` 与 `zig://zbp/reference/*`。
+- 不确定语言规则或 0.17 stdlib API 时，先用 `langref_search(query="关键词")` 检索内嵌的官方 Zig 0.17.1 Language Reference（精确原文片段；`langref_sections()` 列章节、`langref_section(id=...)` 读整节），或查 `/Users/nx3/DevTools/zig-aarch64-macos-0.17.1/lib/std` / 使用 ZLS 工具；禁止凭记忆猜 API。
+- 宣称完成前必须实际通过：`zig_build`、`zig_test`（或 `zig build` + `zig build test`，0 leaks）、`zig_fmt_check`、`zig_zbp_lint`；逐条修编译错误，禁止 `catch unreachable` 或删测试绕过。
+<!-- ZBP_MCP_BIND_END -->
