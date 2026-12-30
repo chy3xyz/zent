@@ -340,16 +340,16 @@ pub fn previewStatement(
         return .done;
     }
 
-    const args = try gpa.alloc(Value, param_count);
-    defer gpa.free(args);
-    @memset(args, .{ .string = "?" });
+    // Placeholder count and style were already validated on PostgreSQL above;
+    // render the other dialects directly from their own lexer so PG-only
+    // dollar-quoted bodies cannot trip a spurious SQLite/MySQL count mismatch.
     for ([_]Dialect{ Dialect.sqlite, Dialect.mysql, Dialect.postgres }) |d| {
-        var rendered = sql_statement.render(d, gpa, statement.text, args) catch |e| {
+        const rendered = zent.sql_dialect.translatePlaceholdersWithCountAlloc(d, gpa, statement.text) catch |e| {
             stats.check_errors += 1;
             try err.print("check_sql: {s}:{d}: the preview could not run: {s}\n", .{ label, statement.line, @errorName(e) });
             return .aborted;
         };
-        defer rendered.deinit(gpa);
+        defer gpa.free(rendered.sql);
         try out.print("{s}:{d}: {s}: {s} params={d}\n", .{
             label, statement.line, d.name, rendered.sql, param_count,
         });
@@ -1297,4 +1297,14 @@ test "previewStatement renders all three dialects offline and fails on a param m
     try std.testing.expectEqual(.done, try previewStatement(allocator, "m.sql", mixed, 1, &out2.writer, &err_mixed.writer, &stats3));
     try std.testing.expectEqual(@as(usize, 1), stats3.failed);
     try std.testing.expect(std.mem.indexOf(u8, err_mixed.written(), "problem=mixed_placeholders question=1 numbered=1") != null);
+
+    // A PostgreSQL dollar-quoted body carrying `?` as data is skipped by the
+    // PG lexer; preview must not abort on a spurious SQLite/MySQL count check.
+    var out_dollar = std.Io.Writer.Allocating.init(allocator);
+    defer out_dollar.deinit();
+    var stats4 = Stats{};
+    const dollar = Statement{ .text = "DO $body$ PERFORM ?; $body$; SELECT ?", .line = 1 };
+    try std.testing.expectEqual(.done, try previewStatement(allocator, "d.sql", dollar, 1, &out_dollar.writer, &err_mixed.writer, &stats4));
+    try std.testing.expectEqual(@as(usize, 1), stats4.ok);
+    try std.testing.expectEqual(@as(usize, 0), stats4.check_errors);
 }

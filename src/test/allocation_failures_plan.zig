@@ -49,6 +49,8 @@ const std = @import("std");
 const driver = @import("../sql/driver.zig");
 const sql = @import("../sql/builder.zig");
 const dialect = @import("../base/dialect.zig");
+const sql_statement = @import("../sql/statement.zig");
+const doc_exporter = @import("../graph/doc_exporter.zig");
 const migrate = @import("../migrate.zig");
 const graph_mod = @import("../codegen/graph.zig");
 const codegen = @import("../codegen/client.zig");
@@ -1742,4 +1744,57 @@ test "QueryBuilder.paged empty later page falls back to Count and unwinds on OOM
         }
     };
     try sweepRun(Read.run, .{&stub});
+}
+
+// ------------------------------------------------------------------
+// (g) AI SQL tooling: JSON schema export and portable raw render
+// ------------------------------------------------------------------
+//
+// `toJsonDoc` builds a JSON tree with arena-owned temporaries plus a
+// growing `std.Io.Writer.Allocating` buffer; `render` translates `?`
+// placeholders into an owned statement and has two early error exits
+// (`MixedPlaceholders`, `ParamCountMismatch`). Both must hold the byte
+// ledger when any single allocation fails.
+
+const CaafSchemaDoc = Schema("CaafSchemaDoc", .{
+    .table_name = "caaf_schema_doc",
+    .fields = &.{
+        field.Int("id"),
+        field.String("sku").StorageKey("sku_code").VarChar(64).Default("none"),
+    },
+});
+const caaf_schema_infos: []const TypeInfo = &.{graph_mod.fromSchema(CaafSchemaDoc)};
+
+test "toJsonDoc unwinds cleanly when any single allocation fails" {
+    const Read = struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const swept = no_remap.asAllocator();
+            const doc = try doc_exporter.toJsonDoc(swept, caaf_schema_infos);
+            defer swept.free(doc);
+            try std.testing.expect(std.mem.indexOf(u8, doc, "sku_code") != null);
+        }
+    };
+    try sweepRun(Read.run, .{});
+}
+
+test "sql_statement.render unwinds cleanly when any single allocation fails" {
+    const Read = struct {
+        fn run(child: std.mem.Allocator) !void {
+            var no_remap = NoRemap{ .inner = child };
+            const swept = no_remap.asAllocator();
+            var rendered = try sql_statement.render(
+                dialect.Dialect.postgres,
+                swept,
+                "SELECT id FROM caaf_schema_doc WHERE tenant_id = ? AND sku_code = ?",
+                &.{ .{ .int = 1 }, .{ .string = "a" } },
+            );
+            defer rendered.deinit(swept);
+            try std.testing.expectEqualStrings(
+                "SELECT id FROM caaf_schema_doc WHERE tenant_id = $1 AND sku_code = $2",
+                rendered.sql,
+            );
+        }
+    };
+    try sweepRun(Read.run, .{});
 }

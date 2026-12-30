@@ -15,6 +15,11 @@ All notable changes to this project will be documented in this file.
 - **Runnable golden SQL patterns and diff review.** `examples/sql_patterns/main.zig` (`zig build run-sql-patterns`, wired into CI example smoke) demonstrates tenant interceptor, `QueryOptions`, raw+`zent.scope`+`render`, transaction+`QueryStats` and windowed `paged()` by intent. `scripts/ai-sql-review.sh [base-ref]` layers scope/dialect lint, offline three-dialect preview and optional prepare-only `checkStatement` over the raw SQL in a diff. `docs/SQL_COOKBOOK.md` maps intent → API → generated SQL and golden file:line.
 - **Mixed placeholder styles are now rejected.** `translatePlaceholdersWithCountAlloc` reports native `$n` placeholders alongside rewritten `?`; `zent.sql_statement.render` answers `error.MixedPlaceholders` when a template mixes both (their numbering would collide), and `check_sql --preview` reports `problem=mixed_placeholders`. CI now runs `scripts/check-ai-sql.sh` as a gate.
 
+### Fixed
+
+- **OOM/boundary audit of the AI SQL tooling.** `toJsonDoc`'s writer now propagates `OutOfMemory` instead of `std.Io.Writer.Allocating`'s `WriteFailed`, and an OOM sweep caught a `splat` double-count in the custom `JsonBuffer.drain` that would have appended extra bytes to JSON output. `check_sql --preview` renders SQLite/MySQL with their own lexer after PostgreSQL placeholder validation, so PG-only dollar-quoted bodies no longer cause spurious `ParamCountMismatch`. Added `checkAllAllocationFailures` sweeps for `toJsonDoc` and `sql_statement.render`.
+- **AI SQL linter false positives/negatives.** `check-ai-sql.sh` strips inline comments before looking for scope markers, bounds the check window around each call, and understands Zig `\\` multiline string literals; self-test covers all three shapes. `ai-sql-review.sh` skips the prepare-only layer when the offline preview already flagged statements, so dynamic fragments do not fail the review.
+
 ## [1.2.0] - 2026-12-30
 
 ### Added

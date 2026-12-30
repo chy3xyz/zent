@@ -65,27 +65,49 @@ def check_source(path, text):
     lines = text.splitlines()
     findings = []
     pg_path = ('postgres' in path.lower() or '/pg_' in path.lower())
+    # Merge consecutive Zig multiline string literals (`\\ ...`) so SQL written
+    # across lines is checked as one statement, not as isolated fragments.
+    multiline_at = {}
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith('\\\\'):
+            start = i
+            parts = []
+            while i < len(lines) and lines[i].lstrip().startswith('\\\\'):
+                parts.append(lines[i].lstrip()[2:])
+                i += 1
+            multiline_at[start] = '\n'.join(parts)
+        else:
+            i += 1
+
     for idx, line in enumerate(lines):
         stripped = line.strip()
         if stripped.startswith('//'):
             continue
         literals = sql_literals(line)
+        if idx in multiline_at:
+            literals.append(multiline_at[idx])
         is_call = bool(CALL_RE.search(line))
         has_sql = is_call and any(SQL_RE.search(s) for s in literals)
         # Multi-line raw SQL: the `.query(` is on one line, the SQL literal on
         # one of the next few lines.
         if is_call and not has_sql:
             for k in range(idx + 1, min(idx + 5, len(lines))):
-                if any(SQL_RE.search(s) for s in sql_literals(lines[k])):
+                candidates = [multiline_at[k]] if k in multiline_at else sql_literals(lines[k])
+                if any(SQL_RE.search(s) for s in candidates):
                     has_sql = True
-                    literals.extend(sql_literals(lines[k]))
+                    literals.extend(candidates)
                     break
         if not (has_sql or (pg_path and literals)):
             continue
 
         start, end = function_span(lines, idx)
-        body = '\n'.join(lines[start:end])
-        if has_sql and PASS_THROUGH not in body and not any(m in body for m in SCOPE_MARKERS):
+        # Scope markers must be real code, not a comment mentioning withClause;
+        # and they should be near this call rather than anywhere in a long fn.
+        window_raw = lines[max(start, idx - 30):min(end, idx + 10)]
+        body = '\n'.join(window_raw)
+        code_body = '\n'.join(re.sub(r'//.*', '', l) for l in window_raw)
+        if has_sql and PASS_THROUGH not in body and not any(m in code_body for m in SCOPE_MARKERS):
             findings.append((idx + 1, VIOLATION_UNSCOPED))
 
         for lit in literals:
@@ -111,6 +133,9 @@ def self_test():
         ('postgres/repo.zig', 'fn f() !void { // zent-scope: pass-through catalog\n var r = try drv.query("SELECT id FROM t WHERE id = ?", &.{}); }', [VIOLATION_PG_PLACEHOLDER]),
         ('app.zig', 'fn f() !void { // zent-scope: pass-through report\n var r = try drv.query("SELECT o.id FROM o JOIN u ON o.uid = u.id WHERE deleted_at IS NULL", &.{}); }', [VIOLATION_JOIN_QUAL]),
         ('app.zig', 'fn f() !void { var q = client.t.Query();\n _ = try q.Where(preds.tEQ(1));\n var rows = try q.All(); }', []),
+        ('app.zig', 'fn f() !void { // mention withClause( in a comment only\n var r = try drv.query("SELECT id FROM t", &.{}); }', [VIOLATION_UNSCOPED]),
+        ('app.zig', 'fn f() !void { // zent-scope: pass-through report\n var r = try drv.query(\n    \\\\SELECT id FROM t\n    \\\\WHERE deleted_at IS NULL\n ); }', []),
+        ('app.zig', 'fn f() !void { var r = try drv.query(\n    \\\\SELECT id FROM t\n    \\\\WHERE deleted_at IS NULL\n ); }', [VIOLATION_UNSCOPED]),
     ]
     failed = False
     for path, text, expected in cases:

@@ -9,6 +9,44 @@ pub const DocOptions = struct {
     title: []const u8 = "Schema Data Dictionary",
 };
 
+/// An unbuffered `std.Io.Writer` backed by an `ArrayList`.
+///
+/// `std.Io.Writer.Allocating` maps an allocation failure to `error.WriteFailed`,
+/// which hides OOM behind a stream error. The JSON exporter needs to propagate
+/// `OutOfMemory` honestly so `checkAllAllocationFailures` can pin its teardown;
+/// this writer lets `ArrayList.appendSlice`'s OOM travel back as `WriteFailed`
+/// and the caller translate that one error into `OutOfMemory`.
+const JsonBuffer = struct {
+    list: std.array_list.Managed(u8),
+    writer: std.Io.Writer,
+
+    fn init(allocator: std.mem.Allocator) JsonBuffer {
+        return .{
+            .list = std.array_list.Managed(u8).init(allocator),
+            .writer = .{ .buffer = &.{}, .vtable = &vtable },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *JsonBuffer = @fieldParentPtr("writer", w);
+        var consumed: usize = 0;
+        // `splat` is the repetition count of the *last* chunk, not extra
+        // repetitions on top of it (std.Io.Writer.countSplat).
+        for (data[0 .. data.len - 1]) |chunk| {
+            self.list.appendSlice(chunk) catch return error.WriteFailed;
+            consumed += chunk.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.list.appendSlice(last) catch return error.WriteFailed;
+            consumed += last.len;
+        }
+        return consumed;
+    }
+
+    const vtable = std.Io.Writer.VTable{ .drain = drain };
+};
+
 /// Generates a comprehensive Markdown Data Dictionary for the given schemas.
 /// Caller owns the returned string and must free it with `allocator.free()`.
 pub fn toMarkdownDoc(allocator: std.mem.Allocator, comptime infos: []const TypeInfo, options: DocOptions) ![]const u8 {
@@ -228,14 +266,16 @@ pub fn toJsonDoc(allocator: std.mem.Allocator, comptime infos: []const TypeInfo)
         };
     }
 
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
+    var out = JsonBuffer.init(allocator);
+    errdefer out.list.deinit();
     var stringify: std.json.Stringify = .{
         .writer = &out.writer,
         .options = .{ .whitespace = .indent_2 },
     };
-    try stringify.write(Root{ .entities = entities });
-    return out.toOwnedSlice();
+    stringify.write(Root{ .entities = entities }) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.list.toOwnedSlice();
 }
 
 // ------------------------------------------------------------------

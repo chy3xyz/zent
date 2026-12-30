@@ -69,17 +69,22 @@ with open(out_path, 'w', encoding='utf-8') as f:
         f.write(text + ';\n')
 PY
 
+preview_ok=0
 if [[ -s "$tmp_sql" ]]; then
     zig build >/dev/null
-    ./zig-out/bin/check_sql --preview "$tmp_sql" || true
+    if ./zig-out/bin/check_sql --preview "$tmp_sql"; then
+        preview_ok=1
+    fi
     echo "ai-sql-review: preview is informational (fragments with bound args may show parameter_mismatch)"
 else
     echo "ai-sql-review: no complete SQL literals added"
 fi
 
 echo "== 3/3: prepare-only check against ZENT_DSN =="
-if [[ -n "${ZENT_DSN:-}" && -s "$tmp_sql" ]]; then
+if [[ -n "${ZENT_DSN:-}" && "$preview_ok" = "1" ]]; then
     ./zig-out/bin/check_sql --dsn "$ZENT_DSN" "$tmp_sql"
+elif [[ -n "${ZENT_DSN:-}" ]]; then
+    echo "ai-sql-review: skipped because preview flagged statements (fix those first)"
 else
     echo "ai-sql-review: ZENT_DSN unset — skipped (set it to prepare-check added SQL without executing)"
 fi
