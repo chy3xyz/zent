@@ -96,7 +96,9 @@ pub fn main() !void {
     try migrate.migrateSchema(allocator, drv.asDriver(), infos);
     std.debug.print("Tables created successfully.\n", .{});
 
-    // Debug: show table structure
+    // Debug: show table structure. sqlite_master is SQLite's own catalog, not
+    // a tenant-scoped entity table, so no privacy/interceptor scope applies.
+    // zent-scope: pass-through catalog inspection
     var table_check = try drv.query("SELECT sql FROM sqlite_master WHERE type='table'", &.{});
     defer table_check.deinit();
     while (table_check.next()) |row| {

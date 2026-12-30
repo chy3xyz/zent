@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **`docs/AI_SQL_CONTRACT.md`** — a machine-oriented contract for AI agents writing zent SQL: 0.17.1/zbp preflight, API-selection table, builder/ownership/security/dialect red lines, mandatory verification loop (`checkStatement`, SQLite/Golden tests, `zig_zbp_lint`), a `file:line` golden template index and a copyable PR self-check list. Linked from `AGENTS.md` Docs map.
+- **`zent.sql_statement.render(dialect, allocator, template, args)`** — portable raw-SQL rendering: write a `?`-style template once, get `$1, $2, …` on PostgreSQL and `?` on SQLite/MySQL, with `error.ParamCountMismatch` when the placeholder count (excluding `?` inside literals, identifiers, comments and dollar-quoted bodies) differs from `args.len`. Backed by `translatePlaceholdersWithCountAlloc`.
+- **`check_sql --preview` and `scripts/check-ai-sql.sh`.** `--preview` renders statements for all three dialects offline (no connection) and checks `--param` count; `check-ai-sql.sh` statically flags unscoped raw `driver.query/exec` / `queryRows` calls, non-portable syntax in PostgreSQL paths and unqualified shared columns in JOINs, with `--self-test` and explicit `// zent-scope: pass-through <reason>` annotations for legitimate catalog/diagnostic SQL.
 
 ## [1.2.0] - 2026-12-30
 

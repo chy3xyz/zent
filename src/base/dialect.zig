@@ -102,6 +102,24 @@ pub const Dialect = struct {
 ///
 /// The returned slice is owned by the caller.
 pub fn translatePlaceholdersAlloc(dialect: Dialect, allocator: std.mem.Allocator, sql_text: []const u8) ![]u8 {
+    return (try translatePlaceholdersWithCountAlloc(dialect, allocator, sql_text)).sql;
+}
+
+/// A translated statement plus how many `?` placeholders were rewritten.
+/// `sql` is owned by the caller; `placeholders` excludes `?` inside string
+/// literals, quoted identifiers, comments and dollar-quoted bodies.
+pub const Translated = struct {
+    sql: []u8,
+    placeholders: usize,
+};
+
+/// `translatePlaceholdersAlloc`, also reporting the placeholder count so a
+/// caller can check it against its argument list (see `zent.sql_statement.render`).
+pub fn translatePlaceholdersWithCountAlloc(
+    dialect: Dialect,
+    allocator: std.mem.Allocator,
+    sql_text: []const u8,
+) !Translated {
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
     try out.ensureTotalCapacity(sql_text.len + 16);
@@ -161,7 +179,7 @@ pub fn translatePlaceholdersAlloc(dialect: Dialect, allocator: std.mem.Allocator
             },
         }
     }
-    return out.toOwnedSlice();
+    return .{ .sql = try out.toOwnedSlice(), .placeholders = index };
 }
 
 fn isPgIdentChar(c: u8) bool {
@@ -336,4 +354,19 @@ test "translatePlaceholdersAlloc propagates OutOfMemory without truncating quote
             try std.testing.expectEqualStrings(expected, got);
         }
     }.run, .{});
+}
+
+test "translatePlaceholdersWithCountAlloc counts only real placeholders" {
+    const allocator = std.testing.allocator;
+    const got = try translatePlaceholdersWithCountAlloc(
+        Dialect.postgres,
+        allocator,
+        "SELECT 'why?' -- what?\nFROM \"we?ird\" WHERE a = ? AND b = ? /* ? */",
+    );
+    defer allocator.free(got.sql);
+    try std.testing.expectEqual(@as(usize, 2), got.placeholders);
+    try std.testing.expectEqualStrings(
+        "SELECT 'why?' -- what?\nFROM \"we?ird\" WHERE a = $1 AND b = $2 /* ? */",
+        got.sql,
+    );
 }

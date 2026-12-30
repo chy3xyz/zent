@@ -40,6 +40,7 @@ const build_options = @import("build_options");
 
 const sql_driver = zent.sql_driver;
 const sql_statement = zent.sql_statement;
+const Dialect = zent.sql_dialect.Dialect;
 const Value = zent.sql.Value;
 const SQLiteDriver = zent.sql_sqlite.SQLiteDriver;
 // PG/MySQL are only referenced when their C bindings were discovered at build
@@ -112,6 +113,7 @@ pub fn run(
     defer params.deinit();
 
     var dsn: ?[]const u8 = null;
+    var preview = false;
 
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
@@ -119,6 +121,10 @@ pub fn run(
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             try usage(out);
             return exit_ok;
+        }
+        if (std.mem.eql(u8, arg, "--preview")) {
+            preview = true;
+            continue;
         }
         if (std.mem.eql(u8, arg, "--dsn") or std.mem.eql(u8, arg, "-d")) {
             dsn = (try optionValue(argv, &i, arg, err)) orelse return exit_unusable;
@@ -149,6 +155,16 @@ pub fn run(
         return exit_unusable;
     }
 
+    var stats = Stats{};
+    if (preview) {
+        try out.print("check_sql: --preview: {d} input(s), no connection\n", .{files.items.len + sqls.items.len});
+        if (try previewInputs(gpa, io, files.items, sqls.items, params.items, out, err, &stats) == .aborted) return exit_unusable;
+        try out.print("check_sql: {d} statement(s): {d} ok, {d} failed\n", .{
+            stats.statements, stats.ok, stats.failed,
+        });
+        return exitCodeFor(stats);
+    }
+
     const connection_string = dsn orelse env_dsn orelse default_dsn;
     const display_dsn = try redactDsn(gpa, connection_string);
     defer gpa.free(display_dsn);
@@ -159,7 +175,6 @@ pub fn run(
     defer connection.close();
     const drv = connection.asDriver();
 
-    var stats = Stats{};
     try out.print("check_sql: {d} input(s) against {s} ({s})\n", .{
         files.items.len + sqls.items.len,
         drv.dialect().name,
@@ -239,6 +254,100 @@ fn checkText(
             .not_checkable => stats.not_checkable += 1,
         }
     }
+    return .done;
+}
+
+/// Offline preview: render each statement for every built-in dialect without
+/// opening a database connection. The template uses `?` placeholders; the
+/// PostgreSQL line shows the `$1, $2, …` spelling the driver expects, and the
+/// placeholder count is checked against `--param` before anything is printed.
+fn previewInputs(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    files: []const []const u8,
+    sqls: []const []const u8,
+    params: []const Value,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    stats: *Stats,
+) !Outcome {
+    for (files) |path| {
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes)) catch |e| {
+            try err.print("check_sql: cannot read '{s}': {s}\n", .{ path, @errorName(e) });
+            return .aborted;
+        };
+        defer gpa.free(text);
+        if (try previewText(gpa, path, text, params, out, err, stats) == .aborted) return .aborted;
+    }
+    for (sqls, 1..) |text, index| {
+        const label = try gpa.print("--sql#{d}", .{index});
+        defer gpa.free(label);
+        if (try previewText(gpa, label, text, params, out, err, stats) == .aborted) return .aborted;
+    }
+    return .done;
+}
+
+fn previewText(
+    gpa: std.mem.Allocator,
+    label: []const u8,
+    text: []const u8,
+    params: []const Value,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    stats: *Stats,
+) !Outcome {
+    const statements = try splitStatements(gpa, text);
+    defer gpa.free(statements);
+    if (statements.len == 0) {
+        stats.empty_inputs += 1;
+        try err.print("check_sql: {s}: no statements (comments and whitespace only)\n", .{label});
+        return .done;
+    }
+    for (statements) |statement| {
+        if (try previewStatement(gpa, label, statement, params.len, out, err, stats) == .aborted) return .aborted;
+    }
+    return .done;
+}
+
+pub fn previewStatement(
+    gpa: std.mem.Allocator,
+    label: []const u8,
+    statement: Statement,
+    param_count: usize,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    stats: *Stats,
+) !Outcome {
+    const translated = zent.sql_dialect.translatePlaceholdersWithCountAlloc(Dialect.postgres, gpa, statement.text) catch |e| {
+        stats.check_errors += 1;
+        try err.print("check_sql: {s}:{d}: the preview could not run: {s}\n", .{ label, statement.line, @errorName(e) });
+        return .aborted;
+    };
+    defer gpa.free(translated.sql);
+    stats.statements += 1;
+    if (translated.placeholders != param_count) {
+        stats.failed += 1;
+        try err.print("check_sql: {s}:{d}: failed problem=parameter_mismatch params={d} expected={d}\n", .{
+            label, statement.line, param_count, translated.placeholders,
+        });
+        return .done;
+    }
+
+    const args = try gpa.alloc(Value, param_count);
+    defer gpa.free(args);
+    @memset(args, .{ .string = "?" });
+    for ([_]Dialect{ Dialect.sqlite, Dialect.mysql, Dialect.postgres }) |d| {
+        var rendered = sql_statement.render(d, gpa, statement.text, args) catch |e| {
+            stats.check_errors += 1;
+            try err.print("check_sql: {s}:{d}: the preview could not run: {s}\n", .{ label, statement.line, @errorName(e) });
+            return .aborted;
+        };
+        defer rendered.deinit(gpa);
+        try out.print("{s}:{d}: {s}: {s} params={d}\n", .{
+            label, statement.line, d.name, rendered.sql, param_count,
+        });
+    }
+    stats.ok += 1;
     return .done;
 }
 
@@ -970,6 +1079,11 @@ const help_text =
     \\
     \\Options:
     \\  -h, --help        Print this help and exit 0.
+    \\      --preview     Offline: render each statement for SQLite, MySQL and
+    \\                    PostgreSQL without connecting to any database, and
+    \\                    check that `?` placeholder count matches --param.
+    \\                    Template uses `?` placeholders; PostgreSQL output
+    \\                    numbers them $1, $2, ...
     \\  -d, --dsn <dsn>   What to check against. Default: $ZENT_DSN, else
     \\                    "sqlite::memory:".
     \\                      sqlite:<path>                    sqlite:app.db
@@ -1139,4 +1253,33 @@ test "redactDsn handles PG Unix-socket empty host and @ in query or path" {
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(c.expected, actual);
     }
+}
+
+test "previewStatement renders all three dialects offline and fails on a param mismatch" {
+    const allocator = std.testing.allocator;
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var err_out = std.Io.Writer.Allocating.init(allocator);
+    defer err_out.deinit();
+    var stats = Stats{};
+
+    const statement = Statement{
+        .text = "SELECT id FROM t WHERE tenant_id = ? AND note = 'why?' AND status = ?",
+        .line = 1,
+    };
+    try std.testing.expectEqual(.done, try previewStatement(allocator, "q.sql", statement, 2, &out.writer, &err_out.writer, &stats));
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "sqlite3: SELECT id FROM t WHERE tenant_id = ? AND note = 'why?' AND status = ? params=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "postgres: SELECT id FROM t WHERE tenant_id = $1 AND note = 'why?' AND status = $2 params=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mysql: ") != null);
+    try std.testing.expectEqual(@as(usize, 1), stats.ok);
+    try std.testing.expectEqual(@as(usize, 0), stats.failed);
+
+    var out2 = std.Io.Writer.Allocating.init(allocator);
+    defer out2.deinit();
+    var stats2 = Stats{};
+    try std.testing.expectEqual(.done, try previewStatement(allocator, "q.sql", statement, 1, &out2.writer, &err_out.writer, &stats2));
+    try std.testing.expectEqual(@as(usize, 1), stats2.failed);
+    try std.testing.expectEqual(@as(usize, 0), out2.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, err_out.written(), "problem=parameter_mismatch params=1 expected=2") != null);
 }

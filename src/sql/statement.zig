@@ -62,9 +62,55 @@
 //! statement's own fault.
 
 const std = @import("std");
-const Dialect = @import("../base/dialect.zig").Dialect;
+const dialect_mod = @import("../base/dialect.zig");
+const Dialect = dialect_mod.Dialect;
 const sql_driver = @import("driver.zig");
 const Value = @import("builder.zig").Value;
+
+/// A portable raw statement rendered for one dialect, with its bound arguments
+/// paired and parameter count checked.
+pub const Rendered = struct {
+    sql: []u8,
+    args: []const Value,
+
+    pub fn deinit(self: *Rendered, allocator: std.mem.Allocator) void {
+        allocator.free(self.sql);
+        self.* = undefined;
+    }
+};
+
+/// Render a `?`-style raw SQL template for `dialect` and check its arguments.
+///
+/// Write the statement once with `?` placeholders (including inside dynamic
+/// `WHERE` fragments), pass the `Value` list in the same order, and hand
+/// `rendered.sql` / `rendered.args` to `driver.query` / `driver.exec`:
+///
+/// ```zig
+/// var q = try zent.sql_statement.render(drv.dialect(), allocator,
+///     "SELECT id FROM users WHERE tenant_id = ? AND status = ?",
+///     &.{ .{ .int = tenant }, .{ .string = "active" } });
+/// defer q.deinit(allocator);
+/// var rows = try drv.query(q.sql, q.args);
+/// ```
+///
+/// On PostgreSQL every `?` outside quoted text, identifiers, comments and
+/// dollar-quoted bodies becomes `$1, $2, …`; SQLite and MySQL keep `?`. A
+/// mismatch between the number of placeholders and `args.len` returns
+/// `error.ParamCountMismatch` before the statement reaches the server — the
+/// same fail-loud contract as SQLite's `bindArgs`, so an absent binding can
+/// never silently become NULL. This function does **not** quote identifiers or
+/// apply privacy/interceptors: pair it with `zent.scope` for tenant-scoped SQL.
+pub fn render(
+    dialect: Dialect,
+    allocator: std.mem.Allocator,
+    template: []const u8,
+    args: []const Value,
+) !Rendered {
+    const translated = try dialect_mod.translatePlaceholdersWithCountAlloc(dialect, allocator, template);
+    errdefer allocator.free(translated.sql);
+    if (translated.placeholders != args.len) return error.ParamCountMismatch;
+    return .{ .sql = translated.sql, .args = args };
+}
 
 /// The one-line answer to "can this statement run?".
 pub const Status = enum {
@@ -670,6 +716,29 @@ test "StatementDiagnosis.status maps every problem" {
         const d = StatementDiagnosis{ .problem = case.problem };
         try std.testing.expectEqual(case.expected, d.status());
     }
+}
+
+test "render numbers portable ? templates per dialect and refuses an argument mismatch" {
+    const allocator = std.testing.allocator;
+    const template = "SELECT id FROM users WHERE tenant_id = ? AND note = 'why?' AND status = ? -- ?";
+    const args = [_]Value{ .{ .int = 7 }, .{ .string = "active" } };
+
+    var pg = try render(Dialect.postgres, allocator, template, &args);
+    defer pg.deinit(allocator);
+    try std.testing.expectEqualStrings(
+        "SELECT id FROM users WHERE tenant_id = $1 AND note = 'why?' AND status = $2 -- ?",
+        pg.sql,
+    );
+    try std.testing.expectEqual(args.len, pg.args.len);
+
+    for ([_]Dialect{ Dialect.sqlite, Dialect.mysql }) |d| {
+        var same = try render(d, allocator, template, &args);
+        defer same.deinit(allocator);
+        try std.testing.expectEqualStrings(template, same.sql);
+    }
+
+    try std.testing.expectError(error.ParamCountMismatch, render(Dialect.postgres, allocator, template, &[_]Value{args[0]}));
+    try std.testing.expectError(error.ParamCountMismatch, render(Dialect.sqlite, allocator, "SELECT ?", &.{}));
 }
 
 test "checkStatement classifies comment-only SQL as empty and MySQL 1065 as empty" {

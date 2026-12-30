@@ -77,7 +77,7 @@
 
 ## 5. 跨方言红线（CI 是 SQLite + PG + MariaDB 10.11）
 
-- 裸 SQL 占位符不翻译：PG `$1, $2…`，SQLite/MySQL `?`；动态拼 `WHERE` 时按 `args.len + 1` 重编号。
+- 裸 SQL 占位符不翻译：PG `$1, $2…`，SQLite/MySQL `?`；动态拼 `WHERE` 时按 `args.len + 1` 重编号。**首选** `zent.sql_statement.render(dialect, alloc, "… ? …", args)`（`src/sql/statement.zig:103`）：统一写 `?`，自动转 PG `$N` 并核对参数个数，不匹配直接 `error.ParamCountMismatch`。
 - 金额 `field.Decimal`（不用 `Float`）；MySQL `String` 是 `VARCHAR(255)`，`Text` 不能 `UNIQUE` / `DEFAULT` / 无前缀建索引；需要显式宽度用 `.VarChar(n)`。
 - JOIN 中同名列（如 `is_delete`、`deleted_at`、`tenant_id`）必须限定表名；软删除统一 `deleted_at IS NULL`（或声明的 soft-delete 列）。
 - PG 保留字（`key` / `order` / `values` / `user`）要加引号；`ON DUPLICATE KEY UPDATE` → `ON CONFLICT … DO UPDATE SET x = EXCLUDED.x`。
@@ -102,7 +102,10 @@ bash scripts/check-version.sh                    # 版本一致性
 
 针对「AI 写的 SQL」的额外低成本门禁：
 
-1. **裸 SQL 先 prepare 再执行**：`sql_statement.checkStatement`（`src/sql/statement.zig:204`）只 prepare + 检查参数个数，不 step/execute；CLI 见 `examples/check_sql/cli.zig:99` 与 `zig build run-check-sql`。
+1. **裸 SQL 先离线预览、再 prepare**：
+   - `./zig-out/bin/check_sql --preview --sql "SELECT ... WHERE a = ?" --param 1`（`examples/check_sql/cli.zig:312`）：无需数据库，把 `?` 模板渲染成 SQLite/MySQL/PostgreSQL 三份 SQL，并核对 `--param` 个数；`zig build` 后即可用。
+   - `sql_statement.checkStatement`（`src/sql/statement.zig:204`）再对真实连接做 prepare-only 验证，不 step/execute；CLI 见 `examples/check_sql/cli.zig:99` 与 `zig build run-check-sql`。
+   - `bash scripts/check-ai-sql.sh --self-test && bash scripts/check-ai-sql.sh examples`：静态检查裸调用是否接了 `zent.scope`，以及 PG/MySQL 方言混用与 JOIN 中未限定的共享列；确有正当直通的调用标注 `// zent-scope: pass-through <reason>`。
 2. **断言生成的 SQL 文本**：typed builder 用 `Selector.query()` / 测试 spy driver 的 `last_sql_owned`；裸 SQL 用 `zent.scope.withClause` 的输出字符串断言参数顺序、括号与表限定。
 3. **真实结果闭环**：SQLite `:memory:` + `migrateSchema` 做 hermetic 测试；真实 PG 用 `beginTx` + `defer rollback` 探针，并在事务外断言无残留；跨方言差异进 `tests/integration/dialect_matrix.zig`。
 4. **静态形状扫描**：`zig_ast_query`（`empty_catch` / `catch_unreachable` / `undefined_init` / `unreachable_literal` / `panic`）+ `zig_zbp_lint`。
@@ -125,7 +128,9 @@ bash scripts/check-version.sh                    # 版本一致性
 | scope 边缘用例 | `src/codegen/scope.zig:972`、`:1015`、`:1131` | 顶层 OR、`--`/`#` 注释、复合语句拒绝 |
 | 事务 / 重试 | `src/codegen/client.zig:690`、`:717`；`src/services/crud_helpers.zig:562`、`:2599`；`src/sql/driver.zig:873` | `defer tx.deinit()`、rollback warn、retryTxCtx |
 | Pool / Lease / 指标 | `src/sql/pool.zig:1865`；`src/sql/pool_metrics.zig:172`；`tests/integration/pool.zig:18` | Lease 持有、onBorrowHold/onSlowQuery、stats |
-| raw SQL 检查器 | `src/sql/statement.zig:204`；`examples/check_sql/cli.zig:99`；`tests/integration/check_sql_cli.zig` | prepare-only、不执行、参数计数 |
+| 可移植 raw SQL 渲染 | `src/base/dialect.zig:104`；`src/sql/statement.zig:103` | `?` → `$N`、参数个数核对 |
+| raw SQL 检查器与离线预览 | `src/sql/statement.zig:204`；`examples/check_sql/cli.zig:99`、`:312`；`tests/integration/check_sql_cli.zig` | prepare-only、不执行、三方言 `--preview` |
+| raw SQL 静态 linter | `scripts/check-ai-sql.sh`；`examples/start/main.zig:100` | scope 门禁、方言混用、pass-through 标注 |
 | 三方言矩阵 | `tests/integration/dialect_matrix.zig:1463` | 同一操作在三方言上的统一答案 |
 | OOM 泄漏 sweep | `src/test/allocation_failures_plan.zig:63`、`:1597` | `checkAllAllocationFailures` + `NoRemap` |
 
@@ -155,4 +160,5 @@ bash scripts/check-version.sh                    # 版本一致性
 - [ ] `Tx` 恰好 `deinit` 一次；`ROLLBACK` 失败传播并 warn
 - [ ] 方言占位符、MySQL TEXT/VARCHAR、Decimal、JOIN 列限定、MariaDB 差异已核对
 - [ ] 新增/更新的 SQL 有文本断言 + SQLite/PG/MySQL 结果断言；关键路径补了 OOM sweep
+- [ ] 裸 SQL 已过 `check_sql --preview` 与 `scripts/check-ai-sql.sh`；`render()` 校验了参数个数
 - [ ] `zig fmt --check` / `zig build` / `zig build test` / `zig build test-integration` / `zig_zbp_lint` 全绿（0 leaks）
