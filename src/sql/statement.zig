@@ -744,6 +744,11 @@ test "render numbers portable ? templates per dialect and refuses an argument mi
     try std.testing.expectError(error.ParamCountMismatch, render(Dialect.postgres, allocator, template, &[_]Value{args[0]}));
     try std.testing.expectError(error.ParamCountMismatch, render(Dialect.sqlite, allocator, "SELECT ?", &.{}));
     try std.testing.expectError(error.MixedPlaceholders, render(Dialect.postgres, allocator, "SELECT '$1' WHERE a = $1 AND b = ?", &[_]Value{ args[0], args[1] }));
+
+    // `$` inside an identifier must not be mistaken for a numbered placeholder.
+    var ident = try render(Dialect.postgres, allocator, "SELECT col$1 FROM t WHERE a = ?", &[_]Value{args[0]});
+    defer ident.deinit(allocator);
+    try std.testing.expectEqualStrings("SELECT col$1 FROM t WHERE a = $1", ident.sql);
 }
 
 test "checkStatement classifies comment-only SQL as empty and MySQL 1065 as empty" {

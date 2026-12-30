@@ -173,7 +173,10 @@ pub fn translatePlaceholdersWithCountAlloc(
                 if (end) |after| {
                     try out.appendSlice(sql_text[i..after]);
                     i = after;
-                } else if (dialect.kind() == .postgres and i + 1 < sql_text.len and std.ascii.isDigit(sql_text[i + 1])) {
+                } else if (dialect.kind() == .postgres and
+                    (i == 0 or !isPgIdentChar(sql_text[i - 1])) and
+                    i + 1 < sql_text.len and std.ascii.isDigit(sql_text[i + 1]))
+                {
                     // Native `$n` placeholder: copy it whole and count it so a
                     // caller can refuse a template that mixes `$n` and `?`.
                     var j = i + 1;
@@ -392,4 +395,15 @@ test "translatePlaceholdersWithCountAlloc counts only real placeholders" {
     defer allocator.free(mixed.sql);
     try std.testing.expectEqual(@as(usize, 1), mixed.placeholders);
     try std.testing.expectEqual(@as(usize, 1), mixed.numbered);
+
+    // `$` inside an unquoted identifier is text, not a placeholder.
+    const ident = try translatePlaceholdersWithCountAlloc(
+        Dialect.postgres,
+        allocator,
+        "SELECT col$1 FROM t WHERE a = ?",
+    );
+    defer allocator.free(ident.sql);
+    try std.testing.expectEqual(@as(usize, 1), ident.placeholders);
+    try std.testing.expectEqual(@as(usize, 0), ident.numbered);
+    try std.testing.expectEqualStrings("SELECT col$1 FROM t WHERE a = $1", ident.sql);
 }

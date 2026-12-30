@@ -1307,4 +1307,13 @@ test "previewStatement renders all three dialects offline and fails on a param m
     try std.testing.expectEqual(.done, try previewStatement(allocator, "d.sql", dollar, 1, &out_dollar.writer, &err_mixed.writer, &stats4));
     try std.testing.expectEqual(@as(usize, 1), stats4.ok);
     try std.testing.expectEqual(@as(usize, 0), stats4.check_errors);
+
+    // `$` inside an identifier is text, not a native placeholder.
+    var out_ident = std.Io.Writer.Allocating.init(allocator);
+    defer out_ident.deinit();
+    var stats5 = Stats{};
+    const ident = Statement{ .text = "SELECT col$1 FROM t WHERE a = ?", .line = 1 };
+    try std.testing.expectEqual(.done, try previewStatement(allocator, "i.sql", ident, 1, &out_ident.writer, &err_mixed.writer, &stats5));
+    try std.testing.expectEqual(@as(usize, 1), stats5.ok);
+    try std.testing.expect(std.mem.indexOf(u8, out_ident.written(), "postgres: SELECT col$1 FROM t WHERE a = $1 params=1") != null);
 }

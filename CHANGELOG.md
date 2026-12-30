@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 
 - **OOM/boundary audit of the AI SQL tooling.** `toJsonDoc`'s writer now propagates `OutOfMemory` instead of `std.Io.Writer.Allocating`'s `WriteFailed`, and an OOM sweep caught a `splat` double-count in the custom `JsonBuffer.drain` that would have appended extra bytes to JSON output. `check_sql --preview` renders SQLite/MySQL with their own lexer after PostgreSQL placeholder validation, so PG-only dollar-quoted bodies no longer cause spurious `ParamCountMismatch`. Added `checkAllAllocationFailures` sweeps for `toJsonDoc` and `sql_statement.render`.
 - **AI SQL linter false positives/negatives.** `check-ai-sql.sh` strips inline comments before looking for scope markers, bounds the check window around each call, and understands Zig `\\` multiline string literals; self-test covers all three shapes. `ai-sql-review.sh` skips the prepare-only layer when the offline preview already flagged statements, so dynamic fragments do not fail the review.
+- **Full-repo bug sweep: `$` inside PostgreSQL identifiers no longer fakes a mixed-placeholder error.** `translatePlaceholdersWithCountAlloc`'s `$n` detection skipped `$` preceded by an identifier character, so `SELECT col$1 FROM t WHERE a = ?` was counted as one native placeholder plus one `?` and wrongly rejected with `error.MixedPlaceholders` by `render` / `check_sql --preview`.
 
 ## [1.2.0] - 2026-12-30
 
