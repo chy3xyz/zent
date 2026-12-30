@@ -9,6 +9,7 @@ const resolveThroughColumns = @import("graph.zig").resolveThroughColumns;
 const sql = @import("../sql/builder.zig");
 const field_value = @import("field_value.zig");
 const builder_util = @import("builder_util.zig");
+const field_suggest = @import("field_suggest.zig");
 const sql_driver = @import("../sql/driver.zig");
 const Dialect = @import("../base/dialect.zig").Dialect;
 const Hook = @import("../runtime/hook.zig").Hook;
@@ -316,7 +317,10 @@ pub fn CreateBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, 
                     break;
                 }
             }
-            if (!found) return error.UnknownField;
+            if (!found) {
+                field_suggest.warnUnknownField(info, field_name, "interceptor whereEq");
+                return error.UnknownField;
+            }
             const target_col = columnName(info, field_name);
             for (self.values.items) |fv| {
                 if (std.mem.eql(u8, fv.name, field_name) or std.mem.eql(u8, columnName(info, fv.name), target_col)) return;
@@ -1516,7 +1520,10 @@ pub fn BulkInsertBuilder(comptime infos: []const TypeInfo, comptime info: TypeIn
                     break;
                 }
             }
-            if (!found) return error.UnknownField;
+            if (!found) {
+                field_suggest.warnUnknownField(info, field_name, "interceptor whereEq");
+                return error.UnknownField;
+            }
             const target_col = columnName(info, field_name);
             for (self.rows.items) |*row| {
                 var already = false;

@@ -12,6 +12,7 @@ const sql = @import("../sql/builder.zig");
 const sql_driver = @import("../sql/driver.zig");
 const sql_scan = @import("../sql/scan.zig");
 const builder_util = @import("builder_util.zig");
+const field_suggest = @import("field_suggest.zig");
 
 /// Alias of the windowed total column appended by `paged()` when it folds
 /// `COUNT(*) OVER()` into the page query. Reserved: `fillSelectValues` skips
@@ -30,6 +31,31 @@ pub fn pageOffset(page: usize, page_size: usize) usize {
     const zero_based = if (page == 0) 0 else page - 1;
     return @min(std.math.mul(usize, zero_based, page_size) catch max_sql_int, max_sql_int);
 }
+
+/// Canonical named option bag for `QueryBuilder.apply`.
+///
+/// Prefer this over an anonymous struct when generating code: every field is
+/// discoverable via completion and misspellings are compile errors. Every field
+/// is optional (`null` / `false` is a no-op); `where`, `where_entql`, `group_by`
+/// and `order_by` append, while `limit` / `offset` overwrite. Comptime-only
+/// features (`Select`, `WithEdge`, `joinEdge`, `Aggregate`, `Modify`,
+/// `OrderByEdgeCount`, `CursorKeyset`) still call their methods directly.
+pub const QueryOptions = struct {
+    where: ?[]const sql.Predicate = null,
+    where_entql: ?[]const u8 = null,
+    order_by: ?[]const sql.Order = null,
+    group_by: ?[]const []const u8 = null,
+    having: ?sql.Predicate = null,
+    limit: ?usize = null,
+    offset: ?usize = null,
+    distinct: bool = false,
+    with_trashed: bool = false,
+    for_update: bool = false,
+    for_share: bool = false,
+    for_update_with: ?sql.Selector.LockOpts = null,
+    timeout_ms: ?u32 = null,
+    stats: ?*sql_driver.QueryStats = null,
+};
 
 /// Callback for `QueryBuilder.Modify` — same shape as interceptor sinks
 /// (`?*anyopaque` + fn pointer). Mutate the assembled `*sql.Selector` in
@@ -331,7 +357,10 @@ pub fn EdgeInterceptorSink(comptime tinfo: TypeInfo) type {
                     break;
                 }
             }
-            if (!found) return error.UnknownField;
+            if (!found) {
+                field_suggest.warnUnknownField(tinfo, field_name, "interceptor whereEq");
+                return error.UnknownField;
+            }
             // Same dedupe rule as every other interceptor sink: the pair,
             // never the column alone (see `sql.eqUnlessPresent`). Without it an
             // interceptor chain that scopes twice emits the duplicated injected
@@ -2109,7 +2138,10 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
                     break;
                 }
             }
-            if (!found) return error.UnknownField;
+            if (!found) {
+                field_suggest.warnUnknownField(info, field_name, "interceptor whereEq");
+                return error.UnknownField;
+            }
             try sql.appendEqUnlessPresent(&self.predicates, columnName(info, field_name), value);
         }
 
@@ -4540,19 +4572,25 @@ test "query contract tests" {
 /// validated as before, by `lowerHasEdge`'s own `error.UnknownEdge`; the
 /// nested expression of `has(...)` is validated and rewritten against the
 /// *target* entity, the scope switching with the edge.
+fn entqlColumnChecked(comptime scoped: TypeInfo, name: []const u8) ?[]const u8 {
+    if (entqlColumnFor(scoped, name)) |col| return col;
+    field_suggest.warnUnknownField(scoped, name, "WhereEntQL");
+    return null;
+}
+
 fn validateEntqlFields(comptime infos: []const TypeInfo, comptime scoped: TypeInfo, pred: *sql.Predicate) error{UnknownField}!void {
     switch (pred.*) {
         .eq, .ne, .gt, .lt, .gte, .lte, .like, .eq_fold => |*op| {
-            op.column = entqlColumnFor(scoped, op.column) orelse return error.UnknownField;
+            op.column = entqlColumnChecked(scoped, op.column) orelse return error.UnknownField;
         },
         .in, .not_in => |*op| {
-            op.column = entqlColumnFor(scoped, op.column) orelse return error.UnknownField;
+            op.column = entqlColumnChecked(scoped, op.column) orelse return error.UnknownField;
         },
         .or_in => |*op| {
-            op.column = entqlColumnFor(scoped, op.column) orelse return error.UnknownField;
+            op.column = entqlColumnChecked(scoped, op.column) orelse return error.UnknownField;
         },
         .like_escaped => |*op| {
-            op.column = entqlColumnFor(scoped, op.column) orelse return error.UnknownField;
+            op.column = entqlColumnChecked(scoped, op.column) orelse return error.UnknownField;
         },
         // The EntQL grammar has no vector literal and no distance operator, so
         // the current parser cannot produce this shape. It is validated
@@ -4562,13 +4600,13 @@ fn validateEntqlFields(comptime infos: []const TypeInfo, comptime scoped: TypeIn
         // alternative is a prong that silently skips a name-bearing predicate
         // the day the grammar grows one.
         .vector_distance => |*op| {
-            op.column = entqlColumnFor(scoped, op.column) orelse return error.UnknownField;
+            op.column = entqlColumnChecked(scoped, op.column) orelse return error.UnknownField;
         },
         .is_null, .is_not_null => |*column| {
-            column.* = entqlColumnFor(scoped, column.*) orelse return error.UnknownField;
+            column.* = entqlColumnChecked(scoped, column.*) orelse return error.UnknownField;
         },
         .in_subquery => |*op| {
-            op.column = entqlColumnFor(scoped, op.column) orelse return error.UnknownField;
+            op.column = entqlColumnChecked(scoped, op.column) orelse return error.UnknownField;
         },
         .and_ => |*op| {
             try validateEntqlFields(infos, scoped, @constCast(op.left));
@@ -10347,4 +10385,44 @@ test "QueryBuilder.apply supports grouping, having, locks and nullable option fi
     try std.testing.expect(q2.for_update);
     try std.testing.expect(q2.skip_locked);
     try std.testing.expect(q2.nowait);
+}
+
+test "QueryBuilder.apply accepts the canonical named QueryOptions bag" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("graph.zig").fromSchema;
+    const buildGraph = @import("graph.zig").buildGraph;
+    const EntityType = @import("entity.zig").Entity;
+
+    const OptsUser = Schema("CanonicalOptsUser", .{
+        .fields = &.{ field.String("name"), field.Int("age") },
+    });
+    const graph = comptime buildGraph(&.{OptsUser});
+    const infos = graph.types;
+    const info = comptime fromSchema(OptsUser);
+    const Entity = comptime EntityType(infos, info);
+    const Builder = QueryBuilder(infos, info, Entity);
+
+    var stats: sql_driver.QueryStats = .{};
+    var q = Builder.init(allocator, undefined, null);
+    defer q.deinit();
+    try q.apply(QueryOptions{
+        .where = &.{sql.EQ("age", .{ .int = 30 })},
+        .order_by = &.{sql.OrderAsc("name")},
+        .limit = 5,
+        .offset = 10,
+        .distinct = true,
+        .with_trashed = false,
+        .timeout_ms = 123,
+        .stats = &stats,
+    });
+    try std.testing.expectEqual(@as(usize, 1), q.predicates.items.len);
+    try std.testing.expectEqual(@as(usize, 1), q.order_terms.items.len);
+    try std.testing.expectEqual(@as(?usize, 5), q.limit_val);
+    try std.testing.expectEqual(@as(?usize, 10), q.offset_val);
+    try std.testing.expect(q.distinct);
+    try std.testing.expect(!q.with_trashed);
+    try std.testing.expectEqual(@as(?u32, 123), q.timeout_ms);
+    try std.testing.expectEqual(@as(?*sql_driver.QueryStats, &stats), q.execution_context.stats);
 }

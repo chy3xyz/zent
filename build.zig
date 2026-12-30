@@ -356,6 +356,28 @@ pub fn build(b: *std.Build) void {
     export_schema_step.dependOn(&run_export_schema.step);
 
     // -------------------------------------------------------------
+    // Example: sql_patterns (runnable golden SQL patterns by intent)
+    // -------------------------------------------------------------
+    const sql_patterns_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sql_patterns/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sql_patterns_mod.addImport("zent", zent_mod);
+    link.sqlite(sql_patterns_mod);
+    if (pg) |info| link.pg(sql_patterns_mod, info);
+    if (my) |info| link.mysql(sql_patterns_mod, info);
+
+    const sql_patterns_exe = b.addExecutable(.{
+        .name = "sql_patterns",
+        .root_module = sql_patterns_mod,
+    });
+    b.installArtifact(sql_patterns_exe);
+    const run_sql_patterns = b.addRunArtifact(sql_patterns_exe);
+    const sql_patterns_step = b.step("run-sql-patterns", "Run the golden SQL patterns by intent");
+    sql_patterns_step.dependOn(&run_sql_patterns.step);
+
+    // -------------------------------------------------------------
     // Example: gen_schema (SQL DDL / live DB -> Zig zent Schema)
     // -------------------------------------------------------------
     const gen_schema_cli_mod = b.createModule(.{

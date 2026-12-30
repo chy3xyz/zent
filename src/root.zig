@@ -89,6 +89,7 @@ pub const codegen = struct {
     pub const predicate = @import("codegen/predicate.zig");
     pub const create = @import("codegen/create.zig").CreateBuilder;
     pub const query = @import("codegen/query.zig").QueryBuilder;
+    pub const QueryOptions = @import("codegen/query.zig").QueryOptions;
     pub const ModifyFn = @import("codegen/query.zig").ModifyFn;
     pub const AggExpr = @import("codegen/query.zig").AggExpr;
     pub const deinitScanRows = @import("codegen/query.zig").deinitScanRows;

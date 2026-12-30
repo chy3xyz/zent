@@ -21,6 +21,8 @@
 - `zig build run-interceptor` — run the `examples/interceptor` multi-tenant demo
 - `zig build run-check-sql` — run the `examples/check_sql` raw-SQL checker (Z28 CLI)
 - `zig build export-schema` — print a machine-readable JSON schema snapshot for the `examples/start` graph (redirect to a file)
+- `zig build run-sql-patterns` — runnable golden SQL patterns by intent (`examples/sql_patterns/`)
+- `bash scripts/ai-sql-review.sh [base-ref]` — review SQL added by a diff: scope/dialect lint + offline three-dialect preview + prepare-only check when `$ZENT_DSN` is set
 - `zig fmt --check src examples tests build.zig` — formatting
 - `bash scripts/check-version.sh` — release-consistency gate (CI)
 - `bash scripts/check-ai-sql.sh [--self-test] [path ...]` — static linter for AI-written raw SQL: unscoped `driver.query/exec` / `queryRows` and non-portable dialect constructs (default path `examples`)
