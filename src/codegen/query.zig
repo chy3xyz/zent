@@ -1568,6 +1568,9 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
             return self;
         }
 
+        /// Limit/offset for a 1-based page. Does **not** set an `ORDER BY`:
+        /// paginating without a deterministic order (and a unique tiebreaker
+        /// such as `id` on the last key) can repeat or skip rows across pages.
         pub fn Page(self: *Self, page_num: usize, per_page: usize) *Self {
             self.limit_val = per_page;
             self.offset_val = pageOffset(page_num, per_page);
@@ -2772,6 +2775,11 @@ pub fn QueryBuilder(comptime infos: []const TypeInfo, comptime info: TypeInfo, c
         /// Refuses `Modify`: `Count` ignores Modify while `All` runs it, so a
         /// callback that adds WHERE/LIMIT would make `total` and `items`
         /// disagree. Use `Count` + `All`/`Scan` yourself when Modify is set.
+        ///
+        /// Deterministic-order requirement: `paged()` never adds an implicit
+        /// `ORDER BY`. Set `OrderBy` / `order_by` yourself, ending with a
+        /// unique tiebreaker column (`ORDER BY created_at DESC, id DESC`), or
+        /// page boundaries can shift between calls.
         pub fn paged(self: *Self, page: usize, page_size: usize) (QueryError || error{InvalidPageSize})!PagedResult {
             if (page_size == 0) return error.InvalidPageSize;
             // Refuse before Count: Aggregate does not widen Count, but All

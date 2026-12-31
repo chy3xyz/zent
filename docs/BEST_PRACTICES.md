@@ -219,13 +219,25 @@ q = try q.Where(.{
     client.order.predicates.app_idEQ(.{ .int = app_id }),
     client.order.predicates.pay_statusEQ(.{ .int = 20 }),
 });
-q = try q.OrderBy(&.{zent.sql.OrderDesc("create_time")});
+q = try q.OrderBy(&.{ zent.sql.OrderDesc("create_time"), zent.sql.OrderDesc("id") });
 q = q.Limit(page_size);
 q = q.Offset(offset);
 const rows = try q.All();
 defer crud_helpers.deinitRows(ORDER_INFO_accessor_infos, ORDER_INFO, rows, alloc);
 for (rows.items) |*e| { /* dupe strings with alloc */ }
 ```
+
+**Pagination needs a deterministic `ORDER BY` ending in a unique tiebreaker.**
+Neither `Page()` nor `paged()` adds an implicit `ORDER BY`: ordering only by a
+non-unique column (`create_time`) or not ordering at all lets `LIMIT/OFFSET`
+pages repeat or skip rows. Append `id` (or another unique column) last, as
+above, and use the same rule for raw SQL `ORDER BY create_time DESC, id DESC`.
+
+**Expecting exactly one row to be updated or deleted? Prefer `SaveOne()` /
+`ExecOne()` over `Save()` / `Exec()`.** They return `!void` (no `_ =` needed) and
+fail with `error.NotFound` on 0 rows, `error.NotSingular` on >1 rows and
+`error.RowsAffectedUnknown` when the driver reported no count — whereas
+`_ = try u.Save()` discards the count and lets a 0-row update pass silently.
 
 **Predicates go in a tuple `.{ ... }`**, not `&.{ ... }`. Both forms are
 accepted by `Where` on query, update, and delete builders; the tuple form is

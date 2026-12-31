@@ -42,7 +42,8 @@
 - 公开 API 是 fluent/chainable，但**返回类型不统一**：`Where` / `SetFieldValue` / `Create` 等常返回 `!*Self`，每步要 `try`；`Limit` / `Offset` 等返回 `*Self`，`try` 反而是编译错误。不确定就看签名（`zig_signature_help` 或源码），不要套模板。
 - **字段名 ≠ 列名**：logical field name、物理 `column_name`、自定义 `StorageKey` 是三套名字。`Select` / `OrderBy` / `WhereRaw` 用哪个名字按 `BEST_PRACTICES.md` §3「Field names vs column names」确认；动态列名先 `sql_ident.validateIdent`。
 - `withStats(&stats)` 挂在所有生成 builder 上；`QueryStats` 属于单请求线程，不跨线程共享。
-- `Page` / `paged` 的 offset 已钳制到 `i64` 上限，`page = 0` 视为第一页；`paged()` 在单表无 join/aggregate/group/distinct/having/row-lock 时折叠 `COUNT(*) OVER()` 为一次查询，其余形状回退 `Count() + All()`。
+- `Page` / `paged` 的 offset 已钳制到 `i64` 上限，`page = 0` 视为第一页；`paged()` 在单表无 join/aggregate/group/distinct/having/row-lock 时折叠 `COUNT(*) OVER()` 为一次查询，其余形状回退 `Count() + All()`。**`paged()` 不会自动加 `ORDER BY`**：分页查询必须有显式 `ORDER BY` 且末键含唯一列（tiebreaker，如 `id`），否则跨页可能重复或漏行；裸 SQL `LIMIT/OFFSET` 同理。
+- **单行写**：当期望恰好命中一行时，优先 `try u.SaveOne()` / `try d.ExecOne()`（返回 `!void`：0 行 `NotFound`、>1 行 `NotSingular`、行数未知 `RowsAffectedUnknown`），不要用 `_ = try u.Save()` 丢弃行数而让 0 行更新静默成功。
 - **结果集所有权四选一，不能混**：
   - `All()` / `First()` / `Save()` → `q.deinitRows(&rows)` 或 `client.X.deinitRow(&e)`；
   - `AllOwned()` → `OwnedRows.deinit()`；
@@ -107,7 +108,7 @@ bash scripts/check-version.sh                    # 版本一致性
 1. **裸 SQL 先离线预览、再 prepare**：
    - `./zig-out/bin/check_sql --preview --sql "SELECT ... WHERE a = ?" --param 1`（`examples/check_sql/cli.zig:312`）：无需数据库，把 `?` 模板渲染成 SQLite/MySQL/PostgreSQL 三份 SQL，并核对 `--param` 个数；`zig build` 后即可用。
    - `sql_statement.checkStatement`（`src/sql/statement.zig:204`）再对真实连接做 prepare-only 验证，不 step/execute；CLI 见 `examples/check_sql/cli.zig:99` 与 `zig build run-check-sql`。
-   - `bash scripts/check-ai-sql.sh --self-test && bash scripts/check-ai-sql.sh examples`：静态检查裸调用是否接了 `zent.scope`，以及 PG/MySQL 方言混用与 JOIN 中未限定的共享列；确有正当直通的调用标注 `// zent-scope: pass-through <reason>`。
+   - `bash scripts/check-ai-sql.sh --self-test && bash scripts/check-ai-sql.sh examples`：静态检查裸调用是否接了 `zent.scope`、PG/MySQL 方言混用、JOIN 中未限定共享列与 `LIMIT` 无 `ORDER BY`（默认开启 `limit-without-order`，`--check-pagination` 再开末键 tiebreaker 检查，`--no-pagination` 关闭）；确有正当直通的调用标注 `// pagination: deterministic <reason>` 或 `// zent-scope: pass-through <reason>`。
    - `bash scripts/ai-sql-review.sh HEAD~1`：对一次 diff 自动跑「应用代码 scope lint → 完整 SQL 字面量的三方言离线预览 → 若设了 `$ZENT_DSN` 则 prepare-only 校验」，不执行任何语句。
 2. **断言生成的 SQL 文本**：typed builder 用 `Selector.query()` / 测试 spy driver 的 `last_sql_owned`；裸 SQL 用 `zent.scope.withClause` 的输出字符串断言参数顺序、括号与表限定。
 3. **真实结果闭环**：`zent.sql_testing.withSqliteMemory(std.testing.allocator, infos, body)`（`src/services/testing.zig`）一行完成 `:memory:` + `migrateSchema` + 关闭，0-leak 验证；真实 PG 用 `beginTx` + `defer rollback` 探针，并在事务外断言无残留；跨方言差异进 `tests/integration/dialect_matrix.zig`。
@@ -170,5 +171,7 @@ bash scripts/check-version.sh                    # 版本一致性
 - [ ] `Tx` 恰好 `deinit` 一次；`ROLLBACK` 失败传播并 warn
 - [ ] 方言占位符、MySQL TEXT/VARCHAR、Decimal、JOIN 列限定、MariaDB 差异已核对
 - [ ] 新增/更新的 SQL 有文本断言 + SQLite/PG/MySQL 结果断言；关键路径补了 OOM sweep
+- [ ] 分页查询都有显式 `ORDER BY` 且末键含唯一 tiebreaker（`paged()` 不加隐式排序）
+- [ ] 期望单行写入时用 `SaveOne` / `ExecOne`，未丢弃行数静默放过 0 行更新
 - [ ] 裸 SQL 已过 `check_sql --preview` 与 `scripts/check-ai-sql.sh`；`render()` 校验了参数个数
 - [ ] `zig fmt --check` / `zig build` / `zig build test` / `zig build test-integration` / `zig_zbp_lint` 全绿（0 leaks）

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`check-ai-sql.sh` pagination lint (`#16`).** Default scans now report `limit-without-order` (top-level `LIMIT` without top-level `ORDER BY`, exempting trailing literal `LIMIT 1`); `--check-pagination` / `--strict-pagination` also report `order-without-tiebreaker` (last top-level `ORDER BY` key not `id`/`*_id` when there is no `GROUP BY`). Both honor `// pagination: deterministic <reason>` exemptions and depth-aware parsing ignores `ORDER BY` inside `OVER(...)` and subqueries.
+
+### Fixed
+
+- **Pagination documentation no longer implies `paged()` orders rows (`#16`).** `docs/SQL_COOKBOOK.md` §3, `docs/BEST_PRACTICES.md` §3, `docs/AI_SQL_CONTRACT.md` §2 and `Page`/`paged` doc comments now state that `paged()` never adds an implicit `ORDER BY` and that pagination must end with a unique tiebreaker column. `SaveOne()`/`ExecOne()` (`!void`, `NotFound`/`NotSingular`/`RowsAffectedUnknown`) are now the documented default for single-row writes that expect exactly one row.
+
 ## [1.2.1] - 2026-12-30
 
 ### Added

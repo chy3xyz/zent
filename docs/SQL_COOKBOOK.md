@@ -9,7 +9,8 @@ API 决策表与内存契约见 `docs/BEST_PRACTICES.md`。
 |---|---|---|
 | 单表 CRUD / 列表 / 计数 | `crud_helpers.*`、`client.X.Query()` | `src/services/crud_helpers.zig:1143` |
 | 多条件/排序/分页一次配置 | `QueryOptions` + `QueryBuilder.apply` | `src/codegen/query.zig` (`QueryOptions`) |
-| 一语句拿「当前页 + 总数」 | `Query().paged()` | `src/codegen/query.zig:2743`、`:5673` |
+| 一语句拿「当前页 + 总数」（须带排序） | `Query().paged()` + `OrderBy` | `src/codegen/query.zig` (`paged()`) |
+| 期望恰好命中一行的更新/删除 | `SaveOne()` / `ExecOne()`（返回 `!void`） | `src/codegen/update_delete.zig:1429`、`:1581` |
 | 自动按当前租户过滤所有读写 | `Client.UseInterceptor` + `whereEq` | `examples/interceptor/main.zig:23` |
 | 裸 SQL JOIN / 报表 / 多根 | `zent.sql_statement.render` + `zent.scope` | `tests/integration/postgres.zig:2739` |
 | 同表 GroupBy + 多聚合 DTO | `GroupBy` + `Aggregate` + `Scan` | `src/codegen/query.zig:7178` |
@@ -68,21 +69,24 @@ WHERE "score" > $1 ORDER BY "title" ASC LIMIT $2 OFFSET $3
 - `Select` / `WithEdge` / `joinEdge` / `Aggregate` / `Modify` / `OrderByEdgeCount` / `CursorKeyset` 需要 comptime 参数，仍直接调方法。
 - Golden：`src/codegen/query.zig:1318`（`apply`）、`QueryOptions` 测试。
 
-## 3. 一条语句拿「当前页 + 总数」
+## 3. 一条语句拿「当前页 + 总数」（必须显式排序）
 
-**意图**：分页接口只要一次往返。
+**意图**：分页接口只要一次往返，**且**同一页每次请求看到的是同一批行。
 
 ```zig
 var q = client.pattern_doc.Query();
 defer q.deinit();
+_ = try q.OrderBy(&.{ sql.OrderDesc("score"), sql.OrderDesc("id") }); // 末键放唯一列做 tiebreaker
 var page = try q.paged(1, 10);
 defer page.deinit();
 // page.items.items / page.total
 ```
 
+`paged()` **不会自动加 `ORDER BY`**。无排序（或只按非唯一的 `create_time` 排）时，`LIMIT/OFFSET` 跨页可能重复或漏行；裸 SQL 分页同理。
+
 ```sql
 SELECT "id", "tenant_id", "title", "score", COUNT(*) OVER() AS "__zent_total"
-FROM "pattern_doc" LIMIT 10 OFFSET 0
+FROM "pattern_doc" ORDER BY "score" DESC, "id" DESC LIMIT 10 OFFSET 0
 ```
 
 - 单表且无 join/aggregate/group/distinct/having/modify/row-lock 时折叠为窗口函数；否则或页已越过末尾时回退 `Count()`；`page = 0` 视为第一页，超大页码 offset 钳到 `i64` 上限。
@@ -142,7 +146,20 @@ try tx.commit();
 - 事务 `deinit` 恰好一次；`ROLLBACK` 失败要传播并 warn。
 - Golden：`src/sql/pool.zig:6437`、`src/codegen/client.zig:717`、`examples/sql_patterns/main.zig` Intent 4。
 
-## 6. 反例速查（看到这些就改）
+## 6. 单行写：期望恰好命中一行时用 `SaveOne` / `ExecOne`
+
+**意图**：更新或删除「这一行」时，0 行匹配不应静默成功。
+
+```zig
+try u.SaveOne();   // UpdateBuilder：!void；0 行 -> NotFound，>1 行 -> NotSingular
+try d.ExecOne();   // DeleteBuilder：同上；ForceExecOne() 强制硬删同样语义
+```
+
+- 两者内部走 `requireExactlyOne`，会先检查 `rows_affected_known`（未知时报 `error.RowsAffectedUnknown`），不会像裸 `rows_affected == 0` 那样把未知当未命中。
+- 替代 `_ = try u.Save()` / `_ = try d.Exec()`：后者返回 `usize` 时若丢弃返回值，0 行更新静默成功；也不需要再写 `_ =`。
+- Golden：`src/codegen/update_delete.zig:1429`（`SaveOne`）、`:1581`（`ExecOne`）。
+
+## 7. 反例速查（看到这些就改）
 
 | 反例 | 正确做法 |
 |---|---|
@@ -154,3 +171,5 @@ try tx.commit();
 | MySQL 给 `field.Text` 加 `.Unique()`/`.Default()` | 用 `field.String`（或 `.VarChar(n)`） |
 | 金额用 `field.Float` | 用 `field.Decimal` |
 | `paged()` + `ForUpdate` 期望一条窗口语句 | 行锁查询按设计回退 `Count()` + `All()` |
+| `paged()` / `LIMIT` 不带 `ORDER BY` 或末键不含唯一列 | 显式 `OrderBy`，末键加唯一 tiebreaker（如 `id`） |
+| `_ = try u.Save()` 丢弃受影响行数（期望 1 行时） | `try u.SaveOne()` / `try d.ExecOne()` |
