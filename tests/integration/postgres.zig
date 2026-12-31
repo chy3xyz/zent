@@ -6145,3 +6145,108 @@ test "PostgreSQL: reverse.generateFromDriver preserves custom PK and PG array ty
     try testing.expect(std.mem.indexOf(u8, zig_src, "field.Other(\"tags\", \"text[]\").Optional(),") != null);
     try testing.expect(std.mem.indexOf(u8, zig_src, "field.Decimal(\"total\"),") != null);
 }
+
+test "Postgres: renderScoped binds head and tenant args to distinct $N placeholders (#17)" {
+    const allocator = testing.allocator;
+    var drv = connect(allocator) catch |err| return skipIfNoServer(err);
+    defer drv.close();
+
+    const ItemBase = schema("PgRenderScopedItem", .{
+        .fields = &.{
+            field.String("code"),
+            field.Int("app_id"),
+            field.Int("amount"),
+        },
+    });
+    const graph = comptime buildGraph(&.{ItemBase});
+    const infos = graph.types;
+
+    _ = try drv.exec("DROP TABLE IF EXISTS pg_render_scoped_item CASCADE", &.{});
+    try Client.createAllTables(allocator, infos, drv.asDriver());
+    defer _ = drv.exec("DROP TABLE IF EXISTS pg_render_scoped_item CASCADE", &.{}) catch {};
+
+    var client = Client.makeClient(infos, allocator, drv.asDriver());
+    defer Client.DeinitClient(infos, &client);
+
+    // Seed tenants with the SAME amount so a swapped parameter shows up immediately.
+    for ([_]struct { code: []const u8, app: i64 }{
+        .{ .code = "t-one", .app = 9999 },
+        .{ .code = "t-two", .app = 2 },
+    }) |seed| {
+        var b = try client.pg_render_scoped_item.Create();
+        defer b.deinit();
+        _ = try b.setFieldValue("code", seed.code);
+        _ = try b.setFieldValue("app_id", seed.app);
+        _ = try b.setFieldValue("amount", 100);
+        var e = try b.Save();
+        defer client.pg_render_scoped_item.deinitRow(&e);
+    }
+
+    var tenant: i64 = 9999;
+    try Client.UseInterceptor(infos, &client, .{
+        .ctx = &tenant,
+        .intercept = struct {
+            fn f(ctx: ?*anyopaque, view: *zent.runtime.intercept.QueryView) anyerror!void {
+                const id: *i64 = @ptrCast(@alignCast(ctx.?));
+                try view.whereEq("app_id", .{ .int = id.* });
+            }
+        }.f,
+    });
+
+    var scope = try zent.scope.forClient(infos, "pg_render_scoped_item", &client.pg_render_scoped_item, .{ .alias = "o" });
+    defer scope.deinit();
+    var q = try zent.scope.renderScoped(scope, allocator, "SELECT o.code, o.app_id FROM pg_render_scoped_item o WHERE o.amount >= ?", &.{.{ .int = 50 }}, true);
+    defer q.deinit(allocator);
+    try testing.expect(std.mem.indexOf(u8, q.sql, "$1") != null);
+    try testing.expect(std.mem.indexOf(u8, q.sql, "$2") != null);
+    try testing.expectEqual(@as(usize, 2), q.args.len);
+
+    // Scope built BEFORE tenant switched to 2; q holds bound value 9999 for $2.
+    tenant = 2;
+    {
+        var rows = try drv.query(q.sql, q.args);
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        try testing.expectEqualStrings("t-one", row.getText(0).?);
+        try testing.expectEqual(@as(i64, 9999), row.getInt(1).?);
+        try testing.expect(rows.next() == null);
+        if (rows.nextError()) |err| return err;
+    }
+
+    // Fresh scope for tenant 2: same amount threshold must only return t-two.
+    var scope2 = try zent.scope.forClient(infos, "pg_render_scoped_item", &client.pg_render_scoped_item, .{ .alias = "o" });
+    defer scope2.deinit();
+    var q2 = try zent.scope.renderScoped(scope2, allocator, "SELECT o.code FROM pg_render_scoped_item o WHERE o.amount >= ?", &.{.{ .int = 50 }}, true);
+    defer q2.deinit(allocator);
+    {
+        var rows = try drv.query(q2.sql, q2.args);
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        try testing.expectEqualStrings("t-two", row.getText(0).?);
+        try testing.expect(rows.next() == null);
+        if (rows.nextError()) |err| return err;
+    }
+
+    // Also exercise renderArgs with nullable parameters on real libpq binding.
+    // PG needs a type hint on a bare `$1 IS NULL` parameter (`?::int8`).
+    const nil_opt: ?i64 = null;
+    var ra = try sql_statement.renderArgs(zent.sql_dialect.Dialect.postgres, allocator, "SELECT count(*) FROM pg_render_scoped_item WHERE (?::int8 IS NULL OR app_id = ?)", .{ nil_opt, @as(i64, 2) });
+    defer ra.deinit(allocator);
+    {
+        var rows = try drv.query(ra.sql, ra.args);
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        try testing.expectEqual(@as(i64, 2), row.getInt(0).?);
+        if (rows.nextError()) |err| return err;
+    }
+    const some_opt: ?i64 = 2;
+    var ra2 = try sql_statement.renderArgs(zent.sql_dialect.Dialect.postgres, allocator, "SELECT count(*) FROM pg_render_scoped_item WHERE (?::int8 IS NULL OR app_id = ?)", .{ some_opt, @as(i64, 2) });
+    defer ra2.deinit(allocator);
+    {
+        var rows = try drv.query(ra2.sql, ra2.args);
+        defer rows.deinit();
+        const row = rows.next() orelse return error.NoRow;
+        try testing.expectEqual(@as(i64, 1), row.getInt(0).?);
+        if (rows.nextError()) |err| return err;
+    }
+}
