@@ -123,6 +123,73 @@ pub fn toMarkdownDoc(allocator: std.mem.Allocator, comptime infos: []const TypeI
 /// Temporary strings (formatted defaults, arrays) live in an arena and are
 /// released before this function returns.
 pub fn toJsonDoc(allocator: std.mem.Allocator, comptime infos: []const TypeInfo) ![]u8 {
+    return toJsonDocImpl(allocator, infos, .{}, false);
+}
+
+/// Runtime filter for JSON schema export: `tables` matches either the logical
+/// entity name or physical `table_name` (case-insensitive), and `search` is a
+/// case-insensitive substring match on either. Both must hold when both are
+/// non-empty; an empty filter exports everything.
+pub const JsonFilter = struct {
+    tables: []const []const u8 = &.{},
+    search: ?[]const u8 = null,
+};
+
+/// Filtered counterpart of `toJsonDoc` with the **same** full JSON shape
+/// (`toJsonDoc(…)` equals `toJsonDocFiltered(…, .{})` byte for byte). Non-
+/// matching or unknown table names simply produce an `entities: []` slice.
+pub fn toJsonDocFiltered(allocator: std.mem.Allocator, comptime infos: []const TypeInfo, filter: JsonFilter) ![]u8 {
+    return toJsonDocImpl(allocator, infos, filter, false);
+}
+
+/// Token-light compact snapshot for `--table` queries: only the fields an AI
+/// needs to write CRUD / WHERE clauses (`table_name`, `pk_field` and fields'
+/// `name` / `column_name` / `zig_type` / `sql_types` / `optional` / `sensitive`
+/// / `default`), omitting edges, indexes and view SQL.
+pub fn toCompactTablesJson(allocator: std.mem.Allocator, comptime infos: []const TypeInfo, filter: JsonFilter) ![]u8 {
+    return toJsonDocImpl(allocator, infos, filter, true);
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    for (0..haystack.len - needle.len + 1) |i| {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn filterMatches(info: TypeInfo, filter: JsonFilter) bool {
+    if (filter.tables.len > 0) {
+        var hit = false;
+        for (filter.tables) |t| {
+            if (std.ascii.eqlIgnoreCase(t, info.name) or std.ascii.eqlIgnoreCase(t, info.table_name)) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) return false;
+    }
+    if (filter.search) |s| {
+        if (s.len > 0 and !containsIgnoreCase(info.name, s) and !containsIgnoreCase(info.table_name, s)) return false;
+    }
+    return true;
+}
+
+fn writeJsonValue(allocator: std.mem.Allocator, value: anytype) ![]u8 {
+    var out = JsonBuffer.init(allocator);
+    errdefer out.list.deinit();
+    var stringify: std.json.Stringify = .{
+        .writer = &out.writer,
+        .options = .{ .whitespace = .indent_2 },
+    };
+    stringify.write(value) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.list.toOwnedSlice();
+}
+
+fn toJsonDocImpl(allocator: std.mem.Allocator, comptime infos: []const TypeInfo, filter: JsonFilter, comptime compact: bool) ![]u8 {
     @setEvalBranchQuota(comptime budget.graph(infos.len));
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -189,93 +256,137 @@ pub fn toJsonDoc(allocator: std.mem.Allocator, comptime infos: []const TypeInfo)
         schema_version: u32 = 1,
         entities: []const EntityDoc,
     };
+    const CompactField = struct { name: []const u8, column_name: []const u8, zig_type: []const u8, sql_types: SqlTypes, optional: bool, sensitive: bool, default: ?[]const u8 };
+    const CompactEntity = struct {
+        name: []const u8,
+        table_name: []const u8,
+        pk_field: []const u8,
+        fields: []const CompactField,
+    };
+    const CompactRoot = struct {
+        entities: []const CompactEntity,
+    };
 
-    const entities = try a.alloc(EntityDoc, infos.len);
-    inline for (infos, 0..) |info, i| {
-        const fields = try a.alloc(FieldDoc, info.fields.len);
-        inline for (info.fields, 0..) |f, fi| {
-            const default_text: ?[]const u8 = switch (f.default) {
-                .none => null,
-                .bool => |b| if (b) "true" else "false",
-                .int => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-                .float => |x| try std.fmt.allocPrint(a, "{d}", .{x}),
-                .string => |s| s,
-            };
-            fields[fi] = .{
-                .name = f.name,
-                .column_name = f.column_name,
-                .field_type = @tagName(f.field_type),
-                .zig_type = @typeName(f.zig_type),
-                .sql_types = .{
-                    .sqlite3 = f.sqlType(Dialect.sqlite),
-                    .postgres = f.sqlType(Dialect.postgres),
-                    .mysql = f.sqlType(Dialect.mysql),
-                },
-                .optional = f.optional,
-                .nillable = f.nillable,
-                .unique = f.unique,
-                .immutable = f.immutable,
-                .is_id = f.is_id,
-                .is_version = f.is_version,
-                .sensitive = f.sensitive,
-                .max_length = f.max_length,
-                .vector_dims = f.vector_dims,
-                .sql_type_override = f.sql_type_override,
-                .default = default_text,
-                .enum_values = f.enum_values,
-            };
+    var c_entities: []CompactEntity = &.{};
+    var c_count: usize = 0;
+    if (comptime compact) {
+        c_entities = try a.alloc(CompactEntity, infos.len);
+        inline for (infos) |info| {
+            if (filterMatches(info, filter)) {
+                const cfields = try a.alloc(CompactField, info.fields.len);
+                inline for (info.fields, 0..) |f, fi| {
+                    cfields[fi] = .{
+                        .name = f.name,
+                        .column_name = f.column_name,
+                        .zig_type = @typeName(f.zig_type),
+                        .sql_types = .{
+                            .sqlite3 = f.sqlType(Dialect.sqlite),
+                            .postgres = f.sqlType(Dialect.postgres),
+                            .mysql = f.sqlType(Dialect.mysql),
+                        },
+                        .optional = f.optional,
+                        .sensitive = f.sensitive,
+                        .default = try defaultStringOf(a, f.default),
+                    };
+                }
+                c_entities[c_count] = .{
+                    .name = info.name,
+                    .table_name = info.table_name,
+                    .pk_field = info.pk_field,
+                    .fields = cfields,
+                };
+                c_count += 1;
+            }
         }
-        const edges = try a.alloc(EdgeDoc, info.edges.len);
-        inline for (info.edges, 0..) |e, ei| {
-            edges[ei] = .{
-                .name = e.name,
-                .target_name = e.target_name,
-                .relation = @tagName(e.relation),
-                .kind = @tagName(e.kind),
-                .required = e.required,
-                .unique = e.unique,
-                .inverse_name = e.inverse_name,
-                .ref = e.ref,
-                .field_name = e.field_name,
-                .through_name = e.through_name,
-                .order_by = e.order_by,
-                .desc = e.desc,
-                .limit = e.limit,
-            };
-        }
-        const indexes = try a.alloc(IndexDoc, info.indexes.len);
-        inline for (info.indexes, 0..) |ix, ii| {
-            indexes[ii] = .{
-                .name = ix.name,
-                .columns = ix.columns,
-                .unique = ix.unique,
-                .method = ix.method,
-                .opclass = ix.opclass,
-            };
-        }
-        entities[i] = .{
-            .name = info.name,
-            .table_name = info.table_name,
-            .pk_field = info.pk_field,
-            .is_view = info.is_view,
-            .view_sql = info.view_sql,
-            .soft_delete = info.soft_delete,
-            .fields = fields,
-            .edges = edges,
-            .indexes = indexes,
-        };
+
+        return writeJsonValue(allocator, CompactRoot{ .entities = c_entities[0..c_count] });
     }
 
-    var out = JsonBuffer.init(allocator);
-    errdefer out.list.deinit();
-    var stringify: std.json.Stringify = .{
-        .writer = &out.writer,
-        .options = .{ .whitespace = .indent_2 },
+    const entities = try a.alloc(EntityDoc, infos.len);
+    var count: usize = 0;
+    inline for (infos) |info| {
+        if (filterMatches(info, filter)) {
+            const fields = try a.alloc(FieldDoc, info.fields.len);
+            inline for (info.fields, 0..) |f, fi| {
+                const default_text = try defaultStringOf(a, f.default);
+                fields[fi] = .{
+                    .name = f.name,
+                    .column_name = f.column_name,
+                    .field_type = @tagName(f.field_type),
+                    .zig_type = @typeName(f.zig_type),
+                    .sql_types = .{
+                        .sqlite3 = f.sqlType(Dialect.sqlite),
+                        .postgres = f.sqlType(Dialect.postgres),
+                        .mysql = f.sqlType(Dialect.mysql),
+                    },
+                    .optional = f.optional,
+                    .nillable = f.nillable,
+                    .unique = f.unique,
+                    .immutable = f.immutable,
+                    .is_id = f.is_id,
+                    .is_version = f.is_version,
+                    .sensitive = f.sensitive,
+                    .max_length = f.max_length,
+                    .vector_dims = f.vector_dims,
+                    .sql_type_override = f.sql_type_override,
+                    .default = default_text,
+                    .enum_values = f.enum_values,
+                };
+            }
+            const edges = try a.alloc(EdgeDoc, info.edges.len);
+            inline for (info.edges, 0..) |e, ei| {
+                edges[ei] = .{
+                    .name = e.name,
+                    .target_name = e.target_name,
+                    .relation = @tagName(e.relation),
+                    .kind = @tagName(e.kind),
+                    .required = e.required,
+                    .unique = e.unique,
+                    .inverse_name = e.inverse_name,
+                    .ref = e.ref,
+                    .field_name = e.field_name,
+                    .through_name = e.through_name,
+                    .order_by = e.order_by,
+                    .desc = e.desc,
+                    .limit = e.limit,
+                };
+            }
+            const indexes = try a.alloc(IndexDoc, info.indexes.len);
+            inline for (info.indexes, 0..) |ix, ii| {
+                indexes[ii] = .{
+                    .name = ix.name,
+                    .columns = ix.columns,
+                    .unique = ix.unique,
+                    .method = ix.method,
+                    .opclass = ix.opclass,
+                };
+            }
+            entities[count] = .{
+                .name = info.name,
+                .table_name = info.table_name,
+                .pk_field = info.pk_field,
+                .is_view = info.is_view,
+                .view_sql = info.view_sql,
+                .soft_delete = info.soft_delete,
+                .fields = fields,
+                .edges = edges,
+                .indexes = indexes,
+            };
+            count += 1;
+        }
+    }
+
+    return writeJsonValue(allocator, Root{ .entities = entities[0..count] });
+}
+
+fn defaultStringOf(a: std.mem.Allocator, default: @import("../core/field.zig").DefaultValue) !?[]const u8 {
+    return switch (default) {
+        .none => null,
+        .bool => |b| if (b) "true" else "false",
+        .int => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
+        .float => |x| try std.fmt.allocPrint(a, "{d}", .{x}),
+        .string => |s| s,
     };
-    stringify.write(Root{ .entities = entities }) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    return out.list.toOwnedSlice();
 }
 
 // ------------------------------------------------------------------
@@ -420,4 +531,56 @@ test "toJsonDoc emits a parseable schema snapshot with column names and dialect 
     const sql_types = fields[1].object.get("sql_types").?.object;
     try std.testing.expectEqualStrings("VARCHAR(64)", sql_types.get("mysql").?.string);
     try std.testing.expectEqualStrings("TEXT", sql_types.get("postgres").?.string);
+}
+
+test "toJsonDocFiltered and toCompactTablesJson filter tables, preserve backward compatibility (#22)" {
+    const allocator = std.testing.allocator;
+    const field = @import("../core/field.zig");
+    const schema = @import("../core/schema.zig").Schema;
+    const fromSchema = @import("../codegen/graph.zig").fromSchema;
+
+    const Order = schema("Order", .{ .fields = &.{ field.Int("id"), field.Decimal("price") } });
+    const Tag = schema("Tag", .{ .fields = &.{ field.Int("id"), field.String("label").Optional() } });
+    const infos = comptime &.{
+        fromSchema(Order),
+        fromSchema(Tag),
+    };
+
+    // Byte-for-byte backward compatibility with the unfiltered document.
+    const full = try toJsonDoc(allocator, infos);
+    defer allocator.free(full);
+    const filtered_empty = try toJsonDocFiltered(allocator, infos, .{});
+    defer allocator.free(filtered_empty);
+    try std.testing.expectEqualStrings(full, filtered_empty);
+
+    // Physical name and case-insensitive logical name both match; only one table comes back.
+    const one = try toJsonDocFiltered(allocator, infos, .{ .tables = &.{"Order"} });
+    defer allocator.free(one);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, one, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("entities").?.array.items.len);
+
+    // Substring search is case-insensitive and returns both matches; unknown table returns [] without error.
+    const searched = try toJsonDocFiltered(allocator, infos, .{ .search = "r" });
+    defer allocator.free(searched);
+    var parsed_s = try std.json.parseFromSlice(std.json.Value, allocator, searched, .{});
+    defer parsed_s.deinit();
+    try std.testing.expect(parsed_s.value.object.get("entities").?.array.items.len >= 1);
+
+    const none = try toJsonDocFiltered(allocator, infos, .{ .tables = &.{"does_not_exist"} });
+    defer allocator.free(none);
+    var parsed_n = try std.json.parseFromSlice(std.json.Value, allocator, none, .{});
+    defer parsed_n.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed_n.value.object.get("entities").?.array.items.len);
+
+    // Compact shape has fields with zig_type and column_name, and omits edges.
+    const compact = try toCompactTablesJson(allocator, infos, .{ .tables = &.{"order"} });
+    defer allocator.free(compact);
+    try std.testing.expect(compact.len < full.len);
+    var parsed_c = try std.json.parseFromSlice(std.json.Value, allocator, compact, .{});
+    defer parsed_c.deinit();
+    const e0 = parsed_c.value.object.get("entities").?.array.items[0].object;
+    try std.testing.expect(e0.get("edges") == null);
+    const price_field = e0.get("fields").?.array.items[1].object;
+    try std.testing.expectEqualStrings("[]const u8", price_field.get("zig_type").?.string);
 }

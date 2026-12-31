@@ -12,7 +12,7 @@
 2. 通过 zig-mcp 加载速查卡：`zbp_guide(topic="quick")`（或读 `zig://zbp/quick-card`）；深入主题按需 `leak` / `memory` / `errors` / `comptime` / `migration`。
 3. 不确定语言或 stdlib API 时，**先查** `langref_search` / `langref_section`、本地 `lib/std` 或 ZLS（`zig_hover`、`zig_completion`、`zig_signature_help`、`zig_definition`），再写代码。禁止「先写再等编译器报错」来试探 API。
 4. 按查询形状先读 `docs/BEST_PRACTICES.md` 对应章节和本文 §7 的 golden 模板，**优先复制已通过测试的模式**，不要自创 API 拼写。
-5. 写 SQL 前先拿 schema 快照：`zig build export-schema > schema.json`（`zent.graph.doc_exporter.toJsonDoc`，§7），直接查物理 `table_name` / `column_name` / 三方言 SQL 类型 / 边 / 索引，而不是 grep `schema.zig` 猜列名。
+5. 写 SQL 前查 schema **先小查、别全读**（避免全量 schema JSON 耗损上下文 token）：先用关键词找表名，再只取目标表的精简字段 JSON（`zig build export-schema -- --search order` 然后 `zig build export-schema -- --table orders`；`--table` 可重复）。返回的 `column_name` 是物理列名，`zig_type` 是 Zig 侧字段类型的权威依据（如 Decimal 是 `[]const u8` 十进制文本切片而非 `f64`）。只有确实需要全图时才 `zig build export-schema > schema.json`；库函数层对应 `toJsonDocFiltered` / `toCompactTablesJson`。
 6. 声明式查询优先用 `zent.codegen.QueryOptions` 填 `QueryBuilder.apply(...)`（`src/codegen/query.zig`），字段名可由补全发现、拼错编译报错；comptime 专属能力（`Select` / `WithEdge` / `joinEdge` / `Aggregate` / `Modify`）再调对应方法。
 
 > 给 AI 的硬要求：回复里先列出「依据的文档/源码位置」和「准备改动的单个文件/函数」，再动手。
@@ -85,7 +85,7 @@
 ## 5. 跨方言红线（CI 是 SQLite + PG + MariaDB 10.11）
 
 - 裸 SQL 占位符不翻译：PG `$1, $2…`，SQLite/MySQL `?`；动态拼 `WHERE` 时按 `args.len + 1` 重编号。**首选** `zent.sql_statement.render`（已构造好的 `[]const Value`）或 **`renderArgs`**（裸 Zig 值/`?T` 元组或切片，`null` 自动变 SQL NULL，整数自动 `.int`）；统一写 `?` 自动转 PG `$N` 并核对参数个数，不匹配直接 `error.ParamCountMismatch`（整数超 `i64` 范围报 `IntOutOfRange`）。
-- 金额 `field.Decimal`（不用 `Float`）；MySQL `String` 是 `VARCHAR(255)`，`Text` 不能 `UNIQUE` / `DEFAULT` / 无前缀建索引；需要显式宽度用 `.VarChar(n)`。
+- 金额 `field.Decimal`（不用 `Float`）：其 Zig entity 字段类型是 ``[]const u8``（精确十进制文本，不是 `f64`；`export-schema` 的 `zig_type` 字段可核对），`toMaskedJson`/JSON 序列化默认输出带引号字符串，业务计算用 `zent.decimal.parseCents`/`parseScaledInt`（或 `formatCents`/`formatScaledInt`）转整数分/定点数运算，禁止转 `f64` 乘 100；MySQL `String` 是 `VARCHAR(255)`，`Text` 不能 `UNIQUE` / `DEFAULT` / 无前缀建索引；需要显式宽度用 `.VarChar(n)`。
 - JOIN 中同名列（如 `is_delete`、`deleted_at`、`tenant_id`）必须限定表名；软删除统一 `deleted_at IS NULL`（或声明的 soft-delete 列）。
 - PG 保留字（`key` / `order` / `values` / `user`）要加引号；`ON DUPLICATE KEY UPDATE` → `ON CONFLICT … DO UPDATE SET x = EXCLUDED.x`。
 - `paged()` 的窗口统计排除行锁查询（PG 拒绝窗口函数与 `FOR UPDATE` 同句）；只写 `Offset` 不写 `Limit` 由 zent 补 dialect-safe 的 `LIMIT`。

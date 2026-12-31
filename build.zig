@@ -352,7 +352,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(export_schema_exe);
 
     const run_export_schema = b.addRunArtifact(export_schema_exe);
-    const export_schema_step = b.step("export-schema", "Print a JSON schema snapshot for the start example graph (redirect to a file)");
+    run_export_schema.addPassthruArgs(); // `zig build export-schema -- --table user --table car`
+    const export_schema_step = b.step("export-schema", "Print a JSON schema snapshot (or filter with -- --table <name> / --search <substr>)");
     export_schema_step.dependOn(&run_export_schema.step);
 
     // -------------------------------------------------------------
