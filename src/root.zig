@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const sql = @import("sql/builder.zig");
+pub const decimal = @import("base/decimal.zig");
 pub const sql_cache = @import("sql/cache.zig");
 pub const sql_dialect = @import("./base/dialect.zig");
 /// Per-dialect SQL expression fragments for raw SQL the fluent builders do not

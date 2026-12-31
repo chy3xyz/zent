@@ -80,7 +80,7 @@ fields map to PG `NUMERIC`, MySQL `DECIMAL(38,10)`, SQLite `TEXT`, and scan
 into an owned `[]const u8` — the exact wire text, no f64 rounding, no silent
 truncation. MySQL pads to the declared scale (`19.99` reads back as
 `19.9900000000`); parse to cents/fixed-point in application code before
-arithmetic.
+arithmetic. Use `zent.decimal.parseCents` / `parseScaledInt(scale, s)` and `zent.decimal.formatCents` / `formatScaledInt(alloc, scale, v)` (`src/base/decimal.zig`): exact integer arithmetic without float rounding; non-zero digits beyond `scale` return `error.PrecisionOverflow`. In `toMaskedJson` / JSON serialization a Decimal field is a **quoted string** (`{"price":"123.45"}`), which preserves precision better than a JSON float.
 
 **`field.String` vs `field.Text` on MySQL — pick by whether you need to index
 it.** `String`/`Enum` map to `VARCHAR(255)` on MySQL (and `TEXT` on PostgreSQL

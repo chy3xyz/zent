@@ -14,6 +14,7 @@ API 决策表与内存契约见 `docs/BEST_PRACTICES.md`。
 | entity → plain DTO 深拷贝 | `zent.dto.dupeRow` / `pageResult` + `freeRowStrings` | `src/services/dto.zig` |
 | 并发冲突自动重试的事务 / 错误映射状态码 | `retryTx` / `retryTxCtx`、`classify`、`isRetryable` | `src/sql/driver.zig`（`retryTx` 测试） |
 | 含 `Sensitive` 字段的实体返回给客户端 | `client.<entity>.toMaskedJson` 或剔除敏感字段的 DTO | `src/codegen/client.zig` (`toMaskedJson`) |
+| 金额 Decimal 读写与整数分精确运算 | `field.Decimal` + `zent.decimal.parseCents` / `formatCents` | `src/base/decimal.zig` |
 | 自动按当前租户过滤所有读写 | `Client.UseInterceptor` + `whereEq` | `examples/interceptor/main.zig:23` |
 | 裸 SQL JOIN / 报表 / 多根 | `zent.sql_statement.render` + `zent.scope` | `tests/integration/postgres.zig:2739` |
 | 同表 GroupBy + 多聚合 DTO | `GroupBy` + `Aggregate` + `Scan` | `src/codegen/query.zig:7178` |
@@ -244,3 +245,20 @@ defer zent.dto.freeRowStrings(allocator, &dto);
 
 - `client.<entity>.toMaskedJson(allocator, entity)` 内部绑定 accessor 自带的 `infos`/`info`，无需手动找常量；等价于 `zent.toMaskedJson(allocator, infos, info, &user)`。
 - Golden：`src/codegen/client.zig`（`accessor.toMaskedJson masks Sensitive fields...`）。
+
+## 11. 金额 Decimal 与无浮点整数分运算
+
+**意图**：金额用精确十进制，不用 `f64` 做加减。
+
+```zig
+// entity 里 `field.Decimal("price")` 的 Zig 字段类型是只读十进制文本切片 `[]const u8`。
+const a_cents = try zent.decimal.parseCents("19.99");
+const b_cents = try zent.decimal.parseCents("0.01");
+const total = a_cents + b_cents; // i64 分，整数运算精确无浮点误差
+const text = try zent.decimal.formatCents(allocator, total); // "20.00"
+defer allocator.free(text);
+```
+
+- 需要 3~N 位小数用 `zent.decimal.parseScaledInt(scale, s)` / `formatScaledInt(allocator, scale, v)`（`scale` 0..18）：超过 `scale` 的非零小数位报 `error.PrecisionOverflow`（绝不静默舍入或转 float），非法格式报 `error.InvalidDecimal`。
+- JSON 输出默认是带引号字符串（如 `"price":"19.99"`），比 JSON number 更保精度；前端按字符串处理。
+- Golden：`src/base/decimal.zig`（`"0.1" + "0.2"` 精确等于 `"0.30"` 测试）。
