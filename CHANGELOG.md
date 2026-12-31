@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **`zent.dto` — entity → plain Row DTO deep-copy helpers (`#15`).** `dupeRow` / `dupeRowOpts` duplicate string and optional-string fields (`[]u8` included), keep `null` on nullable targets, dupe non-empty default values (never freeing string literals later), and support `names` renaming plus `null_policy` (`.zero` default or `.strict` `error.UnexpectedNull`). `freeRowStrings` frees only string/byte slices; `ListResult` / `pageResult` / `pageResultOpts` free rows via their own `free` (value or pointer receiver) or string cleanup, with idempotent `free`. Unsupported field shapes (JSON structs, vectors, nested slices) are compile errors with a mapping hint. Exported as `zent.dto` and `zent.services.dto`.
 - **`check-ai-sql.sh` pagination lint (`#16`).** Default scans now report `limit-without-order` (top-level `LIMIT` without top-level `ORDER BY`, exempting trailing literal `LIMIT 1`); `--check-pagination` / `--strict-pagination` also report `order-without-tiebreaker` (last top-level `ORDER BY` key not `id`/`*_id` when there is no `GROUP BY`). Both honor `// pagination: deterministic <reason>` exemptions and depth-aware parsing ignores `ORDER BY` inside `OVER(...)` and subqueries.
 
 ### Fixed

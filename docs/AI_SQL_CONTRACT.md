@@ -44,6 +44,7 @@
 - `withStats(&stats)` 挂在所有生成 builder 上；`QueryStats` 属于单请求线程，不跨线程共享。
 - `Page` / `paged` 的 offset 已钳制到 `i64` 上限，`page = 0` 视为第一页；`paged()` 在单表无 join/aggregate/group/distinct/having/row-lock 时折叠 `COUNT(*) OVER()` 为一次查询，其余形状回退 `Count() + All()`。**`paged()` 不会自动加 `ORDER BY`**：分页查询必须有显式 `ORDER BY` 且末键含唯一列（tiebreaker，如 `id`），否则跨页可能重复或漏行；裸 SQL `LIMIT/OFFSET` 同理。
 - **单行写**：当期望恰好命中一行时，优先 `try u.SaveOne()` / `try d.ExecOne()`（返回 `!void`：0 行 `NotFound`、>1 行 `NotSingular`、行数未知 `RowsAffectedUnknown`），不要用 `_ = try u.Save()` 丢弃行数而让 0 行更新静默成功。
+- **entity → plain DTO**：要把已取出的 entity 转成独立生命周期 DTO 时，用 `zent.dto.dupeRow` / `pageResult` + `freeRowStrings` / `page.free`（深拷贝含 `?[]const u8`，`null` 保留，默认值回退会 dupe，OOM 原样返回）；禁止浅拷贝借用指针、`dupe(...) catch ""` 或把 `?i64` null 悄悄当 `0` 用。
 - **结果集所有权四选一，不能混**：
   - `All()` / `First()` / `Save()` → `q.deinitRows(&rows)` 或 `client.X.deinitRow(&e)`；
   - `AllOwned()` → `OwnedRows.deinit()`；
@@ -126,6 +127,7 @@ bash scripts/check-version.sh                    # 版本一致性
 | Schema / comptime graph | `examples/start/main.zig:23`；`src/codegen/graph.zig` (`toSnakeCase`, `buildGraph`) | 名称派生四层一致、comptime 内省 |
 | 机器可读 schema JSON | `src/graph/doc_exporter.zig` (`toJsonDoc`)；`examples/export_schema/main.zig` | logical/物理列名、三方言类型、边/索引/视图 |
 | SQLite 测试脚手架 | `src/services/testing.zig` (`withSqliteMemory`)；`docs/BEST_PRACTICES.md` §8 | `:memory:` + `migrateSchema` + 0-leak 收尾 |
+| entity → plain DTO 深拷贝 | `src/services/dto.zig`；`docs/BEST_PRACTICES.md` §2b；`docs/SQL_COOKBOOK.md` §8 | 可选字符串 dupe、`names` 映射、`.zero/.strict`、三种 `free` |
 | 单表 CRUD / matched vs changed rows | `src/services/crud_helpers.zig:1143`、`:1230` | tuple predicate、MySQL 幂等写语义 |
 | 分页与游标 | `src/codegen/query.zig:2743`、`:5673`；`src/services/crud_helpers.zig:831`、`:1856`、`:2525` | 窗口统计分页与回退、溢出钳制、keyset |
 | `withStats` / `QueryStats` | `src/codegen/query.zig:1259`；`src/sql/driver.zig:566`；`src/sql/pool.zig:6437` | 每请求统计与事务计数 |

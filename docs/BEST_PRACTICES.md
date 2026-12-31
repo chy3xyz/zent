@@ -206,6 +206,36 @@ defer client.user.deinitRows(&users);
    payloads stay in the source's `json_arena`) — dupe those by hand if the
    source must die first.
 
+## 2b. `entity → plain Row DTO` deep copy (`zent.dto`, #15)
+
+When you already hold an entity (from `First()` / `get()` / `paged()`) and need a
+plain DTO for JSON serialization **without borrowing the entity's strings**,
+do not hand-write `alloc.dupe(...) catch ""` or shallow struct copies — use
+`zent.dto`:
+
+```zig
+const Row = struct {
+    title: []const u8,
+    remark: ?[]const u8 = null, // ?string 深拷贝且保留 null
+    label: []const u8 = "N/A", // 源缺该字段或源为 null 时回退到默认值（也会 dupe）
+};
+// `names` 重命名：`title` ← entity 的 `name`；不存在的 Row 键会给出映射编译提示
+var row = try zent.dto.dupeRow(Row, allocator, &entity, .{ .title = "name" });
+defer zent.dto.freeRowStrings(allocator, &row);
+
+var page = try zent.dto.pageResult(Row, allocator, entities.items, page_total, .{ .title = "name" });
+defer page.free(allocator); // 可重复调用：Row 自定义 free(值或指针接收器)优先，否则 freeRowStrings
+```
+
+- Strings (`[]const u8` / `[]u8` and optionals) and scalar bool/int/float are
+  supported; JSON structs, vectors and nested slices are rejected at compile
+  time rather than shallow-copied into a leak.
+- `null_policy = .zero` (default) zero-fills a non-nullable target without
+  default when the source is `null`; `.strict` returns `error.UnexpectedNull`
+  and frees what it already copied. Nullable DTO fields always keep `null`.
+- OOM is returned as `error.OutOfMemory`, never turned into `""`; the teardown
+  is pinned by `checkAllAllocationFailures` in `src/services/dto.zig`.
+
 ## 3. Typed query builder
 
 Two equivalent styles are supported: direct fluent calls for one or two

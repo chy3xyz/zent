@@ -11,6 +11,7 @@ API 决策表与内存契约见 `docs/BEST_PRACTICES.md`。
 | 多条件/排序/分页一次配置 | `QueryOptions` + `QueryBuilder.apply` | `src/codegen/query.zig` (`QueryOptions`) |
 | 一语句拿「当前页 + 总数」（须带排序） | `Query().paged()` + `OrderBy` | `src/codegen/query.zig` (`paged()`) |
 | 期望恰好命中一行的更新/删除 | `SaveOne()` / `ExecOne()`（返回 `!void`） | `src/codegen/update_delete.zig:1429`、`:1581` |
+| entity → plain DTO 深拷贝 | `zent.dto.dupeRow` / `pageResult` + `freeRowStrings` | `src/services/dto.zig` |
 | 自动按当前租户过滤所有读写 | `Client.UseInterceptor` + `whereEq` | `examples/interceptor/main.zig:23` |
 | 裸 SQL JOIN / 报表 / 多根 | `zent.sql_statement.render` + `zent.scope` | `tests/integration/postgres.zig:2739` |
 | 同表 GroupBy + 多聚合 DTO | `GroupBy` + `Aggregate` + `Scan` | `src/codegen/query.zig:7178` |
@@ -173,3 +174,25 @@ try d.ExecOne();   // DeleteBuilder：同上；ForceExecOne() 强制硬删同样
 | `paged()` + `ForUpdate` 期望一条窗口语句 | 行锁查询按设计回退 `Count()` + `All()` |
 | `paged()` / `LIMIT` 不带 `ORDER BY` 或末键不含唯一列 | 显式 `OrderBy`，末键加唯一 tiebreaker（如 `id`） |
 | `_ = try u.Save()` 丢弃受影响行数（期望 1 行时） | `try u.SaveOne()` / `try d.ExecOne()` |
+
+## 8. `entity → plain DTO` 深拷贝（不把借用指针留给 JSON 序列化）
+
+**意图**：entity 用完即释放，而 DTO 还要交给序列化/缓存，因此字符串必须深拷贝到同一 allocator。
+
+```zig
+const UserDTO = struct {
+    id: i64,
+    nickname: []const u8,
+    remark: ?[]const u8 = null,
+};
+
+var dto = try zent.dto.dupeRow(UserDTO, allocator, &entity, .{ .nickname = "name" });
+defer zent.dto.freeRowStrings(allocator, &dto);
+// 需要序列化后再释放时：先序列化，最后 freeRowStrings。
+```
+
+- `?[]const u8` 同样深拷贝且保留 `null`；绝不写 `dupe(...) catch ""`（把 OOM 伪装成空串）。
+- 源为 `null` 而 DTO 非可选时：默认 `.zero` 填零值（未声明默认值时）；`dupeRowOpts` 传 `.null_policy = .strict` 则报 `error.UnexpectedNull`。若只是不想让业务可空值归零，DTO 字段写成可选 `?` 即可。
+- `pageResult` / `ListResult` 释放时优先调用 Row 自己的 `free`（值或指针接收器），否则 `freeRowStrings`；`free()` 重复调用安全。
+- 只支持字符串切片与标量 bool/int/float；JSON/向量/嵌套切片编译报错（请用 `dupeEntityTo` arena 拷贝处理整图）。
+- Golden：`src/services/dto.zig`、`docs/BEST_PRACTICES.md` §2b。
