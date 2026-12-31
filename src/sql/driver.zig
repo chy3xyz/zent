@@ -249,7 +249,11 @@ pub fn classify(err: anyerror) Class {
 /// rather than better. The pool's own errors are here because that is the error
 /// a consumer most needs to answer "capacity or my bug?" for, and it was
 /// reported as not retryable.
-pub fn isRetryable(err: Error) bool {
+/// Whether `err` is a transient conflict or connection failure worth
+/// retrying. Takes `anyerror` (like `classify`) so a wider builder or service
+/// error set — e.g. `SaveErr` containing hook or validation errors alongside
+/// `DeadlockDetected` — compiles without narrowing at the call site.
+pub fn isRetryable(err: anyerror) bool {
     return isRetryableAny(err);
 }
 
@@ -1035,6 +1039,18 @@ test "beginTxCtx falls back to beginTx, and forwards ctx when a driver has a hoo
     try std.testing.expectEqual(@as(u32, 0), ctx_state.begin_calls);
     try std.testing.expectEqual(@as(u32, 1), ctx_state.begin_ctx_calls);
     try std.testing.expectEqual(@as(u32, 1), ctx_state.deinit_calls);
+}
+
+test "isRetryable accepts wider builder or service error sets (#20)" {
+    const SaveErr = error{ DeadlockDetected, SerializationFailure, OutOfMemory, CustomHookRejected };
+    const f = struct {
+        fn run(e: SaveErr) bool {
+            return isRetryable(e);
+        }
+    }.run;
+    try std.testing.expect(f(error.DeadlockDetected));
+    try std.testing.expect(f(error.SerializationFailure));
+    try std.testing.expect(!f(error.CustomHookRejected));
 }
 
 test "isRetryable classifies transient errors" {

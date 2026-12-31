@@ -75,6 +75,7 @@
 - `Row.getText` / `getBlob` / `columnName` 返回驱动借用视图，有效到下一次 `next()` 或 `deinit()`；要留存必须 `row.textDup(alloc, n)` / `alloc.dupe`。
 - `rows_affected_known` 为假时，`rows_affected == 0` 表示「未知」不是「0 行」；MySQL 报 changed rows，幂等写判存在要回查。
 - `Tx` 必须 `deinit` 恰好一次；`rollback` 失败要传播并 warn，不要用 `catch {}` 吞掉；`withTx` / `retryTxCtx` / `outbox.claim` / migration savepoint 都遵循这条。
+- **并发冲突重试与错误映射**：判断能否重试用 `zent.sql_driver.isRetryable(err)`（接受 `anyerror`，宽业务错误集直接传，不要手写 SQLSTATE 匹配）；可能死锁/序列化失败（`DeadlockDetected` / `SerializationFailure`）的多步写事务用 `zent.sql_driver.retryTx` / `retryTxCtx` 包裹**整个可重入 body**（body 必须幂等可重入，外发 HTTP/扣款等不可逆副作用放在提交后），不要失败后手工重开半截事务。HTTP 状态码映射用 `zent.sql_driver.classify(err)`（`Class`：`.capacity`→503、`.transient`→重试、`.constraint`→409/400、`.client`(`NotFound`)→404、`.statement`/`.bug`→500；完整映射表见 `docs/BEST_PRACTICES.md`「From an error to a status code」）。
 - 关键分配路径用 `std.testing.allocator` + `std.testing.checkAllAllocationFailures`；copy-then-append 用内层 `errdefer` 作用域。
 - 禁止 `catch unreachable`、删测试绕过失败；`errdefer` 清理部分初始化数组时按已初始化计数收尾（见 `zbp_guide(topic="quick")` §2.1）。
 

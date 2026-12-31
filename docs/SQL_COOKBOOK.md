@@ -12,6 +12,7 @@ API 决策表与内存契约见 `docs/BEST_PRACTICES.md`。
 | 一语句拿「当前页 + 总数」（须带排序） | `Query().paged()` + `OrderBy` | `src/codegen/query.zig` (`paged()`) |
 | 期望恰好命中一行的更新/删除 | `SaveOne()` / `ExecOne()`（返回 `!void`） | `src/codegen/update_delete.zig:1429`、`:1581` |
 | entity → plain DTO 深拷贝 | `zent.dto.dupeRow` / `pageResult` + `freeRowStrings` | `src/services/dto.zig` |
+| 并发冲突自动重试的事务 / 错误映射状态码 | `retryTx` / `retryTxCtx`、`classify`、`isRetryable` | `src/sql/driver.zig`（`retryTx` 测试） |
 | 自动按当前租户过滤所有读写 | `Client.UseInterceptor` + `whereEq` | `examples/interceptor/main.zig:23` |
 | 裸 SQL JOIN / 报表 / 多根 | `zent.sql_statement.render` + `zent.scope` | `tests/integration/postgres.zig:2739` |
 | 同表 GroupBy + 多聚合 DTO | `GroupBy` + `Aggregate` + `Scan` | `src/codegen/query.zig:7178` |
@@ -193,3 +194,26 @@ defer zent.dto.freeRowStrings(allocator, &dto);
 - `pageResult` / `ListResult` 释放时优先调用 Row 自己的 `free`（值或指针接收器），否则 `freeRowStrings`；`free()` 重复调用安全。
 - 只支持字符串切片与标量 bool/int/float；JSON/向量/嵌套切片编译报错（请用 `dupeEntityTo` arena 拷贝处理整图）。
 - Golden：`src/services/dto.zig`、`docs/BEST_PRACTICES.md` §2b。
+
+## 9. 并发冲突自动重试的事务与错误分类
+
+**意图**：死锁/序列化冲突发生时重试整个事务，而不是冒泡成 500 或只重跑一半 SQL。
+
+```zig
+const Transfer = struct {
+    fn run(c: *Ctx, tx: zent.sql_driver.Tx) anyerror!void {
+        // body 必须幂等可重入：每次 attempt 会重新执行这里全部语句。
+        // 不要在这里面发 HTTP 回调/扣款/写消息队列（放到 commit 之后）。
+        _ = try tx.exec("UPDATE account SET bal = bal - 10 WHERE id = ?", &.{.{ .int = c.from }});
+        _ = try tx.exec("UPDATE account SET bal = bal + 10 WHERE id = ?", &.{.{ .int = c.to }});
+    }
+};
+try zent.sql_driver.retryTx(drv, &ctx, Transfer.run, .{ .max_attempts = 5 }); // 或 retryTxCtx 传 ExecutionContext + QueryStats
+
+// 非 retryTx 场景：宽业务错误集也可直接传给 isRetryable；HTTP 层用 classify。
+if (zent.sql_driver.isRetryable(err)) { /* 延迟重试 */ }
+const cls: zent.sql_driver.Class = zent.sql_driver.classify(err); // .capacity / .transient / .constraint / .statement / .client / .bug
+```
+
+- `isRetryable` 接受 `anyerror`；`classify` 的完整状态码表见 `BEST_PRACTICES.md`「From an error to a status code」。
+- Golden：`src/sql/driver.zig`（`retryTx replays the whole transaction on a retryable error`）。
