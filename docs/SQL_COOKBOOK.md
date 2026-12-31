@@ -121,7 +121,14 @@ postgres: SELECT d.title FROM pattern_doc d WHERE d.score >= $1 params=1
 
 - **首选 `renderScoped`**：内部完成头部 `render`（PG `$1..$N`）+ scope `$n` 重编号（从 `$N+1` 起）+ `withClause` 与参数合并，杜绝 `$1` 撞号或跨租户参数错绑。返回 `q.sql` / `q.args`，用 `q.deinit(allocator)` 释放。
 - 若手工拆写 `render` + `withClause`：`scope.forClient` **必须**显式传 `.arg_index = head_args.len + 1`，否则 PG 上 scope 谓词也从 `$1` 编号，轻则绑定个数报错，重则把头部参数值绑进 `tenant_id` 谓词（静默跨租户串数据）。
-- `render` 统一写 `?`，PG 自动编号；参数个数不符返回 `ParamCountMismatch`，混用 `$n` 与 `?` 返回 `MixedPlaceholders`。
+- `render` 统一写 `?`，PG 自动编号（用于已构造好的 `[]const sql.Value`）；参数个数不符返回 `ParamCountMismatch`，混用 `$n` 与 `?` 返回 `MixedPlaceholders`。
+- **手里是裸 Zig 值或可选过滤值时直接用 `renderArgs(dialect, alloc, template, args)`**（`args` 支持元组/切片/`&.{...}`，元素自动包装 `?T`→`.null`、整型→`.int`、字符串→`.string`、`Value`→透传；`r.deinit(alloc)` 同时释放内部包装的 args 缓冲）：
+  ```zig
+  var r = try zent.sql_statement.renderArgs(drv.dialect(), allocator,
+      "SELECT * FROM t WHERE (? IS NULL OR user_id = ?) AND status = ?",
+      .{ user_id, user_id, status });
+  defer r.deinit(allocator);
+  ```
 - `scope.forClient` 的 `table` 是 comptime 字符串（拼错是编译错误）；JOIN 必带 `.alias`，注入谓词带表限定；`withClause` 处理顶层 `OR` 括号与 `--`/`#` 注释。
 - 若某条裸 SQL 确实不针对租户表（如 `sqlite_master` catalog），必须显式标注 `// zent-scope: pass-through <reason>`，CI 的 `check-ai-sql.sh` 会核对。
 - Golden：`examples/sql_patterns/main.zig` Intent 3、`tests/integration/postgres.zig:2739`、`docs/BEST_PRACTICES.md` §5。

@@ -84,7 +84,7 @@
 
 ## 5. 跨方言红线（CI 是 SQLite + PG + MariaDB 10.11）
 
-- 裸 SQL 占位符不翻译：PG `$1, $2…`，SQLite/MySQL `?`；动态拼 `WHERE` 时按 `args.len + 1` 重编号。**首选** `zent.sql_statement.render(dialect, alloc, "… ? …", args)`（`src/sql/statement.zig:103`）：统一写 `?`，自动转 PG `$N` 并核对参数个数，不匹配直接 `error.ParamCountMismatch`。
+- 裸 SQL 占位符不翻译：PG `$1, $2…`，SQLite/MySQL `?`；动态拼 `WHERE` 时按 `args.len + 1` 重编号。**首选** `zent.sql_statement.render`（已构造好的 `[]const Value`）或 **`renderArgs`**（裸 Zig 值/`?T` 元组或切片，`null` 自动变 SQL NULL，整数自动 `.int`）；统一写 `?` 自动转 PG `$N` 并核对参数个数，不匹配直接 `error.ParamCountMismatch`（整数超 `i64` 范围报 `IntOutOfRange`）。
 - 金额 `field.Decimal`（不用 `Float`）；MySQL `String` 是 `VARCHAR(255)`，`Text` 不能 `UNIQUE` / `DEFAULT` / 无前缀建索引；需要显式宽度用 `.VarChar(n)`。
 - JOIN 中同名列（如 `is_delete`、`deleted_at`、`tenant_id`）必须限定表名；软删除统一 `deleted_at IS NULL`（或声明的 soft-delete 列）。
 - PG 保留字（`key` / `order` / `values` / `user`）要加引号；`ON DUPLICATE KEY UPDATE` → `ON CONFLICT … DO UPDATE SET x = EXCLUDED.x`。

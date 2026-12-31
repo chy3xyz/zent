@@ -72,9 +72,12 @@ const Value = @import("builder.zig").Value;
 pub const Rendered = struct {
     sql: []u8,
     args: []const Value,
+    /// True when `renderArgs` allocated `args` and `deinit` must release it.
+    args_owned: bool = false,
 
     pub fn deinit(self: *Rendered, allocator: std.mem.Allocator) void {
         allocator.free(self.sql);
+        if (self.args_owned) allocator.free(self.args);
         self.* = undefined;
     }
 };
@@ -114,6 +117,111 @@ pub fn render(
     if (translated.placeholders > 0 and translated.numbered > 0) return error.MixedPlaceholders;
     if (translated.placeholders != args.len) return error.ParamCountMismatch;
     return .{ .sql = translated.sql, .args = args };
+}
+
+/// Like `render`, but takes a tuple, slice or array of plain Zig values and
+/// wraps them into `sql.Value` automatically — matching the `setFields` habit
+/// instead of forcing `. { .int = ... }` tags at every raw-SQL call site:
+///
+/// ```zig
+/// var r = try zent.sql_statement.renderArgs(drv.dialect(), allocator,
+///     "SELECT * FROM t WHERE id = ? AND status = ?", .{ id, status });
+/// defer r.deinit(allocator);
+/// ```
+///
+/// `args` itself is allocated from `allocator` and released by
+/// `rendered.deinit(allocator)` (`args_owned = true`). Strings are borrowed as
+/// slices — they must outlive the query execution.
+///
+/// Accepted element shapes: `Value` (pass-through), integer types (`i64`,
+/// `u32`, `usize`, `comptime_int`; out of `i64` range → `error.IntOutOfRange`),
+/// `bool`, floats (`f32`/`f64`/`comptime_float`), string slices / literals
+/// (`Value.bytes` passes explicit binary), and optionals of any of these
+/// (`null` → `.null`).
+pub fn renderArgs(
+    dialect: Dialect,
+    allocator: std.mem.Allocator,
+    template: []const u8,
+    args: anytype,
+) !Rendered {
+    const values = try collectRenderValues(allocator, args);
+    errdefer allocator.free(values);
+    var rendered = try render(dialect, allocator, template, values);
+    rendered.args_owned = true;
+    return rendered;
+}
+
+fn collectRenderValues(allocator: std.mem.Allocator, args: anytype) error{ OutOfMemory, IntOutOfRange }![]Value {
+    const T = @TypeOf(args);
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (comptime !s.is_tuple) {
+                @compileError("renderArgs: `args` must be a tuple, slice or array of arguments (pass one string as `.{ \"x\" }`, not a bare string)");
+            }
+            const values = try allocator.alloc(Value, s.field_names.len);
+            errdefer allocator.free(values);
+            inline for (s.field_names, 0..) |fname, i| {
+                values[i] = try valueFromZig(@field(args, fname));
+            }
+            return values;
+        },
+        .pointer => |p| {
+            // `&.{ ... }` in Zig is a pointer to an anonymous tuple struct.
+            if (p.size == .one and @typeInfo(p.child) == .@"struct") {
+                const s = @typeInfo(p.child).@"struct";
+                if (comptime !s.is_tuple) {
+                    @compileError("renderArgs: `args` struct must be a tuple, got " ++ @typeName(p.child));
+                }
+                const values = try allocator.alloc(Value, s.field_names.len);
+                errdefer allocator.free(values);
+                inline for (s.field_names, 0..) |fname, i| {
+                    values[i] = try valueFromZig(@field(args, fname));
+                }
+                return values;
+            }
+            if (p.size == .slice or (p.size == .one and @typeInfo(p.child) == .array)) {
+                const values = try allocator.alloc(Value, args.len);
+                errdefer allocator.free(values);
+                for (args, 0..) |item, i| values[i] = try valueFromZig(item);
+                return values;
+            }
+            @compileError("renderArgs: `args` must be a tuple, slice or array of arguments, got " ++ @typeName(T));
+        },
+        .array => {
+            const values = try allocator.alloc(Value, args.len);
+            errdefer allocator.free(values);
+            for (args, 0..) |item, i| values[i] = try valueFromZig(item);
+            return values;
+        },
+        else => @compileError("renderArgs: `args` must be a tuple, slice or array of arguments, got " ++ @typeName(T)),
+    }
+}
+
+fn valueFromZig(val: anytype) error{IntOutOfRange}!Value {
+    const T = @TypeOf(val);
+    if (comptime T == Value) return val;
+    switch (@typeInfo(T)) {
+        .bool => return .{ .bool = val },
+        .int, .comptime_int => {
+            const n = std.math.cast(i64, val) orelse return error.IntOutOfRange;
+            return .{ .int = n };
+        },
+        .float, .comptime_float => return .{ .float = @floatCast(val) },
+        .optional => {
+            if (val) |inner| return valueFromZig(inner);
+            return .null;
+        },
+        .pointer => |p| {
+            if (p.size == .slice and p.child == u8) return .{ .string = val };
+            if (p.size == .one and @typeInfo(p.child) == .array) {
+                const ap = @typeInfo(p.child).array;
+                if (ap.child == u8) return .{ .string = val[0..] };
+            }
+            @compileError("renderArgs: unsupported pointer argument type " ++ @typeName(T) ++
+                " (pass a string slice, Value, or Value.bytes)");
+        },
+        else => @compileError("renderArgs: unsupported argument type " ++ @typeName(T) ++ " (wrap custom types in Value)"),
+    }
 }
 
 /// The one-line answer to "can this statement run?".
@@ -749,6 +857,51 @@ test "render numbers portable ? templates per dialect and refuses an argument mi
     var ident = try render(Dialect.postgres, allocator, "SELECT col$1 FROM t WHERE a = ?", &[_]Value{args[0]});
     defer ident.deinit(allocator);
     try std.testing.expectEqualStrings("SELECT col$1 FROM t WHERE a = $1", ident.sql);
+}
+
+test "renderArgs accepts untagged literals, ?T, Value passthrough and frees args (#21)" {
+    const allocator = std.testing.allocator;
+
+    // Issue's minimal repro shape: `&.{5}` is a pointer to array of comptime_int.
+    {
+        var r = try renderArgs(Dialect.sqlite, allocator, "SELECT * FROM t WHERE id = ?", &.{5});
+        defer r.deinit(allocator);
+        try std.testing.expectEqualStrings("SELECT * FROM t WHERE id = ?", r.sql);
+        try std.testing.expectEqual(@as(usize, 1), r.args.len);
+        try std.testing.expectEqual(@as(i64, 5), r.args[0].int);
+    }
+
+    const uid: ?i64 = null;
+    const st: ?i64 = 42;
+    {
+        var r = try renderArgs(Dialect.postgres, allocator, "SELECT * FROM t WHERE user_id = ? AND (? IS NULL OR status = ?) AND name = ?", .{ uid, st, st, "alice" });
+        defer r.deinit(allocator);
+        try std.testing.expect(std.mem.indexOf(u8, r.sql, "$4") != null);
+        try std.testing.expectEqual(@as(usize, 4), r.args.len);
+        try std.testing.expectEqual(Value.null, r.args[0]);
+        try std.testing.expectEqual(@as(i64, 42), r.args[2].int);
+        try std.testing.expectEqualStrings("alice", r.args[3].string);
+    }
+
+    // Value passthrough (explicit bytes) and u32 casting.
+    const n: u32 = 7;
+    {
+        var r = try renderArgs(Dialect.mysql, allocator, "SELECT ? , ? ", &.{ Value{ .bytes = "bin" }, n });
+        defer r.deinit(allocator);
+        try std.testing.expectEqualStrings("bin", r.args[0].bytes);
+        try std.testing.expectEqual(@as(i64, 7), r.args[1].int);
+    }
+
+    try std.testing.expectError(error.ParamCountMismatch, renderArgs(Dialect.sqlite, allocator, "SELECT ?", .{ 1, 2 }));
+    try std.testing.expectError(error.IntOutOfRange, renderArgs(Dialect.sqlite, allocator, "SELECT ?", .{std.math.maxInt(u64)}));
+
+    // OOM sweep over the owned args buffer + rendered SQL teardown.
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var r = try renderArgs(Dialect.postgres, a, "SELECT ? WHERE a = ?", .{ 1, "s" });
+            defer r.deinit(a);
+        }
+    }.run, .{});
 }
 
 test "checkStatement classifies comment-only SQL as empty and MySQL 1065 as empty" {
