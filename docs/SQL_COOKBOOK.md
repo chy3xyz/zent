@@ -99,18 +99,13 @@ FROM "pattern_doc" ORDER BY "score" DESC, "id" DESC LIMIT 10 OFFSET 0
 **意图**：typed builder 表达不了的多表/表达式 SQL，且绝不能漏租户条件。
 
 ```zig
+// `scope` 用默认 arg_index（1）建；renderScoped 会自动把它重编号到头部 $1..$N 之后。
 var scope = try zent.scope.forClient(infos, "PatternDoc", &client.pattern_doc, .{ .alias = "d" });
 defer scope.deinit();
-var rendered = try zent.sql_statement.render(drv.dialect(), allocator,
-    "SELECT d.title FROM pattern_doc d WHERE d.score >= ?", &.{.{ .int = 10 }});
-defer rendered.deinit(allocator);
-const stmt = try zent.scope.withClause(scope, allocator, rendered.sql, true);
-defer allocator.free(stmt);
-var args = std.array_list.Managed(sql.Value).init(allocator);
-defer args.deinit();
-try args.appendSlice(rendered.args);
-try args.appendSlice(scope.args);
-var rows = try drv.query(stmt, args.items);
+var q = try zent.scope.renderScoped(scope, allocator,
+    "SELECT d.title FROM pattern_doc d WHERE d.score >= ?", &.{.{ .int = 10 }}, true);
+defer q.deinit(allocator);
+var rows = try drv.query(q.sql, q.args);
 defer rows.deinit();
 ```
 
@@ -122,6 +117,8 @@ mysql:    SELECT d.title FROM pattern_doc d WHERE d.score >= ? params=1
 postgres: SELECT d.title FROM pattern_doc d WHERE d.score >= $1 params=1
 ```
 
+- **首选 `renderScoped`**：内部完成头部 `render`（PG `$1..$N`）+ scope `$n` 重编号（从 `$N+1` 起）+ `withClause` 与参数合并，杜绝 `$1` 撞号或跨租户参数错绑。返回 `q.sql` / `q.args`，用 `q.deinit(allocator)` 释放。
+- 若手工拆写 `render` + `withClause`：`scope.forClient` **必须**显式传 `.arg_index = head_args.len + 1`，否则 PG 上 scope 谓词也从 `$1` 编号，轻则绑定个数报错，重则把头部参数值绑进 `tenant_id` 谓词（静默跨租户串数据）。
 - `render` 统一写 `?`，PG 自动编号；参数个数不符返回 `ParamCountMismatch`，混用 `$n` 与 `?` 返回 `MixedPlaceholders`。
 - `scope.forClient` 的 `table` 是 comptime 字符串（拼错是编译错误）；JOIN 必带 `.alias`，注入谓词带表限定；`withClause` 处理顶层 `OR` 括号与 `--`/`#` 注释。
 - 若某条裸 SQL 确实不针对租户表（如 `sqlite_master` catalog），必须显式标注 `// zent-scope: pass-through <reason>`，CI 的 `check-ai-sql.sh` 会核对。

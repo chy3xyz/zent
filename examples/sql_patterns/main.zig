@@ -107,15 +107,10 @@ pub fn main(init: std.process.Init) !void {
     // Golden: tests/integration/postgres.zig:2739, docs/BEST_PRACTICES.md §5
     var scope = try zent.scope.forClient(infos, "PatternDoc", &client.pattern_doc, .{ .alias = "d" });
     defer scope.deinit();
-    var rendered = try sql_driver_checkRender(drv.dialect(), allocator);
-    defer rendered.deinit(allocator);
-    const stmt = try zent.scope.withClause(scope, allocator, rendered.sql, true);
-    defer allocator.free(stmt);
-    var args = std.array_list.Managed(sql.Value).init(allocator);
-    defer args.deinit();
-    try args.appendSlice(rendered.args);
-    try args.appendSlice(scope.args);
-    var raw_rows = try drv.query(stmt, args.items);
+    // `renderScoped` 自动把 scope 的 $n 重编号到头部参数之后（无需手工维护 arg_index）。
+    var scoped = try zent.scope.renderScoped(scope, allocator, "SELECT d.title FROM pattern_doc d WHERE d.score >= ?", &.{.{ .int = 10 }}, true);
+    defer scoped.deinit(allocator);
+    var raw_rows = try drv.query(scoped.sql, scoped.args);
     defer raw_rows.deinit();
     if (raw_rows.next() == null) return error.PatternFailed;
     if (raw_rows.next() != null) return error.PatternFailed;
@@ -141,13 +136,4 @@ pub fn main(init: std.process.Init) !void {
     var page = try pq.paged(1, 10);
     defer page.deinit();
     if (page.total != 2 or page.items.items.len != 2) return error.PatternFailed;
-}
-
-fn sql_driver_checkRender(d: zent.sql_dialect.Dialect, allocator: std.mem.Allocator) !zent.sql_statement.Rendered {
-    return zent.sql_statement.render(
-        d,
-        allocator,
-        "SELECT d.title FROM pattern_doc d WHERE d.score >= ?",
-        &.{.{ .int = 10 }},
-    );
 }

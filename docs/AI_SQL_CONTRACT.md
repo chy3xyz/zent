@@ -61,6 +61,7 @@
    - 有 JOIN 必须传 `.alias`，注入谓词全部带表限定，避免 `column reference is ambiguous`；
    - 头部已绑定参数时 `.arg_index = head_arg_count + 1`（PG `$N`），或用 `.marker = .question` 自行 renumber；
    - 用 `withClause` 而不是手工字符串拼接：它处理顶层 `OR` 括号、`--` / `#` 行注释和尾随 `ORDER BY`/`LIMIT`/`;`。
+   - **`render` + `scope` 组合首选 `zent.scope.renderScoped(scope, alloc, template, head_args, has_where)`**：自动把 scope 的 `$n` 重编号到头部参数之后。若手工拼接 `render` 结果与 `withClause`，`forClient` **必须**传 `.arg_index = head_args.len + 1`，否则 PG 上 `$1` 撞号甚至把头部参数错绑到 `tenant_id` 上（跨租户串数据）。
 2. **fail-closed 不能改成 fail-open**：`DataScopeFilter` 对空 `dept_ids`、超长 `dept_ids`、缺 `.extra` 返回 `deny_pred`；隐私上下文缺失返回 `error.PrivacyDenied`。`null` 只能表示「不适用」，绝不能表示「无法应用」。
 3. 拦截器 `whereEq` 按 `(column, value)` 去重，不能只按列去重；`QueryEdge` 与 `WithEdge` 共用 `appendTargetScopePreds`；邻居查询里的注入谓词必须带目标表限定（`sql.appendQualifiedPred`）。
 4. 用户输入过滤走 `WhereEntQL`（`CONTAINS` 已转义通配符）；排序字段走 `entql.parseOrder` / `paginatedWithOptions`，并保留 EOF 检查。

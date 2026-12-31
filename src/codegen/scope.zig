@@ -31,6 +31,7 @@
 const std = @import("std");
 const TypeInfo = @import("graph.zig").TypeInfo;
 const sql = @import("../sql/builder.zig");
+const sql_statement = @import("../sql/statement.zig");
 const Dialect = @import("../base/dialect.zig").Dialect;
 const privacy = @import("../privacy/policy.zig");
 const intercept = @import("../runtime/intercept.zig");
@@ -515,6 +516,74 @@ pub fn withClause(fragment: sql.OwnedQuery, allocator: std.mem.Allocator, head: 
         if (has_where) " AND " else " WHERE ",
         fragment.sql,
     });
+}
+
+/// Owned result of `renderScoped`: final SQL text and merged argument list.
+/// Free both with `deinit` using the allocator passed to `renderScoped`.
+pub const ScopedQuery = struct {
+    sql: []u8,
+    args: []sql.Value,
+
+    pub fn deinit(self: *ScopedQuery, allocator: std.mem.Allocator) void {
+        allocator.free(self.sql);
+        if (self.args.len > 0) allocator.free(self.args);
+        self.* = undefined;
+    }
+};
+
+/// Render a `?`-style head `template` (bound by `head_args`) and splice `scope`
+/// into it **without `$n` collisions** — one call that never makes the caller
+/// maintain `Options.arg_index` by hand.
+///
+/// Build `scope` with `forClient` / `forTable` using its normal options (leave
+/// `arg_index` at its default `1`); this helper renders `template` with `?`
+/// placeholders (`$1..$N` on PostgreSQL) and **rebases** the scope fragment's
+/// `$n` placeholders by `head_args.len` on PostgreSQL before calling
+/// `withClause`, then returns `args = head_args ++ scope.args`.
+///
+/// ```zig
+/// var scope = try zent.scope.forClient(infos, "order", &client.order, .{ .alias = "o" });
+/// defer scope.deinit();
+/// var q = try zent.scope.renderScoped(scope, allocator,
+///     "SELECT o.id FROM order o WHERE o.amount > ?", &.{.{ .int = 100 }}, true);
+/// defer q.deinit(allocator);
+/// ```
+///
+/// Write the head with `?`, not `$N`: `renderScoped` owns the numbering.
+pub fn renderScoped(
+    scope: sql.OwnedQuery,
+    allocator: std.mem.Allocator,
+    template: []const u8,
+    head_args: []const sql.Value,
+    has_where: bool,
+) !ScopedQuery {
+    var head = try sql_statement.render(scope.dialect, allocator, template, head_args);
+    defer head.deinit(allocator);
+
+    // Rebase the scope's `$n` placeholders past the head's arguments using the
+    // same lexer the CTE rebasing uses (quotes/comments/identifiers skipped).
+    var b = try sql.Builder.initCapacity(allocator, scope.sql.len + 16, 0, scope.dialect);
+    defer b.deinit();
+    try sql.appendRebasedSql(&b, scope.sql, head_args.len);
+
+    // `withClause` only reads `fragment.sql`; `b` stays alive until it returns.
+    const fragment: sql.OwnedQuery = .{
+        .sql = @constCast(b.query().sql),
+        .args = scope.args,
+        .allocator = scope.allocator,
+        .dialect = scope.dialect,
+    };
+    const stmt = try withClause(fragment, allocator, head.sql, has_where);
+    errdefer allocator.free(stmt);
+    const merged = try copyScopeArgs(allocator, head_args, scope.args);
+    return .{ .sql = stmt, .args = merged };
+}
+
+fn copyScopeArgs(allocator: std.mem.Allocator, head_args: []const sql.Value, scope_args: []const sql.Value) ![]sql.Value {
+    const merged = try allocator.alloc(sql.Value, head_args.len + scope_args.len);
+    @memcpy(merged[0..head_args.len], head_args);
+    @memcpy(merged[head_args.len..], scope_args);
+    return merged;
 }
 
 /// True when this table contributed no scope at all — no soft-delete column,
@@ -1268,4 +1337,53 @@ test "scope.withClause rejects compound queries, prevents positional ? arg reord
             s2,
         );
     }
+}
+
+test "renderScoped rebases PG scope placeholders past head args and executes correctly on SQLite" {
+    const SQLiteDriver = @import("../sql/sqlite.zig").SQLiteDriver;
+
+    const Item = schema("RenderScopedItem", .{
+        .fields = &.{ field.Int("tenant_id"), field.Int("amount") },
+    });
+    const infos = comptime buildGraph(&.{Item}).types;
+
+    var chain = intercept.InterceptorChain.init(testing.allocator);
+    defer chain.deinit();
+    try chain.use(.{ .intercept = struct {
+        fn f(_: ?*anyopaque, view: *intercept.QueryView) anyerror!void {
+            try view.whereEq("tenant_id", .{ .int = 7 });
+        }
+    }.f });
+
+    // PostgreSQL: head uses $1, scope's tenant predicate is rebased to $2,
+    // and the merged args are [50, 7] — never [50, 7] bound to a shared $1.
+    {
+        var scope = try forTable(infos, "render_scoped_item", testing.allocator, Dialect.postgres, null, &chain, .{});
+        defer scope.deinit();
+        var q = try renderScoped(scope, testing.allocator, "SELECT id FROM render_scoped_item WHERE amount >= ?", &.{.{ .int = 50 }}, true);
+        defer q.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, q.sql, "$1"));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, q.sql, "$2"));
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u8, q.sql, "$3"));
+        try testing.expectEqual(@as(usize, 2), q.args.len);
+        try testing.expectEqual(@as(i64, 50), q.args[0].int);
+        try testing.expectEqual(@as(i64, 7), q.args[1].int);
+    }
+
+    // SQLite execution proves the tenant predicate binds 7 (not the head arg).
+    var drv = try SQLiteDriver.open(testing.allocator, ":memory:");
+    defer drv.close();
+    _ = try drv.exec("CREATE TABLE render_scoped_item (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)", &.{});
+    _ = try drv.exec("INSERT INTO render_scoped_item (id, tenant_id, amount) VALUES (1, 7, 100), (2, 8, 100), (3, 7, 10)", &.{});
+
+    var scope = try forTable(infos, "render_scoped_item", drv.allocator, Dialect.sqlite, null, &chain, .{});
+    defer scope.deinit();
+    var q = try renderScoped(scope, drv.allocator, "SELECT id FROM render_scoped_item WHERE amount >= ?", &.{.{ .int = 50 }}, true);
+    defer q.deinit(drv.allocator);
+    var rows = try drv.query(q.sql, q.args);
+    defer rows.deinit();
+    const row = rows.next() orelse return error.NoRow;
+    try testing.expectEqual(@as(i64, 1), row.getInt(0).?);
+    try testing.expect(rows.next() == null);
+    try testing.expect(rows.nextError() == null);
 }

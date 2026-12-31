@@ -1398,7 +1398,7 @@ fn matchDollarQuoteTag(sql: []const u8, start: usize) ?usize {
 /// rewritten, ignores `$0` and `$N` embedded in identifiers, and parses
 /// placeholder indices with overflow protection.
 /// For non-PostgreSQL dialects or offset == 0, this is a direct copy.
-fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
+pub fn appendRebasedSql(b: *Builder, sql: []const u8, offset: usize) !void {
     if ((b.dialect).kind() != .postgres or offset == 0) {
         return b.writeString(sql);
     }
