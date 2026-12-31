@@ -13,6 +13,7 @@ API 决策表与内存契约见 `docs/BEST_PRACTICES.md`。
 | 期望恰好命中一行的更新/删除 | `SaveOne()` / `ExecOne()`（返回 `!void`） | `src/codegen/update_delete.zig:1429`、`:1581` |
 | entity → plain DTO 深拷贝 | `zent.dto.dupeRow` / `pageResult` + `freeRowStrings` | `src/services/dto.zig` |
 | 并发冲突自动重试的事务 / 错误映射状态码 | `retryTx` / `retryTxCtx`、`classify`、`isRetryable` | `src/sql/driver.zig`（`retryTx` 测试） |
+| 含 `Sensitive` 字段的实体返回给客户端 | `client.<entity>.toMaskedJson` 或剔除敏感字段的 DTO | `src/codegen/client.zig` (`toMaskedJson`) |
 | 自动按当前租户过滤所有读写 | `Client.UseInterceptor` + `whereEq` | `examples/interceptor/main.zig:23` |
 | 裸 SQL JOIN / 报表 / 多根 | `zent.sql_statement.render` + `zent.scope` | `tests/integration/postgres.zig:2739` |
 | 同表 GroupBy + 多聚合 DTO | `GroupBy` + `Aggregate` + `Scan` | `src/codegen/query.zig:7178` |
@@ -217,3 +218,22 @@ const cls: zent.sql_driver.Class = zent.sql_driver.classify(err); // .capacity /
 
 - `isRetryable` 接受 `anyerror`；`classify` 的完整状态码表见 `BEST_PRACTICES.md`「From an error to a status code」。
 - Golden：`src/sql/driver.zig`（`retryTx replays the whole transaction on a retryable error`）。
+
+## 10. 含 `.Sensitive()` 字段的实体返回（防 JSON 泄漏）
+
+**意图**：entity 上有密码哈希/token 等 `.Sensitive()` 列，接口返回时绝不能裸序列化 entity。
+
+```zig
+// ❌ 错：try ctx.jsonStruct(200, user);  // std.json 会原样输出密码哈希（Sensitive 只管日志）
+// ✅ 对：脱敏 JSON（敏感列输出 "***"），用完释放返回的切片
+const body = try client.user.toMaskedJson(allocator, &user);
+defer allocator.free(body);
+
+// 或者更干净：映射到不含敏感字段的 DTO 再序列化
+const PublicUser = struct { id: i64, nickname: []const u8 };
+var dto = try zent.dto.dupeRow(PublicUser, allocator, &user, .{ .nickname = "name" });
+defer zent.dto.freeRowStrings(allocator, &dto);
+```
+
+- `client.<entity>.toMaskedJson(allocator, entity)` 内部绑定 accessor 自带的 `infos`/`info`，无需手动找常量；等价于 `zent.toMaskedJson(allocator, infos, info, &user)`。
+- Golden：`src/codegen/client.zig`（`accessor.toMaskedJson masks Sensitive fields...`）。

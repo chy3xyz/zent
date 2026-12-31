@@ -19,6 +19,7 @@ const deinitEntity = @import("entity.zig").deinitEntity;
 const deinitEntityList = @import("entity.zig").deinitEntityList;
 const entityOwnedCopy = @import("entity.zig").ownedCopy;
 const entitySelectValue = @import("entity.zig").selectValue;
+const entityToMaskedJson = @import("entity.zig").toMaskedJson;
 const Value = @import("../base/value.zig").Value;
 const CreateGen = @import("create.zig").CreateBuilder;
 const BulkInsertGen = @import("create.zig").BulkInsertBuilder;
@@ -267,6 +268,19 @@ pub fn EntityClient(comptime infos: []const TypeInfo, comptime info: TypeInfo) t
         /// ```
         pub fn deinitRow(self: Self, entity: *Entity) void {
             deinitEntity(infos, info, entity, self.allocator);
+        }
+
+        /// Serialize `entity` to JSON with `.Sensitive()` fields masked as
+        /// `"***"` (`try client.user.toMaskedJson(allocator, &user)` — no need
+        /// to look up `infos` / `info` constants at the call site).
+        ///
+        /// `Sensitive()` only masks query-log params and `formatEntity`, **not**
+        /// plain `std.json` serialization: entities with sensitive columns
+        /// must never be passed to bare `std.json` / `ctx.jsonStruct`. Free the
+        /// returned slice with `allocator.free`.
+        pub fn toMaskedJson(self: Self, allocator: std.mem.Allocator, entity: anytype) ![]u8 {
+            _ = self;
+            return entityToMaskedJson(allocator, infos, info, entity);
         }
 
         /// Free one entity a client did **not** allocate, with the allocator
@@ -2594,4 +2608,29 @@ test "Wave2b BUG-10 & BUG-13: UUID QueryEdge and soft_delete StorageKey in query
         try std.testing.expectEqual(@as(usize, 1), cars.items.len);
         try std.testing.expectEqualStrings("car-live", cars.items[0].id);
     }
+}
+
+test "accessor.toMaskedJson masks Sensitive fields without needing infos/info constants (#18)" {
+    const testing = std.testing;
+    const field = @import("../core/field.zig");
+    const Schema = @import("../core/schema.zig").Schema;
+    const buildGraph = @import("graph.zig").buildGraph;
+
+    const Account = Schema("MaskAccount", .{
+        .fields = &.{ field.String("name"), field.String("password").Sensitive() },
+    });
+    const infos = comptime buildGraph(&.{Account}).types;
+    const allocator = testing.allocator;
+    const client = makeClient(infos, allocator, undefined);
+
+    const E = @import("entity.zig").Entity(infos, @import("graph.zig").fromSchema(Account));
+    var row: E = std.mem.zeroes(E);
+    row.name = "alice";
+    row.password = "super-secret-value";
+
+    const out = try client.mask_account.toMaskedJson(allocator, &row);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "super-secret-value") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"password\":\"***\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alice") != null);
 }

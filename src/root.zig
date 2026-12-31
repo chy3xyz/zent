@@ -105,6 +105,8 @@ pub const codegen = struct {
     pub const beginTxFromDriverCtx = @import("codegen/client.zig").beginTxFromDriverCtx;
 };
 
+pub const toMaskedJson = codegen.toMaskedJson;
+
 /// The application services built on the generated client — the layer a
 /// consumer wires up rather than generates. Grouped here (and aliased flat
 /// below, so `zent.crud` keeps working) because "is this part of the API I

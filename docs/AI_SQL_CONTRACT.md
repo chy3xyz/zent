@@ -66,6 +66,7 @@
 3. 拦截器 `whereEq` 按 `(column, value)` 去重，不能只按列去重；`QueryEdge` 与 `WithEdge` 共用 `appendTargetScopePreds`；邻居查询里的注入谓词必须带目标表限定（`sql.appendQualifiedPred`）。
 4. 用户输入过滤走 `WhereEntQL`（`CONTAINS` 已转义通配符）；排序字段走 `entql.parseOrder` / `paginatedWithOptions`，并保留 EOF 检查。
 5. **禁止**用字符串格式化把租户 id 拼进 SQL；绑定参数必须走 `sql.Value` / `Builder.arg`。
+6. **`.Sensitive()` 不等于自动防序列化泄漏**：它只脱敏查询日志参数与 `formatEntity`，实体**直接传给 `std.json` / `ctx.json` / `ctx.jsonStruct` 仍会原样输出敏感字段**。含敏感列的实体对外返回时必须用 `try client.<entity>.toMaskedJson(allocator, &e)`（或 `zent.toMaskedJson(allocator, infos, info, e)`），或用 `zent.dto` 映射到**不含敏感字段**的 DTO。
 
 ---
 
@@ -175,6 +176,7 @@ bash scripts/check-version.sh                    # 版本一致性
 - [ ] `Tx` 恰好 `deinit` 一次；`ROLLBACK` 失败传播并 warn
 - [ ] 方言占位符、MySQL TEXT/VARCHAR、Decimal、JOIN 列限定、MariaDB 差异已核对
 - [ ] 新增/更新的 SQL 有文本断言 + SQLite/PG/MySQL 结果断言；关键路径补了 OOM sweep
+- [ ] 含 `.Sensitive()` 字段的实体未直接裸 `std.json` 序列化，已用 `client.<entity>.toMaskedJson` 或剔除敏感字段的 DTO
 - [ ] 分页查询都有显式 `ORDER BY` 且末键含唯一 tiebreaker（`paged()` 不加隐式排序）
 - [ ] 期望单行写入时用 `SaveOne` / `ExecOne`，未丢弃行数静默放过 0 行更新
 - [ ] 裸 SQL 已过 `check_sql --preview` 与 `scripts/check-ai-sql.sh`；`render()` 校验了参数个数

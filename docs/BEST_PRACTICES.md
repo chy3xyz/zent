@@ -206,6 +206,21 @@ defer client.user.deinitRows(&users);
    payloads stay in the source's `json_arena`) — dupe those by hand if the
    source must die first.
 
+### Sensitive fields are not masked by `std.json` (`#18`)
+
+`.Sensitive()` masks fields in query-log arguments and `formatEntity` — **not**
+when you serialize the entity struct with `std.json`, `jsonStringify`, or an
+HTTP framework's `jsonStruct` / `ctx.json` helper (the generated `@Struct` has
+no `jsonStringify` decl slot). Returning a raw entity with a sensitive column
+leaks hashes/tokens to clients. Serialize it with:
+
+```zig
+const json = try client.user.toMaskedJson(allocator, &user); // sensitive -> "***"
+defer allocator.free(json);
+// or: zent.toMaskedJson(allocator, infos, info, &user)
+// or: map to a DTO that omits the sensitive fields (`zent.dto.dupeRow`, §2b).
+```
+
 ## 2b. `entity → plain Row DTO` deep copy (`zent.dto`, #15)
 
 When you already hold an entity (from `First()` / `get()` / `paged()`) and need a
