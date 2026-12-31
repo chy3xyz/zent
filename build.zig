@@ -137,6 +137,10 @@ pub fn build(b: *std.Build) void {
         .filters = test_filter,
     });
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
+    // Materialize `environ_map` so the environment is part of the cache key.
+    // With `environ_map == null` Zig's cache ignores ambient env vars, so a
+    // `SKIP_*` / `*_DSN` change re-served stale cached results.
+    _ = run_lib_unit_tests.getEnvMap();
 
     // -------------------------------------------------------------
     // Example: start
@@ -472,6 +476,9 @@ pub fn build(b: *std.Build) void {
         .filters = test_filter,
     });
     const run_integ_tests = b.addRunArtifact(integ_tests);
+    // Same cache-key fix as unit tests: `SKIP_PG` / `SKIP_MYSQL` / `PG_DSN` /
+    // `MYSQL_*` are read at runtime by the tests, so they must affect caching.
+    _ = run_integ_tests.getEnvMap();
     const integ_step = b.step("test-integration", "Run integration tests (SQLite/Postgres/MySQL when servers are available)");
     integ_step.dependOn(&run_integ_tests.step);
 

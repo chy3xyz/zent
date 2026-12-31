@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **`zig build test` / `test-integration` cache ignored runtime environment variables.** The test `Run` steps left `environ_map` unset, so changing `SKIP_PG` / `SKIP_MYSQL` / `PG_DSN` / `MYSQL_*` could replay cached pass results without re-running tests. Both steps now materialize `getEnvMap()` so the environment participates in the cache key (materialized on demand, preserving the child's full environment).
 - **`driver.isRetryable` narrowed its parameter to `driver.Error` (`#20`).** Now accepts `anyerror` like `classify`, so callers with wider builder/service error sets compile without casts.
 - **Cookbook / `sql_patterns` golden for `render` + `withClause` had colliding `$1` placeholders on PostgreSQL (`#17`).** Both now use `zent.scope.renderScoped` so the scope's placeholders are rebased past `head_args` and tenant parameters cannot be bound to head values; docs and `AI_SQL_CONTRACT` warn explicitly about manual `render` + `withClause` requiring `.arg_index = head_args.len + 1`.
 - **Pagination documentation no longer implies `paged()` orders rows (`#16`).** `docs/SQL_COOKBOOK.md` §3, `docs/BEST_PRACTICES.md` §3, `docs/AI_SQL_CONTRACT.md` §2 and `Page`/`paged` doc comments now state that `paged()` never adds an implicit `ORDER BY` and that pagination must end with a unique tiebreaker column. `SaveOne()`/`ExecOne()` (`!void`, `NotFound`/`NotSingular`/`RowsAffectedUnknown`) are now the documented default for single-row writes that expect exactly one row.
