@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-31
+
 ### Added
 
 - **`zent.decimal` fixed-point helpers + `field.Decimal` type docs (`#19`).** `parseScaledInt(scale, s)` / `parseCents` and `formatScaledInt` / `formatCents` (`src/base/decimal.zig`, `u8` strings ↔ `i128`/`i64` integers, no `f64`) reject non-zero precision overflow (`error.PrecisionOverflow`), out-of-range cents (`error.OutOfRange`) and invalid grammar (`error.InvalidDecimal`), covered by exact `"0.1" + "0.2" == "0.30"` and OOM tests. Docs state Decimal's Zig string-slice type and quoted-string JSON serialization form and point to `zig_type` in `export-schema` and `zent.decimal`.
